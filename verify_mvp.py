@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 import http.cookiejar
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1094,10 +1094,24 @@ def main() -> None:
         assert any(row[2] == "malware.example.test" and row[7] == "威胁域名拦截" for row in logs)
         with server.connect() as db:
             stamp = server.now_text()
+            old_stamp = (datetime.now().astimezone() - timedelta(hours=2)).isoformat(timespec="seconds")
+            db.execute(
+                "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("203.0.113.250", "old-window.example.test", "A", "日志窗口测试", "192.0.2.22", "NOERROR", 1.25, old_stamp),
+            )
             db.executemany(
                 "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES(?,?,?,?,?,?,?,?)",
                 [("192.0.2.20", f"page-test-{index:03d}.example.test", "A", "日志分页测试", "192.0.2.21", "NOERROR", 1.25, stamp) for index in range(205)],
             )
+        status, analytics_1h = _api(base, "/api/analytics?hours=1")
+        status_24h, analytics_24h = _api(base, "/api/analytics?hours=24")
+        assert status == status_24h == 200 and analytics_1h["retained_limit"] == 2000
+        assert analytics_1h["query_count"] >= 205 and analytics_24h["query_count"] == analytics_1h["query_count"] + 1
+        assert analytics_1h["domain_count"] >= 205 and analytics_24h["domain_count"] == analytics_1h["domain_count"] + 1
+        assert analytics_1h["top_clients"][0] == {"name": "192.0.2.20", "count": 205}
+        assert next(item for item in analytics_1h["response_codes"] if item["name"] == "NOERROR")["count"] >= 205
+        status, _ = _api(base, "/api/analytics?hours=2")
+        assert status == 400
         status, log_page_1 = _api(base, "/api/logs?page=1")
         assert status == 200 and log_page_1["page_size"] == 100 and len(log_page_1["logs"]) == 100
         assert log_page_1["logs"][0][2] == "page-test-204.example.test"
@@ -1203,6 +1217,7 @@ def main() -> None:
             "overnight_policy_schedule_boundaries": True,
             "policy_schedule_backup_restore": True,
             "query_log_search_pagination": True,
+            "query_analytics_windows_top_domains_clients_and_response_codes": True,
             "pending_apply_and_rollback": True,
             "config_backup_restore": True,
             "fresh_database_has_no_demo_policy": True,

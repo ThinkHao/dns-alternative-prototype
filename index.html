@@ -246,9 +246,14 @@
       </section>
 
       <section class="page hidden" data-view="logs">
-        <div class="page-head"><div><h1>查询日志</h1><p class="lead">检索本机 DNS 查询的客户端、域名、记录类型和响应码</p></div><div class="head-right"><button class="btn" onclick="loadServerState()">刷新</button><button class="btn" onclick="exportQueryLogs()">导出当前列表</button></div></div>
+        <div class="page-head"><div><h1>查询日志</h1><p class="lead">检索本机 DNS 查询的客户端、域名、记录类型和响应码</p></div><div class="head-right"><label class="section-meta" for="analyticsHours">统计窗口</label><select class="filter" id="analyticsHours" aria-label="查询分析时间窗"><option value="1">1 小时</option><option value="6">6 小时</option><option value="24" selected>24 小时</option></select><button class="btn" onclick="loadServerState()">刷新</button><button class="btn" onclick="exportQueryLogs()">导出当前列表</button></div></div>
+        <div class="section"><div class="section-head"><h2>查询分析 <span class="section-meta" id="analyticsWindowLabel">最近 24 小时</span></h2></div><div class="section-body">
+          <div class="metrics"><div class="metric"><div class="metric-label">窗口内查询</div><div class="metric-value" id="analyticsQueryCount">—</div><div class="metric-foot">当前日志保留窗口内</div></div><div class="metric"><div class="metric-label">拦截 / 拒绝</div><div class="metric-value" id="analyticsBlockedCount">—</div><div class="metric-foot">策略、威胁库与递归 ACL</div></div><div class="metric"><div class="metric-label">不同域名</div><div class="metric-value" id="analyticsDomainCount">—</div><div class="metric-foot">按查询名称去重</div></div><div class="metric"><div class="metric-label">不同客户端</div><div class="metric-value" id="analyticsClientCount">—</div><div class="metric-foot">按客户端 IP 去重</div></div></div>
+          <div class="overview-grid"><section class="section"><div class="section-head"><h2>热门域名</h2></div><div class="section-body table-wrap"><table><thead><tr><th>查询名称</th><th>次数</th></tr></thead><tbody id="analyticsDomains"></tbody></table></div></section><section class="section"><div class="section-head"><h2>活跃客户端</h2></div><div class="section-body table-wrap"><table><thead><tr><th>客户端 IP</th><th>次数</th></tr></thead><tbody id="analyticsClients"></tbody></table></div></section></div>
+          <div class="preview-line"><span>响应码分布</span><strong id="analyticsResponseCodes">—</strong></div><div class="section-meta" id="analyticsRetentionNote" style="display:block;padding-top:8px">连接本机 API 后查看最近 2000 条留存日志中的统计。</div>
+        </div></div>
         <div class="section"><div class="section-head"><h2>查询记录 <span class="section-meta" id="queryLogSummary">—</span></h2><div class="toolbar"><input class="filter" id="logFilter" maxlength="200" placeholder="搜索客户端、域名、线路或响应" aria-label="搜索查询日志"></div></div><div class="section-body table-wrap content-table"><table><thead><tr><th>时间</th><th>客户端</th><th>查询名称</th><th>类型</th><th>响应</th><th>命中线路</th><th>耗时</th><th>处理动作</th></tr></thead><tbody id="logTable"></tbody></table></div><div class="pagination"><button class="btn" id="queryLogPrev" type="button" onclick="changeQueryLogPage(-1)">上一页</button><span class="section-meta" id="queryLogPageLabel">第 1 页</span><button class="btn" id="queryLogNext" type="button" onclick="changeQueryLogPage(1)">下一页</button></div></div>
-        <div class="demo-strip"><strong>日志说明</strong><span>本机 API 可检索和分页浏览最近保留的 2000 条请求；导出按钮导出当前筛选页。静态页面仅显示样例数据。</span></div>
+        <div class="demo-strip"><strong>日志说明</strong><span>查询分析使用当前保留的最近 2000 条日志；时间窗内记录不足时只统计现有数据。日志表支持检索和分页，导出按钮导出当前筛选页。</span></div>
       </section>
 
       <section class="page hidden" data-view="audit">
@@ -420,6 +425,7 @@
     const state = {
       pending: [],
       revisions: [],
+      analytics: null,
       dns_runtime: null,
       recentQps: null,
       events: [
@@ -449,6 +455,7 @@
     let queryLogTotal = 0;
     let queryLogPage = 1;
     let queryLogRequest = 0;
+    let analyticsRequest = 0;
     let logSearchTimer = null;
     const QUERY_LOG_PAGE_SIZE = 100;
     const titles = { overview: '运行总览', policies: '解析策略', upstreams: '上游组', zones: '权威域名', nodes: '节点集群', logs: '查询日志', audit: '变更记录' };
@@ -470,6 +477,31 @@
       if (window.apiConnected) return queryLogRows;
       const filter = (document.getElementById('logFilter')?.value || '').trim().toLowerCase();
       return state.logs.filter(row => row.join(' ').toLowerCase().includes(filter));
+    }
+    function renderQueryAnalytics() {
+      const analytics = state.analytics;
+      document.getElementById('analyticsWindowLabel').textContent = `最近 ${document.getElementById('analyticsHours').value} 小时`;
+      document.getElementById('analyticsQueryCount').textContent = analytics ? Number(analytics.query_count).toLocaleString('zh-CN') : '—';
+      document.getElementById('analyticsBlockedCount').textContent = analytics ? Number(analytics.blocked_count).toLocaleString('zh-CN') : '—';
+      document.getElementById('analyticsDomainCount').textContent = analytics ? Number(analytics.domain_count).toLocaleString('zh-CN') : '—';
+      document.getElementById('analyticsClientCount').textContent = analytics ? Number(analytics.client_count).toLocaleString('zh-CN') : '—';
+      document.getElementById('analyticsDomains').innerHTML = analytics?.top_domains.length ? analytics.top_domains.map(item => `<tr><td class="name">${esc(item.name)}</td><td>${Number(item.count).toLocaleString('zh-CN')}</td></tr>`).join('') : '<tr><td colspan="2" class="empty">暂无查询数据</td></tr>';
+      document.getElementById('analyticsClients').innerHTML = analytics?.top_clients.length ? analytics.top_clients.map(item => `<tr><td class="name">${esc(item.name)}</td><td>${Number(item.count).toLocaleString('zh-CN')}</td></tr>`).join('') : '<tr><td colspan="2" class="empty">暂无查询数据</td></tr>';
+      document.getElementById('analyticsResponseCodes').textContent = analytics?.response_codes.length ? analytics.response_codes.map(item => `${item.name} ${Number(item.count).toLocaleString('zh-CN')}`).join(' · ') : '暂无数据';
+      document.getElementById('analyticsRetentionNote').textContent = analytics ? `实际统计 ${Number(analytics.query_count).toLocaleString('zh-CN')} 条；已扫描最近 ${Number(analytics.retained_scanned).toLocaleString('zh-CN')} / ${Number(analytics.retained_limit).toLocaleString('zh-CN')} 条留存日志。` : '连接本机 API 后查看最近 2000 条留存日志中的统计。';
+    }
+    async function loadQueryAnalytics() {
+      const requestId = ++analyticsRequest;
+      if (!window.apiConnected) { state.analytics = null; render(); return; }
+      const hours = document.getElementById('analyticsHours').value;
+      try {
+        const response = await fetch(`/api/analytics?hours=${encodeURIComponent(hours)}`, {cache:'no-store'});
+        const result = await response.json();
+        if (requestId !== analyticsRequest) return;
+        if (!response.ok) throw new Error(result.error || '查询分析加载失败');
+        state.analytics = result;
+        render();
+      } catch (error) { if (requestId === analyticsRequest) toast(error.message); }
     }
     async function loadQueryLogs(resetPage = false) {
       const requestId = ++queryLogRequest;
@@ -528,12 +560,13 @@
       document.querySelectorAll('.page').forEach(view => view.classList.toggle('hidden', view.dataset.view !== page));
       document.getElementById('crumbTitle').textContent = titles[page];
       render();
-      if (page === 'logs' && window.apiConnected) void loadQueryLogs(true);
+      if (page === 'logs' && window.apiConnected) { void loadQueryLogs(true); void loadQueryAnalytics(); }
     }
     function render() {
       const runtime = state.dns_runtime || {};
       const running = Boolean(runtime.running);
       renderBlocklists();
+      renderQueryAnalytics();
       const enabledPolicies = state.policies.filter(policy => policy.status === '启用').length;
       const upstreamList = state.upstreams || [];
       const defaultUpstream = upstreamList.find(group => group.is_default);
@@ -776,6 +809,7 @@
           window.apiConnected = false;
           queryLogRows = [];
           queryLogTotal = 0;
+          state.analytics = null;
           state.dns_runtime = null;
           state.recentQps = null;
           document.getElementById('runtimeStatus').textContent = '需要管理员登录';
@@ -788,10 +822,12 @@
         if (!response.ok) throw new Error('本机 API 不可用');
         applyServerState(await response.json());
         if (document.querySelector('[data-view="logs"]:not(.hidden)')) await loadQueryLogs();
+        if (document.querySelector('[data-view="logs"]:not(.hidden)')) await loadQueryAnalytics();
       } catch (_) {
         window.apiConnected = false;
         queryLogRows = [];
         queryLogTotal = 0;
+        state.analytics = null;
         state.dns_runtime = null;
         state.recentQps = null;
         querySamples = [];
@@ -1265,6 +1301,7 @@
       window.clearTimeout(logSearchTimer);
       logSearchTimer = window.setTimeout(() => { void loadQueryLogs(true); }, 250);
     });
+    document.getElementById('analyticsHours').addEventListener('change', () => { void loadQueryAnalytics(); });
     document.getElementById('clock').textContent = new Date().toLocaleString('zh-CN', {hour12:false});
     window.apiConnected = false;
     render();

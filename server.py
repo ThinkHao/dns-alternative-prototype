@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import Counter
 import hmac
 import ipaddress
 import json
@@ -17,7 +18,7 @@ import threading
 import time
 from contextlib import contextmanager
 from http.cookies import CookieError, SimpleCookie
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator
@@ -659,6 +660,40 @@ def read_state() -> dict:
         ]
     dns_runtime = RUNTIME.info() if RUNTIME else {"running": False, "host": DNS_HOST, "port": DNS_PORT, "endpoint": dns_endpoint(), "transports": [], "query_count": 0}
     return {"policies": policies, "upstreams": upstreams, "zones": zones, "blocklists": blocklists, "logs": logs, "events": events, "revision": revision, "revisions": revisions, "version": VERSION, "mode": "local-mvp", "dns_runtime": dns_runtime}
+
+
+def query_analytics(hours: int) -> dict:
+    now = datetime.now().astimezone()
+    cutoff = now - timedelta(hours=hours)
+    with connect() as db:
+        rows = db.execute("SELECT client_ip,qname,rcode,action,created_at FROM query_logs ORDER BY id DESC LIMIT 2000").fetchall()
+    recent = []
+    for row in rows:
+        try:
+            created_at = datetime.fromisoformat(row["created_at"])
+        except (TypeError, ValueError):
+            continue
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=now.tzinfo)
+        if cutoff <= created_at.astimezone(now.tzinfo) <= now:
+            recent.append(row)
+    domain_counts = Counter(row["qname"] for row in recent)
+    client_counts = Counter(row["client_ip"] for row in recent)
+    response_counts = Counter(row["rcode"] for row in recent)
+    return {
+        "hours": hours,
+        "window_start": cutoff.isoformat(timespec="seconds"),
+        "window_end": now.isoformat(timespec="seconds"),
+        "retained_limit": 2000,
+        "retained_scanned": len(rows),
+        "query_count": len(recent),
+        "blocked_count": sum(row["action"] in {"策略拦截", "威胁域名拦截", "递归访问控制拒绝"} for row in recent),
+        "domain_count": len(domain_counts),
+        "client_count": len(client_counts),
+        "top_domains": [{"name": name, "count": count} for name, count in domain_counts.most_common(8)],
+        "top_clients": [{"name": name, "count": count} for name, count in client_counts.most_common(8)],
+        "response_codes": [{"name": name, "count": count} for name, count in sorted(response_counts.items(), key=lambda item: (-item[1], item[0]))],
+    }
 
 
 def prometheus_metrics() -> str:
@@ -1543,6 +1578,18 @@ class Handler(SimpleHTTPRequestHandler):
                 rows = db.execute(f"SELECT * FROM query_logs{where} ORDER BY id DESC LIMIT 100 OFFSET ?", (*values, offset)).fetchall()
             logs = [[row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]] for row in rows]
             return self.send_json(200, {"logs": logs, "total": total, "page": page, "page_size": 100, "retained_limit": 2000})
+        if path == "/api/analytics":
+            try:
+                params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=4)
+            except ValueError:
+                return self.send_json(400, {"error": "查询分析参数过多。"})
+            try:
+                hours = int(params.get("hours", ["24"])[0])
+            except ValueError:
+                return self.send_json(400, {"error": "统计时间窗仅支持 1、6 或 24 小时。"})
+            if hours not in {1, 6, 24}:
+                return self.send_json(400, {"error": "统计时间窗仅支持 1、6 或 24 小时。"})
+            return self.send_json(200, query_analytics(hours))
         if path == "/api/state":
             return self.send_json(200, read_state())
         match = re.fullmatch(r"/api/zones/(\d+)/export", path)
