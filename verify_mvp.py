@@ -144,15 +144,23 @@ def main() -> None:
         ipv6_policy_id = created["policy"]["id"]
         status, _ = _api(base, f"/api/policies/{ipv6_policy_id}/enable", {})
         assert status == 200
+        status, ipv6_aaaa_policy = _api(base, "/api/policies", {"name": "固定 AAAA 策略验证", "domain": "fixed-v6.example.test", "network": "::1/128", "line": "内网", "action_type": "answer_aaaa", "target": "2001:db8::46", "priority": 570, "ttl": 35})
+        assert status == 201 and ipv6_aaaa_policy["policy"]["target"] == "2001:db8::46"
+        status, _ = _api(base, f"/api/policies/{ipv6_aaaa_policy['policy']['id']}/enable", {})
+        assert status == 200
         ipv6_runtime = DnsRuntime(server.DB_PATH, host="::1", port=0, timeout=1)
         ipv6_runtime.start()
         dualstack_runtime = DnsRuntime(server.DB_PATH, host="::", port=0, timeout=1)
         dualstack_runtime.start()
         ipv6_answer_udp = dns.query.udp(dns.message.make_query("v6.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
         ipv6_answer_tcp = dns.query.tcp(dns.message.make_query("v6.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
+        ipv6_fixed_aaaa = dns.query.udp(dns.message.make_query("fixed-v6.example.test", "AAAA"), "::1", port=ipv6_runtime.port, timeout=2)
+        ipv6_fixed_a = dns.query.udp(dns.message.make_query("fixed-v6.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
         dualstack_answer = dns.query.udp(dns.message.make_query("fixed.example.test", "A"), "127.0.0.1", port=dualstack_runtime.port, timeout=2)
         assert ipv6_answer_udp.answer[0][0].address == "198.51.100.46"
         assert ipv6_answer_tcp.answer[0][0].address == "198.51.100.46"
+        assert ipv6_fixed_aaaa.answer[0][0].address == "2001:db8::46" and ipv6_fixed_aaaa.answer[0][0].rdtype == dns.rdatatype.AAAA
+        assert ipv6_fixed_a.answer[0][0].address == "203.0.113.8"
         assert dualstack_answer.answer[0][0].address == "192.0.2.42"
         assert ipv6_runtime.info()["endpoint"].startswith("[::1]:")
         status, created = _api(base, "/api/policies", {"name": "IPv6 上游转发验证", "domain": "v6route.example.test", "network": "::1/128", "line": "内网", "action_type": "forward", "target": "ipv6-upstream", "priority": 450, "ttl": 30})
@@ -365,6 +373,7 @@ def main() -> None:
             "runtime": f"127.0.0.1:{listen_port} UDP/TCP",
             "fixed_a_udp_tcp": True,
             "ipv6_client_policy_udp_tcp": True,
+            "ipv6_fixed_aaaa_policy": True,
             "dualstack_listener_ipv4_mapped_policy": True,
             "ipv4_mapped_v6_cidr_matching": True,
             "ipv6_upstream_forward": True,

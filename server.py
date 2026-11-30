@@ -483,6 +483,14 @@ def normalize_policy(payload: dict) -> dict:
             target = str(ipaddress.IPv4Address(target))
         except ValueError:
             raise ValueError("A 记录返回地址必须是有效的 IPv4。")
+    elif action_type == "answer_aaaa":
+        try:
+            parsed_target = ipaddress.IPv6Address(target)
+        except ValueError:
+            raise ValueError("AAAA 记录返回地址必须是有效的 IPv6。")
+        if parsed_target.scope_id is not None:
+            raise ValueError("AAAA 记录不能使用带接口范围的 IPv6 地址。")
+        target = str(parsed_target)
     elif action_type == "answer_pool":
         raw_addresses = [value for value in re.split(r"[,;\s]+", target) if value]
         if len(raw_addresses) < 2 or len(raw_addresses) > 16:
@@ -738,6 +746,8 @@ def build_artifact() -> dict:
             },
             "decision": ({"type": "return_a", "address": row["target"]}
                          if row["action_type"] == "answer"
+                         else {"type": "return_aaaa", "address": row["target"]}
+                         if row["action_type"] == "answer_aaaa"
                          else {"type": "return_a_pool", "addresses": row["target"].split(",")}
                          if row["action_type"] == "answer_pool"
                          else {"type": "forward_group", "group": row["target"]}

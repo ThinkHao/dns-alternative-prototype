@@ -174,6 +174,8 @@ class DnsRuntime:
                 continue
             if row["action_type"] in {"answer", "answer_pool"} and qtype != "A":
                 continue
+            if row["action_type"] == "answer_aaaa" and qtype != "AAAA":
+                continue
             candidates.append({**dict(row), "prefix": network.prefixlen, "exact": not suffix_policy, "domain_length": len(root)})
         candidates.sort(key=lambda row: (-row["priority"], -row["prefix"], -int(row["exact"]), -row["domain_length"], row["id"]))
         return candidates
@@ -297,6 +299,11 @@ class DnsRuntime:
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
                 response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "A", policy["target"]))
                 self._log(client_ip, qname, qtype, "固定 A", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
+                return response.to_wire()
+            if policy and policy["action_type"] == "answer_aaaa":
+                response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
+                response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "AAAA", policy["target"]))
+                self._log(client_ip, qname, qtype, "固定 AAAA", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
                 return response.to_wire()
             if policy and policy["action_type"] == "answer_pool":
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))

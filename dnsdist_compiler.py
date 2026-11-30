@@ -70,6 +70,16 @@ def compile_fragment(artifact: dict) -> dict:
                 raise ValueError(f"策略「{policy.get('name', '')}」的 A 记录地址无效。")
             selectors.append("QTypeRule(DNSQType.A)")
             action = f"SpoofAction({lua_string(address)}, {{ttl={ttl}}})"
+        elif action_type == "return_aaaa":
+            address = str(decision.get("address", ""))
+            try:
+                parsed_address = ipaddress.IPv6Address(address)
+            except ValueError:
+                raise ValueError(f"策略「{policy.get('name', '')}」的 AAAA 记录地址无效。")
+            if parsed_address.scope_id is not None:
+                raise ValueError(f"策略「{policy.get('name', '')}」的 AAAA 记录不能使用带接口范围的 IPv6 地址。")
+            selectors.append("QTypeRule(DNSQType.AAAA)")
+            action = f"SpoofAction({lua_string(str(parsed_address))}, {{ttl={ttl}}})"
         elif action_type == "return_a_pool":
             raw_addresses = decision.get("addresses", [])
             if not isinstance(raw_addresses, list) or len(raw_addresses) < 2 or len(raw_addresses) > 16:
@@ -117,7 +127,7 @@ def compile_fragment(artifact: dict) -> dict:
         "当前输出仅为规则片段，未通过目标 dnsdist 版本的配置语法检查，不可直接加载。",
         "上游组必须先在完整 dnsdist 配置中定义并绑定后端服务器。",
         "egress_line 当前只保留为策略元数据；本片段不会配置物理出口或路由。",
-        "固定 A 和多地址 A 轮询动作只匹配 A 查询；AAAA 和其他类型继续走后续默认规则。",
+        "固定 A、固定 AAAA 和多地址 A 轮询动作分别只匹配各自地址类型；其他类型继续走后续默认规则。",
     ]
     if skipped:
         warnings.append("已排除未启用/待复核策略：" + "、".join(skipped))

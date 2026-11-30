@@ -111,6 +111,15 @@ def _artifact() -> dict:
                 "ttl_seconds": 60,
             },
             {
+                "id": 6,
+                "name": "engine-smoke-fixed-aaaa",
+                "status": "启用",
+                "priority": 106,
+                "match": {"client_cidr": "127.0.0.1/32", "domain": "fixed-v6.test", "domain_mode": "exact"},
+                "decision": {"type": "return_aaaa", "address": "2001:db8::61"},
+                "ttl_seconds": 60,
+            },
+            {
                 "id": 3,
                 "name": "engine-smoke-ipv6-cidr",
                 "status": "启用",
@@ -123,17 +132,17 @@ def _artifact() -> dict:
     }
 
 
-def _addresses(response: dns.message.Message) -> list[str]:
-    return [rdata.address for rrset in response.answer for rdata in rrset if rrset.rdtype == dns.rdatatype.A]
+def _addresses(response: dns.message.Message, rdtype: int) -> list[str]:
+    return [rdata.address for rrset in response.answer for rdata in rrset if rrset.rdtype == rdtype]
 
 
-def _query(name: str, port: int, tcp: bool) -> list[str]:
-    query = dns.message.make_query(name, dns.rdatatype.A)
+def _query(name: str, port: int, tcp: bool, rdtype: int = dns.rdatatype.A) -> list[str]:
+    query = dns.message.make_query(name, rdtype)
     if tcp:
         response = dns.query.tcp(query, "127.0.0.1", port=port, timeout=2)
     else:
         response = dns.query.udp(query, "127.0.0.1", port=port, timeout=2)
-    return _addresses(response)
+    return _addresses(response, rdtype)
 
 
 def _start_upstream(port: int, answer: str) -> tuple[list[object], list[threading.Thread]]:
@@ -383,6 +392,10 @@ def main() -> None:
                 if set(balanced) != {"192.0.2.61", "192.0.2.62"}:
                     transport = "TCP" if tcp else "UDP"
                     raise AssertionError(f"{transport} A pool returned unexpected targets: {balanced}")
+                fixed_aaaa = _query("fixed-v6.test", listener_port, tcp, dns.rdatatype.AAAA)
+                if fixed_aaaa != ["2001:db8::61"]:
+                    transport = "TCP" if tcp else "UDP"
+                    raise AssertionError(f"{transport} AAAA policy returned unexpected targets: {fixed_aaaa}")
             backend_type = "real Recursor" if args.recursor else "mock upstream"
             print(f"dnsdist runtime smoke ({backend_type}; fixed A, A address pool, named pool, default pool, block rule; UDP/TCP): PASS")
 
