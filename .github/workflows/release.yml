@@ -71,4 +71,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --verify-tag --generate-notes --title "DNS Alternative $RELEASE_TAG"
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then exit 0; fi
+          notes_file="RELEASE_NOTES_${RELEASE_TAG#v}.md"
+          if [[ -f "$notes_file" ]]; then
+            gh release create "$RELEASE_TAG" --verify-tag --notes-file "$notes_file" --title "DNS Alternative $RELEASE_TAG"
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes --title "DNS Alternative $RELEASE_TAG"
+          fi

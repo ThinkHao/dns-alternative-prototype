@@ -1,0 +1,25 @@
+# DNS Alternative v0.5.0
+
+## 新增能力
+
+- 支持 IPv6 客户端策略、IPv6 上游与 IPv6 监听；提供本机权威区域和 BIND 区域文件导入/导出。
+- 增加 NXDOMAIN / REFUSED 域名拦截、A 多地址轮询和可选 TCP / HTTP 健康检查。
+- 增加 Prometheus `/metrics` 低基数指标。
+- 管理 API 可配置单管理员密码；登录会话有效期 8 小时，支持来源校验、退出和安全 Cookie。
+- 递归转发增加客户端 CIDR 白名单。默认允许回环地址、RFC1918 私网和 IPv6 ULA；不在白名单内的递归请求返回 REFUSED。权威区域仍能响应公网查询。
+- Actions 验证 Windows、macOS、Linux 的 Python 3.11 / 3.13，构建 Docker Compose 镜像并执行 dnsdist / Recursor 查询检查。
+
+## 部署注意
+
+- 局域网部署应把 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄到真实客户端网段，并在主机防火墙配置相同范围。通过非私网网段访问的递归客户端必须显式加入白名单。
+- 管理页面默认只映射宿主机回环地址。远程管理应设置至少 12 字符的 `DNS_ALT_ADMIN_PASSWORD`、配置 `DNS_ALT_ALLOWED_HOSTS`，并通过同机 HTTPS 反向代理访问。
+- SQLite 数据保存在持久卷；升级前仍建议从控制台导出配置备份。
+
+## 产品边界
+
+本版本面向单机递归转发与权威 DNS 替代场景。DNSSEC 验证/签名、DoT / DoH、AXFR / IXFR、多节点配置下发、用户角色 / SSO 和外部审计尚未实现；集群页仍是静态样例。
+
+## 验证
+
+- 多平台 Actions：<https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/46407297275>
+- 测试机使用 Rocky Linux 9.5、Podman 5.2.2 临时运行当前源码；API 密码会话和 DNS 递归 ACL 查询通过，测试容器与端口已清理。
