@@ -4,7 +4,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Container]
-Image=ghcr.io/thinkhao/dns-alternative-prototype:v0.4.1
+Image=ghcr.io/thinkhao/dns-alternative-prototype:v0.4.2
 ContainerName=dns-alternative
 Pull=missing
 Environment=DNS_ALT_API_HOST=0.0.0.0
