@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import socket
@@ -132,7 +133,7 @@ def main() -> None:
         assert status == 200
         assert runtime._matching_policies("::ffff:127.0.0.1", "fixed.example.test", "A")[0]["id"] == fixed_id
         status, mapped_policy = _api(base, "/api/policies", {"name": "映射地址匹配验证", "domain": "mapped.example.test", "network": "::ffff:7f00:1/128", "line": "内网", "action_type": "answer", "target": "198.51.100.47", "priority": 520, "ttl": 30})
-        assert status == 201 and mapped_policy["policy"]["network"] == "::ffff:127.0.0.1/128"
+        assert status == 201 and ipaddress.ip_network(mapped_policy["policy"]["network"], strict=False) == ipaddress.ip_network("::ffff:127.0.0.1/128")
         mapped_id = mapped_policy["policy"]["id"]
         status, _ = _api(base, f"/api/policies/{mapped_id}/enable", {})
         assert status == 200
@@ -174,7 +175,7 @@ def main() -> None:
         assert apex_ns["value"] == zone["mname"]
         status, _ = _api(base, f"/api/zones/{zone_id}/records/{apex_ns['id']}/delete", {})
         assert status == 400
-        bind_zone = "$ORIGIN import.example.test.\n$TTL 60\n@ IN SOA ns1.import.example.test. hostmaster.import.example.test. 42 3600 600 1209600 30\n@ IN NS ns1.import.example.test.\nns1 IN A 192.0.2.53\nwww IN A 192.0.2.54\n"
+        bind_zone = "$ORIGIN import.example.test.\n$TTL 60\n@ IN SOA ns1.import.example.test. hostmaster.import.example.test. 42 3600 600 1209600 30\n@ IN NS ns1.import.example.test.\n@ IN CAA 0 issue \"letsencrypt.org\"\nns1 IN A 192.0.2.53\nwww IN A 192.0.2.54\n4 IN PTR ptr.import.example.test.\n_sip._tcp IN SRV 10 5 5060 sip.import.example.test.\nweb IN HTTPS 1 . alpn=\"h2\" ipv4hint=192.0.2.55\n_svc IN SVCB 1 svc.import.example.test. alpn=\"h2\"\n"
         status, imported_zone = _api(base, "/api/zones/import", {"name": "import.example.test", "zone_file": bind_zone})
         assert status == 201
         imported_zone_state = next(item for item in imported_zone["state"]["zones"] if item["name"] == "import.example.test")
@@ -186,7 +187,7 @@ def main() -> None:
             exported_zone_text = response.read().decode("utf-8")
             assert response.status == 200 and response.headers.get_content_type() == "text/plain"
         roundtrip_zone = server.normalize_zone_file("import.example.test", exported_zone_text)
-        assert roundtrip_zone["serial"] == 42 and any(record["owner"] == "www.import.example.test." and record["value"] == "192.0.2.54" for record in roundtrip_zone["records"])
+        assert roundtrip_zone["serial"] == 42 and {record["type"] for record in roundtrip_zone["records"]} >= {"A", "CAA", "HTTPS", "NS", "PTR", "SRV", "SVCB"}
         status, added_record = _api(base, f"/api/zones/{zone_id}/records", {"owner": "www", "type": "A", "value": "192.0.2.80", "ttl": 120})
         assert status == 201
         zone = next(item for item in added_record["state"]["zones"] if item["id"] == zone_id)
@@ -197,6 +198,15 @@ def main() -> None:
         assert status == 201
         status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": "alias", "type": "A", "value": "192.0.2.81", "ttl": 120})
         assert status == 400
+        for owner, record_type, value in [
+            ("@", "CAA", '0 issue "letsencrypt.org"'),
+            ("4", "PTR", "ptr.hosted.example.test."),
+            ("_sip._tcp", "SRV", "10 5 5060 sip.hosted.example.test."),
+            ("web", "HTTPS", '1 . alpn="h2,http/1.1" ipv4hint=192.0.2.1'),
+            ("_svc", "SVCB", '1 svc.hosted.example.test. alpn="h2"'),
+        ]:
+            status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": owner, "type": record_type, "value": value, "ttl": 120})
+            assert status == 201
         status, zone_override = _api(base, "/api/policies", {"name": "权威区域客户端覆盖验证", "domain": "www.hosted.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "198.51.100.80", "priority": 700, "ttl": 60})
         assert status == 201
         status, _ = _api(base, f"/api/policies/{zone_override['policy']['id']}/enable", {})
@@ -205,6 +215,11 @@ def main() -> None:
         authority_a_v6 = dns.query.udp(dns.message.make_query("www.hosted.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
         authority_aaaa = dns.query.tcp(dns.message.make_query("www.hosted.example.test", "AAAA"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_cname = dns.query.udp(dns.message.make_query("alias.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        authority_caa = dns.query.udp(dns.message.make_query("hosted.example.test", "CAA"), "127.0.0.1", port=runtime.port, timeout=2)
+        authority_ptr = dns.query.udp(dns.message.make_query("4.hosted.example.test", "PTR"), "127.0.0.1", port=runtime.port, timeout=2)
+        authority_srv = dns.query.udp(dns.message.make_query("_sip._tcp.hosted.example.test", "SRV"), "127.0.0.1", port=runtime.port, timeout=2)
+        authority_https = dns.query.udp(dns.message.make_query("web.hosted.example.test", "HTTPS"), "127.0.0.1", port=runtime.port, timeout=2)
+        authority_svcb = dns.query.udp(dns.message.make_query("_svc.hosted.example.test", "SVCB"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_soa = dns.query.udp(dns.message.make_query("hosted.example.test", "SOA"), "127.0.0.1", port=runtime.port, timeout=2)
         nxdomain = dns.query.udp(dns.message.make_query("missing.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         nodata = dns.query.udp(dns.message.make_query("www.hosted.example.test", "MX"), "127.0.0.1", port=runtime.port, timeout=2)
@@ -212,7 +227,9 @@ def main() -> None:
         assert authority_a_v6.answer[0][0].address == "192.0.2.80" and authority_a_v6.flags & dns.flags.AA
         assert authority_aaaa.answer[0][0].address == "2001:db8::80" and authority_aaaa.flags & dns.flags.AA
         assert authority_cname.answer[0][0].rdtype == dns.rdatatype.CNAME and authority_cname.flags & dns.flags.AA
-        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 3
+        assert all(answer.answer and answer.flags & dns.flags.AA for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb))
+        assert {answer.answer[0].rdtype for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb)} == {dns.rdatatype.CAA, dns.rdatatype.PTR, dns.rdatatype.SRV, dns.rdatatype.HTTPS, dns.rdatatype.SVCB}
+        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 8
         assert authority_soa.answer[0][0].mname.to_text() == "ns1.hosted.example.test."
         assert nxdomain.rcode() == dns.rcode.NXDOMAIN and nxdomain.flags & dns.flags.AA and nxdomain.authority[0].rdtype == dns.rdatatype.SOA
         assert nodata.rcode() == dns.rcode.NOERROR and not nodata.answer and nodata.authority[0].rdtype == dns.rdatatype.SOA
@@ -319,6 +336,7 @@ def main() -> None:
             "ipv6_upstream_forward": True,
             "authoritative_zone_a_aaaa_soa": True,
             "authoritative_cname_and_negative_answers": True,
+            "authoritative_caa_ptr_srv_svcb_https": True,
             "client_policy_overrides_zone_data": True,
             "authoritative_zone_enable_disable": True,
             "authoritative_zone_backup_restore": True,

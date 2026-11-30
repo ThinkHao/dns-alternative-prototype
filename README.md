@@ -5,7 +5,7 @@
 ## 功能范围
 
 - 按客户端 IPv4/IPv6 CIDR、域名精确匹配或通配后缀、优先级匹配策略。
-- 管理单机权威区域和 A、AAAA、CNAME、MX、NS、TXT 记录；支持 BIND 区域文件导入/导出，自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
+- 管理单机权威区域和 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；支持 BIND 区域文件导入/导出，自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
 - DNS 使用 UDP/TCP；日志保留最近 2000 条，界面显示最近 200 条。
 - 查询日志与变更记录可以导出为 UTF-8 CSV，范围分别为当前筛选后的最近 200 条和最近 50 条。

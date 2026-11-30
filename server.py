@@ -39,6 +39,7 @@ if PORT < 1 or PORT > 65535:
 if DNS_PORT < 1024 or DNS_PORT > 65535:
     raise ValueError("DNS_ALT_DNS_PORT 必须为 1024 至 65535 的高位端口。")
 ALLOWED_LINES = {"教育网", "中国电信", "中国联通", "中国移动", "备用线路", "内网"}
+ZONE_RECORD_TYPES = {"A", "AAAA", "CAA", "CNAME", "HTTPS", "MX", "NS", "PTR", "SRV", "SVCB", "TXT"}
 RUNTIME = None
 
 
@@ -546,8 +547,8 @@ def normalize_zone_record(payload: dict, zone_name: str) -> dict:
         owner = owner_text
 
     record_type = str(payload.get("type", "")).strip().upper()
-    if record_type not in {"A", "AAAA", "CNAME", "MX", "NS", "TXT"}:
-        raise ValueError("当前支持 A、AAAA、CNAME、MX、NS 和 TXT 记录。")
+    if record_type not in ZONE_RECORD_TYPES:
+        raise ValueError("当前支持 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB 和 TXT 记录。")
     value = str(payload.get("value", "")).strip()
     try:
         ttl = int(payload.get("ttl", 300))
@@ -656,12 +657,11 @@ def normalize_zone_file(zone_name: str, text: str) -> dict:
         raise ValueError("区域文件必须包含一条区域顶点 SOA 记录。")
     soa = next(iter(soa_rrset))
     records = []
-    supported = {"A", "AAAA", "CNAME", "MX", "NS", "TXT"}
     for owner, rdataset in parsed.iterate_rdatasets():
         if rdataset.rdtype == dns.rdatatype.SOA:
             continue
         record_type = dns.rdatatype.to_text(rdataset.rdtype)
-        if record_type not in supported:
+        if record_type not in ZONE_RECORD_TYPES:
             raise ValueError(f"区域文件包含当前不支持的 {record_type} 记录。")
         for rdata in rdataset:
             records.append({
