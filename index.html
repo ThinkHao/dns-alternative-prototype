@@ -245,14 +245,14 @@
       </section>
 
       <section class="page hidden" data-view="logs">
-        <div class="page-head"><div><h1>查询日志</h1><p class="lead">检索本机 DNS 查询的客户端、域名、记录类型和响应码</p></div><div class="head-right"><button class="btn" onclick="loadServerState()">刷新</button><button class="btn" onclick="toast('日志导出待接入')">导出</button></div></div>
-        <div class="section"><div class="section-head"><h2>最近请求</h2><div class="toolbar"><input class="filter" id="logFilter" placeholder="搜索域名或客户端 IP" aria-label="搜索查询日志"></div></div><div class="section-body table-wrap content-table"><table><thead><tr><th>时间</th><th>客户端</th><th>查询名称</th><th>类型</th><th>响应</th><th>线路</th><th>耗时</th></tr></thead><tbody id="logTable"></tbody></table></div></div>
+        <div class="page-head"><div><h1>查询日志</h1><p class="lead">检索本机 DNS 查询的客户端、域名、记录类型和响应码</p></div><div class="head-right"><button class="btn" onclick="loadServerState()">刷新</button><button class="btn" onclick="exportQueryLogs()">导出当前列表</button></div></div>
+        <div class="section"><div class="section-head"><h2>最近请求</h2><div class="toolbar"><span class="section-meta">最多 200 条</span><input class="filter" id="logFilter" placeholder="搜索域名或客户端 IP" aria-label="搜索查询日志"></div></div><div class="section-body table-wrap content-table"><table><thead><tr><th>时间</th><th>客户端</th><th>查询名称</th><th>类型</th><th>响应</th><th>线路</th><th>耗时</th></tr></thead><tbody id="logTable"></tbody></table></div></div>
         <div class="demo-strip"><strong>日志说明</strong><span>本机 API 模式显示真实本机请求；直接打开静态页面时显示样例数据，最多保留最近 2000 条。</span></div>
       </section>
 
       <section class="page hidden" data-view="audit">
-        <div class="page-head"><div><h1>变更记录</h1><p class="lead">记录配置预览、校验、发布与回滚操作</p></div><div class="head-right"><button class="btn" onclick="toast('原型阶段：审计导出待接入')">导出记录</button></div></div>
-        <div class="section"><div class="section-head"><h2>操作时间线</h2><span class="section-meta">只展示本地原型会话内事件</span></div><ul class="event-list" id="auditEvents"></ul></div>
+        <div class="page-head"><div><h1>变更记录</h1><p class="lead">记录配置预览、校验、发布与回滚操作</p></div><div class="head-right"><button class="btn" onclick="exportAuditEvents()">导出当前记录</button></div></div>
+        <div class="section"><div class="section-head"><h2>操作时间线</h2><span class="section-meta">最近 50 条；未连接 API 时为样例</span></div><ul class="event-list" id="auditEvents"></ul></div>
       </section>
     </main>
   </div>
@@ -346,6 +346,38 @@
     const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const shortLogTime = value => { const text = String(value); return text.includes('T') ? text.split('T').pop().slice(0, 8) : text.slice(0, 8); };
     const targetLabel = policy => policy.action_type === 'forward' ? `上游组 ${policy.target}` : `A ${policy.target}`;
+    function filteredQueryLogs() {
+      const filter = (document.getElementById('logFilter')?.value || '').trim().toLowerCase();
+      return state.logs.filter(row => row.join(' ').toLowerCase().includes(filter));
+    }
+    function exportCsv(filename, headers, rows) {
+      const cell = value => {
+        let text = String(value ?? '');
+        if (/^[\s]*[=+\-@]/.test(text)) text = `'${text}`;
+        return `"${text.replace(/"/g, '""')}"`;
+      };
+      const contents = [headers, ...rows].map(row => row.map(cell).join(',')).join('\r\n');
+      const url = URL.createObjectURL(new Blob(['\ufeff', contents], {type:'text/csv;charset=utf-8'}));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    function exportQueryLogs() {
+      if (!window.apiConnected) { toast('请连接本机 API 后导出真实查询日志'); return; }
+      const rows = filteredQueryLogs();
+      if (!rows.length) { toast('当前没有可导出的查询记录'); return; }
+      exportCsv(`dns-query-logs-${new Date().toISOString().slice(0, 10)}.csv`, ['时间','客户端 IP','查询名称','类型','响应码','命中线路','耗时'], rows);
+      toast(`已导出 ${rows.length} 条查询记录`);
+    }
+    function exportAuditEvents() {
+      if (!window.apiConnected) { toast('请连接本机 API 后导出变更记录'); return; }
+      if (!state.events.length) { toast('当前没有可导出的变更记录'); return; }
+      const rows = state.events.map(event => [event.time, event.actor, event.text]);
+      exportCsv(`dns-audit-events-${new Date().toISOString().slice(0, 10)}.csv`, ['时间','操作人','变更内容'], rows);
+      toast(`已导出 ${rows.length} 条变更记录`);
+    }
     function navigate(page) {
       document.querySelectorAll('.nav button').forEach(button => button.classList.toggle('active', button.dataset.page === page));
       document.querySelectorAll('.page').forEach(view => view.classList.toggle('hidden', view.dataset.view !== page));
@@ -385,8 +417,7 @@
       document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(group => `<tr><td class="name">${esc(group.name)}</td><td>${group.servers.map(server => `${esc(server.address)}:${esc(server.port)}`).join('<span class="sub">、</span>')}</td><td>${group.is_default ? '<span class="status">默认</span>' : '<span class="section-meta">—</span>'}</td><td><button class="row-action" onclick="editUpstream('${esc(group.name)}')">编辑</button> <button class="row-action" onclick="deleteUpstream('${esc(group.name)}')">删除</button></td></tr>`).join('') : '<tr><td colspan="4" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
       document.getElementById('upstreamOptions').innerHTML = upstreamList.map(group => `<option value="${esc(group.name)}"></option>`).join('');
       if (runtime?.endpoint) document.getElementById('dnsEndpointNote').textContent = `本机 DNS 入口 ${runtime.endpoint}（UDP/TCP）；默认上游组需由你配置。`;
-      const logFilter = (document.getElementById('logFilter')?.value || '').trim().toLowerCase();
-      const logs = state.logs.filter(row => row.join(' ').toLowerCase().includes(logFilter));
+      const logs = filteredQueryLogs();
       document.getElementById('logTable').innerHTML = logs.length ? logs.map(row => `<tr>${row.map((cell, i) => `<td class="${i === 2 ? 'name' : ''}">${esc(cell)}</td>`).join('')}</tr>`).join('') : '<tr><td colspan="7" class="empty">没有匹配的日志</td></tr>';
       const eventsMarkup = state.events.map(e => `<li>${esc(e.text)}<span class="event-time">${esc(e.time)}</span></li>`).join('');
       document.getElementById('auditEvents').innerHTML = eventsMarkup;
