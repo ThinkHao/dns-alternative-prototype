@@ -221,6 +221,12 @@ class DnsRuntime:
             result["target_health"] = health_state
         return result
 
+    def clear_response_cache(self) -> int:
+        with self._lock:
+            cleared_entries = len(self._response_cache)
+            self._response_cache.clear()
+            return cleared_entries
+
     @staticmethod
     def _probe_signature(policy: dict) -> tuple:
         return (policy["domain"], policy["target"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"])

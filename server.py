@@ -1655,6 +1655,14 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(200, {"domain_count": len(domains), "duplicate_count": duplicates, "invalid_count": len(invalid), "invalid_lines": invalid[:20], "sample": domains[:10]})
             if path == "/api/blocklists":
                 return self.save_blocklist(payload)
+            if path == "/api/cache/clear":
+                if RUNTIME is None:
+                    return self.send_json(503, {"error": "DNS 运行时尚未启动。"})
+                cleared_entries = RUNTIME.clear_response_cache()
+                stamp = now_text()
+                with connect() as db:
+                    db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"清空本机上游响应缓存，共 {cleared_entries} 条", "管理员", stamp))
+                return self.send_json(200, {"cleared_entries": cleared_entries, "state": read_state()})
             if path == "/api/policies":
                 return self.create_policy(payload)
             if path == "/api/zones/import":

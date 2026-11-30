@@ -15,6 +15,7 @@
 - 客户端可通过 `/dns-query` 使用 DNS-over-HTTPS，支持 RFC 8484 GET/POST；HTTPS 由同机反向代理终止，转发客户端地址后仍按递归 CIDR 策略检查。
 - DNS 使用 UDP/TCP，DNS/TCP 持久连接可连续处理多个查询；日志保留最近 2000 条，控制台按 100 条分页并可跨保留窗口检索。查询分析支持 1/6/24 小时时间窗、热门域名与客户端、响应码和拦截数；统计只基于当前最多 2000 条留存日志。
 - 上游转发缓存正、负响应：正答遵守响应 RR TTL，NXDOMAIN/NODATA 负答按 SOA TTL 与 SOA.MINIMUM 的较小值过期；负答必须包含 SOA，且不缓存 SERVFAIL 或无 SOA 依据的负答。容量最多 4096 条，缓存位于单进程内，重启后清空。
+- 运行总览显示当前上游缓存条目，管理员可手动清空缓存；操作仅影响内存缓存并记入审计，不清零累计命中/未命中计数。
 - 递归转发按客户端 CIDR 白名单控制；默认允许回环、RFC1918 私网和 IPv6 ULA，其他来源收到 REFUSED。此限制只作用于递归上游，已配置的权威区域仍可公开应答；可通过 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄为实际客户端网段。
 - 查询日志显示处理动作并导出当前筛选页（最多 100 条）；变更记录导出最近 50 条，格式均为 UTF-8 CSV。
 - 运行总览显示本机 DNS 状态、策略/上游组数量、最近请求和当前 QPS；QPS 按浏览器 5 秒轮询本机进程计数估算，进程重启后计数归零。
@@ -176,6 +177,7 @@ sh ./run.sh
 - `GET /api/logs?q=example.com&page=1`：检索最近保留的 2000 条 DNS 查询日志，按 100 条分页。
 - `GET /api/analytics?hours=1|6|24`：按所选时间窗汇总最近 2000 条留存日志中的查询量、热门域名/客户端、响应码及拦截数。
 - `GET /api/health`：API 与 DNS 运行时状态；DNS 未启动时返回 HTTP 503。
+- `POST /api/cache/clear`：清空本机 DNS 运行时的上游响应缓存并写入审计事件；累计命中/未命中计数保留。
 - `GET /metrics`：Prometheus 0.0.4 文本格式的低基数运行指标。
 - `GET /api/config/export`、`POST /api/config/import`：导出/导入 `dns-local-config/v1` 配置。
 - `POST /api/blocklists/preview`、`POST /api/blocklists`：校验并导入/替换本地威胁域名清单；来源同名时整库替换，域名库状态和内容会进入回滚快照及配置备份。

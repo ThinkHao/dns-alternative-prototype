@@ -185,7 +185,7 @@
       <section class="page" data-view="overview">
         <div class="page-head">
           <div><h1>运行总览</h1><p class="lead">本机 DNS 监听、查询速率与策略配置状态</p></div>
-          <div class="head-right"><span class="state-label"><i></i><span id="runtimeStatus">等待本机 API</span></span><button class="btn" onclick="loadServerState()">刷新状态</button><button class="btn" onclick="openPreview()">预览并校验</button></div>
+          <div class="head-right"><span class="state-label"><i></i><span id="runtimeStatus">等待本机 API</span></span><button class="btn" onclick="loadServerState()">刷新状态</button><button class="btn" id="clearCacheButton" onclick="clearUpstreamCache()" disabled>清空上游缓存</button><button class="btn" onclick="openPreview()">预览并校验</button></div>
         </div>
         <div class="metrics">
           <div class="metric"><div class="metric-label">最近 5 秒平均查询速率</div><div class="metric-value"><span id="overviewQps">—</span> <small style="font-size:11px;font-weight:550">QPS</small></div><div class="metric-foot" id="overviewQpsFoot">等待本机 DNS 采样</div></div>
@@ -200,6 +200,7 @@
               <div class="preview-line"><span>监听地址</span><strong id="overviewListener">—</strong></div>
               <div class="preview-line"><span>服务状态</span><strong id="overviewListenerStatus">等待 API</strong></div>
               <div class="preview-line"><span>本次启动已处理查询</span><strong id="overviewQueryCount">—</strong></div>
+              <div class="preview-line"><span>当前上游缓存条目</span><strong id="overviewCacheEntries">—</strong></div>
             </div>
           </section>
           <section class="section">
@@ -582,6 +583,8 @@
       document.getElementById('overviewDefaultUpstream').textContent = defaultUpstream ? `默认：${defaultUpstream.name}` : '未设置默认上游';
       document.getElementById('overviewListener').textContent = runtime.endpoint || '—';
       document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? 'API 未连接' : running ? '运行中' : '已停止';
+      document.getElementById('overviewCacheEntries').textContent = window.apiConnected ? Number(runtime.cache_entries || 0).toLocaleString('zh-CN') : '—';
+      document.getElementById('clearCacheButton').disabled = !window.apiConnected || !running;
       document.getElementById('overviewDnsTransports').textContent = window.apiConnected && runtime.transports?.length ? runtime.transports.map(value => value.toUpperCase()).join(' / ') : '—';
       document.getElementById('overviewQueryCount').textContent = window.apiConnected ? Number(runtime.query_count || 0).toLocaleString('zh-CN') : '—';
       document.getElementById('overviewLogs').innerHTML = state.logs.length ? state.logs.slice(0, 5).map(row => `<tr><td>${esc(shortLogTime(row[0]))}</td><td class="name">${esc(row[2])}<span class="sub">${esc(row[1])}</span></td><td>${esc(row[3])}<span class="sub">${esc(row[4])} · ${esc(row[5])} · ${esc(row[7])}</span></td><td>${esc(row[6])}</td></tr>`).join('') : '<tr><td colspan="4" class="empty">暂无查询记录</td></tr>';
@@ -835,6 +838,21 @@
         querySamples = [];
         document.getElementById('runtimeStatus').textContent = '本机 API 未连接';
         render();
+      }
+    }
+    async function clearUpstreamCache() {
+      const button = document.getElementById('clearCacheButton');
+      button.disabled = true;
+      try {
+        const response = await fetch('/api/cache/clear', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '上游缓存清理失败');
+        applyServerState(result.state);
+        toast(`已清空 ${Number(result.cleared_entries || 0).toLocaleString('zh-CN')} 条上游缓存`);
+      } catch (error) {
+        toast(`清空上游缓存失败：${error.message}`);
+      } finally {
+        button.disabled = !window.apiConnected || !state.dns_runtime?.running;
       }
     }
     async function policyAction(id, action) {

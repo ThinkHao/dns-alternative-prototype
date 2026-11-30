@@ -153,6 +153,7 @@ def _verify_management_auth(base: str) -> None:
         assert _auth_api(opener, base, "/api/config/export")[0] == 401
         assert _auth_api(opener, base, "/api/logs")[0] == 401
         assert _auth_api(opener, base, "/api/upstreams/test", {"name": "auth-probe", "servers": ["127.0.0.1"]})[0] == 401
+        assert _auth_api(opener, base, "/api/cache/clear", {})[0] == 401
         assert _auth_api(opener, base, "/api/login", {"password": "wrong-password"})[0] == 401
         status, _, _ = _auth_api(opener, base, "/api/login", {"password": server.ADMIN_PASSWORD}, headers={"Origin": base})
         assert status == 200 and len(cookie_jar) == 1
@@ -294,6 +295,8 @@ def main() -> None:
         assert status == 503 and not unhealthy["ok"]
         status, unavailable_test = _api(base, "/api/upstreams/test", {"name": "runtime-down", "servers": ["127.0.0.1"]})
         assert status == 503 and "尚未启动" in unavailable_test["error"]
+        status, unavailable_cache = _api(base, "/api/cache/clear", {})
+        assert status == 503 and "尚未启动" in unavailable_cache["error"]
         server.RUNTIME = runtime
         status, health = _api(base, "/api/health")
         assert status == 200 and health["dns_runtime"]["running"]
@@ -492,6 +495,13 @@ def main() -> None:
         refreshed_cache = dns.query.udp(cache_second_query, "127.0.0.1", port=runtime.port, timeout=2)
         assert refreshed_cache.answer[0][0].address == "203.0.113.8"
         assert runtime.info()["cache_misses"] == cache_misses_before_expiry + 1
+        cache_counters_before_clear = runtime.info()
+        status, cleared_cache = _api(base, "/api/cache/clear", {})
+        assert status == 200 and cleared_cache["cleared_entries"] >= 1
+        assert cleared_cache["state"]["dns_runtime"]["cache_entries"] == 0
+        assert cleared_cache["state"]["dns_runtime"]["cache_hits"] == cache_counters_before_clear["cache_hits"]
+        assert cleared_cache["state"]["dns_runtime"]["cache_misses"] == cache_counters_before_clear["cache_misses"]
+        assert any("清空本机上游响应缓存" in event["text"] for event in cleared_cache["state"]["events"])
         missing_query = dns.message.make_query("missing.example.test", "A")
         missing_first = dns.query.udp(missing_query, "127.0.0.1", port=runtime.port, timeout=2)
         nodata_query = dns.message.make_query("nodata.example.test", "TXT")
@@ -1252,6 +1262,7 @@ def main() -> None:
             "upstream_nodata_negative_cache_uses_soa_ttl": True,
             "upstream_negative_without_soa_is_not_cached": True,
             "upstream_cache_bypasses_tsig_and_edns_options": True,
+            "upstream_cache_manual_clear_auth_audit_and_metrics": True,
             "policy_domain_block_nxdomain_refused": True,
             "local_blocklist_preview_import_idna_hosts_suffix_matching_and_dnsdist_export": True,
             "blocklist_client_cidr_and_priority_exception": True,
