@@ -70,6 +70,19 @@ def compile_fragment(artifact: dict) -> dict:
                 raise ValueError(f"策略「{policy.get('name', '')}」的 A 记录地址无效。")
             selectors.append("QTypeRule(DNSQType.A)")
             action = f"SpoofAction({lua_string(address)}, {{ttl={ttl}}})"
+        elif action_type == "return_a_pool":
+            raw_addresses = decision.get("addresses", [])
+            if not isinstance(raw_addresses, list) or len(raw_addresses) < 2 or len(raw_addresses) > 16:
+                raise ValueError(f"策略「{policy.get('name', '')}」的 A 轮询地址数量无效。")
+            try:
+                addresses = [str(ipaddress.IPv4Address(address)) for address in raw_addresses]
+            except (ValueError, TypeError):
+                raise ValueError(f"策略「{policy.get('name', '')}」包含无效的 A 轮询地址。")
+            if len(set(addresses)) != len(addresses):
+                raise ValueError(f"策略「{policy.get('name', '')}」的 A 轮询地址不能重复。")
+            selectors.append("QTypeRule(DNSQType.A)")
+            lua_addresses = "{" + ", ".join(lua_string(address) for address in addresses) + "}"
+            action = f"SpoofAction({lua_addresses}, {{ttl={ttl}}})"
         elif action_type == "block_nxdomain":
             action = "RCodeAction(DNSRCode.NXDOMAIN)"
         elif action_type == "block_refused":
@@ -104,7 +117,7 @@ def compile_fragment(artifact: dict) -> dict:
         "当前输出仅为规则片段，未通过目标 dnsdist 版本的配置语法检查，不可直接加载。",
         "上游组必须先在完整 dnsdist 配置中定义并绑定后端服务器。",
         "egress_line 当前只保留为策略元数据；本片段不会配置物理出口或路由。",
-        "固定 A 动作只匹配 A 查询；AAAA 和其他类型继续走后续默认规则。",
+        "固定 A 和多地址 A 轮询动作只匹配 A 查询；AAAA 和其他类型继续走后续默认规则。",
     ]
     if skipped:
         warnings.append("已排除未启用/待复核策略：" + "、".join(skipped))

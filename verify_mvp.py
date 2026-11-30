@@ -273,6 +273,20 @@ def main() -> None:
         assert default_tcp.answer[0][0].address == "203.0.113.8"
         assert aaaa.answer[0][0].address == "2001:db8::8"
 
+        status, _ = _api(base, "/api/policies", {"name": "无效 A 轮询验证", "domain": "bad-pool.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer_pool", "target": "192.0.2.101,192.0.2.101", "priority": 700, "ttl": 30})
+        assert status == 400
+        status, a_pool = _api(base, "/api/policies", {"name": "A 多地址轮询验证", "domain": "balance.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer_pool", "target": "192.0.2.101, 192.0.2.102", "priority": 700, "ttl": 30})
+        assert status == 201 and a_pool["policy"]["target"] == "192.0.2.101,192.0.2.102"
+        status, _ = _api(base, f"/api/policies/{a_pool['policy']['id']}/enable", {})
+        assert status == 200
+        balance_one = dns.query.udp(dns.message.make_query("balance.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        balance_two = dns.query.udp(dns.message.make_query("balance.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        balanced_addresses = [rdata.address for rdata in balance_one.answer[0]]
+        next_balanced_addresses = [rdata.address for rdata in balance_two.answer[0]]
+        assert set(balanced_addresses) == {"192.0.2.101", "192.0.2.102"} and next_balanced_addresses == list(reversed(balanced_addresses)), f"A 轮询顺序异常：{balanced_addresses} -> {next_balanced_addresses}"
+        balance_aaaa = dns.query.udp(dns.message.make_query("balance.example.test", "AAAA"), "127.0.0.1", port=listen_port, timeout=2)
+        assert balance_aaaa.answer[0][0].address == "2001:db8::8"
+
         status, blocked = _api(base, "/api/policies", {"name": "恶意域名拦截验证", "domain": "*.blocked.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "block_nxdomain", "priority": 800, "ttl": 30})
         assert status == 201 and blocked["policy"]["target"] == "NXDOMAIN"
         status, _ = _api(base, f"/api/policies/{blocked['policy']['id']}/enable", {})
@@ -335,6 +349,7 @@ def main() -> None:
         assert len(logs) >= 7
         assert any(row[2] == "route.example.test" and row[5] == "默认上游" for row in logs)
         assert any(row[2] == "www.route.example.test" and row[5] == "教育网" for row in logs)
+        assert any(row[2] == "balance.example.test" and row[7] == "A 轮询" for row in logs)
         assert any(row[2] == "denied.example.test" and row[4] == "REFUSED" and row[7] == "策略拦截" for row in logs)
 
         status, preview = _api(base, "/api/preview", {})
@@ -364,6 +379,7 @@ def main() -> None:
             "suffix_forward": True,
             "suffix_root_uses_default": True,
             "default_forward_tcp": True,
+            "policy_a_multi_address_round_robin": True,
             "policy_domain_block_nxdomain_refused": True,
             "aaaa_falls_back": True,
             "policy_toggle_updates_runtime": True,

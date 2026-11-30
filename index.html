@@ -262,7 +262,7 @@
           <div class="field"><label for="pDomain">域名后缀</label><input id="pDomain" name="domain" required placeholder="learn.example.edu.cn"></div>
           <div class="field"><label for="pNetwork">客户端网段（IPv4 / IPv6）</label><input id="pNetwork" name="network" required placeholder="10.20.0.0/16 或 fd00::/64"></div>
           <div class="field"><label for="pLine">出口线路</label><select id="pLine" name="line"><option>教育网</option><option>中国电信</option><option>中国联通</option><option>中国移动</option><option>备用线路</option><option>内网</option></select></div>
-          <div class="field"><label for="pAction">解析动作</label><select id="pAction" name="action_type"><option value="answer">返回固定 A 记录</option><option value="forward">转发到上游组</option><option value="block_nxdomain">拦截并返回 NXDOMAIN</option><option value="block_refused">拦截并返回 REFUSED</option></select></div>
+          <div class="field"><label for="pAction">解析动作</label><select id="pAction" name="action_type"><option value="answer">返回固定 A 记录</option><option value="answer_pool">A 多地址轮询</option><option value="forward">转发到上游组</option><option value="block_nxdomain">拦截并返回 NXDOMAIN</option><option value="block_refused">拦截并返回 REFUSED</option></select></div>
           <div class="field"><label id="targetLabel" for="pTarget">A 记录返回地址（IPv4）</label><input id="pTarget" name="target" required placeholder="10.20.8.15"></div>
           <datalist id="upstreamOptions"></datalist>
           <div class="field"><label for="pPriority">策略优先级</label><input id="pPriority" name="priority" type="number" min="0" max="10000" value="100" required><span class="section-meta">数值越大越优先</span></div>
@@ -387,7 +387,7 @@
     const titles = { overview: '运行总览', policies: '解析策略', upstreams: '上游组', zones: '权威域名', nodes: '节点集群', logs: '查询日志', audit: '变更记录' };
     const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const shortLogTime = value => { const text = String(value); return text.includes('T') ? text.split('T').pop().slice(0, 8) : text.slice(0, 8); };
-    const targetLabel = policy => policy.action_type === 'forward' ? `上游组 ${policy.target}` : policy.action_type.startsWith('block_') ? `拦截 ${policy.target}` : `A ${policy.target}`;
+    const targetLabel = policy => policy.action_type === 'forward' ? `上游组 ${policy.target}` : policy.action_type.startsWith('block_') ? `拦截 ${policy.target}` : policy.action_type === 'answer_pool' ? `A 轮询 ${policy.target}` : `A ${policy.target}`;
     function filteredQueryLogs() {
       const filter = (document.getElementById('logFilter')?.value || '').trim().toLowerCase();
       return state.logs.filter(row => row.join(' ').toLowerCase().includes(filter));
@@ -479,10 +479,12 @@
       const forwarding = action === 'forward';
       const blocking = action.startsWith('block_');
       const target = document.getElementById('pTarget');
-      document.getElementById('targetLabel').textContent = forwarding ? '上游组名称' : blocking ? '拦截响应码' : 'A 记录返回地址（IPv4）';
-      target.placeholder = forwarding ? 'campus-upstream' : '10.20.8.15';
+      const wasBlocking = target.readOnly;
+      document.getElementById('targetLabel').textContent = forwarding ? '上游组名称' : blocking ? '拦截响应码' : action === 'answer_pool' ? 'IPv4 地址列表' : 'A 记录返回地址（IPv4）';
+      target.placeholder = forwarding ? 'campus-upstream' : action === 'answer_pool' ? '10.20.8.15, 10.20.8.16' : '10.20.8.15';
       target.readOnly = blocking;
       if (blocking) target.value = action === 'block_nxdomain' ? 'NXDOMAIN' : 'REFUSED';
+      else if (wasBlocking) target.value = '';
       if (forwarding) document.getElementById('pTarget').setAttribute('list', 'upstreamOptions');
       else document.getElementById('pTarget').removeAttribute('list');
     }
@@ -721,7 +723,7 @@
       const previewPolicies = [...state.policies, ...state.pending.map(p => ({...p, status:'待发布'}))].map((p, index) => ({
         id:p.id || `local-${index + 1}`, name:p.name,
         match:{domain:p.domain, domain_mode:p.domain.startsWith('*.') ? 'suffix' : 'exact', client_cidr:p.network || p.match},
-        decision:p.action_type === 'forward' ? {type:'forward_group',group:p.target} : p.action_type === 'answer' ? {type:'return_a',address:p.target} : {type:p.action_type},
+        decision:p.action_type === 'forward' ? {type:'forward_group',group:p.target} : p.action_type === 'answer' ? {type:'return_a',address:p.target} : p.action_type === 'answer_pool' ? {type:'return_a_pool',addresses:p.target.split(',')} : {type:p.action_type},
         egress_line:p.line, priority:Number(p.priority || 100), ttl_seconds:Number(p.ttl_seconds || String(p.ttl).replace('s','')), status:p.status
       }));
       window.previewViews = {json:JSON.stringify({schema_version:'dns-policy/v1',generated_at:new Date().toISOString(),policies:previewPolicies}, null, 2), dnsdist:'启动本机 API 后，才能生成 dnsdist 规则片段。', lab:'启动本机 API 后，才能生成本机 PoC 完整配置。'};
@@ -857,6 +859,10 @@
       const prefixLimit = ipv6Network ? 128 : 32;
       if (networkParts.length !== 2 || (!ipv4Network && !ipv6Network) || !/^\d{1,3}$/.test(prefix || '') || Number(prefix) > prefixLimit) { error.textContent = '网段请使用有效的 IPv4 或 IPv6 CIDR，例如 10.20.0.0/16 或 fd00::/64。'; return; }
       if (action_type === 'answer' && !isIPv4(target)) { error.textContent = 'A 记录返回地址请填写有效的 IPv4 地址。'; return; }
+      if (action_type === 'answer_pool') {
+        const addresses = target.split(/[\s,;]+/).filter(Boolean);
+        if (addresses.length < 2 || addresses.length > 16 || addresses.some(address => !isIPv4(address)) || new Set(addresses).size !== addresses.length) { error.textContent = 'A 轮询策略需填写 2 至 16 个不重复的有效 IPv4 地址。'; return; }
+      }
       if (action_type === 'forward' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(target)) { error.textContent = '上游组名称只能包含字母、数字、点、下划线和连字符。'; return; }
       if (!Number.isInteger(priority) || priority < 0 || priority > 10000) { error.textContent = '优先级必须为 0 至 10000 的整数。'; return; }
       if (!Number.isInteger(ttl) || ttl < 1 || ttl > 86400) { error.textContent = 'TTL 必须为 1 至 86400 秒的整数。'; return; }

@@ -483,6 +483,17 @@ def normalize_policy(payload: dict) -> dict:
             target = str(ipaddress.IPv4Address(target))
         except ValueError:
             raise ValueError("A 记录返回地址必须是有效的 IPv4。")
+    elif action_type == "answer_pool":
+        raw_addresses = [value for value in re.split(r"[,;\s]+", target) if value]
+        if len(raw_addresses) < 2 or len(raw_addresses) > 16:
+            raise ValueError("A 轮询策略需要 2 至 16 个 IPv4 地址。")
+        try:
+            addresses = [str(ipaddress.IPv4Address(value)) for value in raw_addresses]
+        except ValueError:
+            raise ValueError("A 轮询策略中的每个目标都必须是有效的 IPv4 地址。")
+        if len(set(addresses)) != len(addresses):
+            raise ValueError("A 轮询策略不能包含重复地址。")
+        target = ",".join(addresses)
     elif action_type == "forward":
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", target):
             raise ValueError("上游组名称只能包含字母、数字、点、下划线和连字符。")
@@ -727,6 +738,8 @@ def build_artifact() -> dict:
             },
             "decision": ({"type": "return_a", "address": row["target"]}
                          if row["action_type"] == "answer"
+                         else {"type": "return_a_pool", "addresses": row["target"].split(",")}
+                         if row["action_type"] == "answer_pool"
                          else {"type": "forward_group", "group": row["target"]}
                          if row["action_type"] == "forward"
                          else {"type": row["action_type"]}),

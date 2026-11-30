@@ -107,6 +107,7 @@ class DnsRuntime:
         self.threads: list[threading.Thread] = []
         self._lock = threading.Lock()
         self._server_offsets: dict[str, int] = {}
+        self._policy_offsets: dict[int, int] = {}
         self._query_count = 0
 
     def start(self) -> None:
@@ -171,7 +172,7 @@ class DnsRuntime:
             matches = qname != root and qname.endswith("." + root) if suffix_policy else qname == root
             if not matches:
                 continue
-            if row["action_type"] == "answer" and qtype != "A":
+            if row["action_type"] in {"answer", "answer_pool"} and qtype != "A":
                 continue
             candidates.append({**dict(row), "prefix": network.prefixlen, "exact": not suffix_policy, "domain_length": len(root)})
         candidates.sort(key=lambda row: (-row["priority"], -row["prefix"], -int(row["exact"]), -row["domain_length"], row["id"]))
@@ -246,6 +247,13 @@ class DnsRuntime:
             self._server_offsets[group["name"]] = (offset + 1) % len(servers)
         return servers[offset:] + servers[:offset]
 
+    def _ordered_policy_addresses(self, policy: dict) -> list[str]:
+        addresses = policy["target"].split(",")
+        with self._lock:
+            offset = self._policy_offsets.get(policy["id"], 0) % len(addresses)
+            self._policy_offsets[policy["id"]] = (offset + 1) % len(addresses)
+        return addresses[offset:] + addresses[:offset]
+
     @staticmethod
     def _servfail(query: dns.message.Message) -> dns.message.Message:
         response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
@@ -289,6 +297,11 @@ class DnsRuntime:
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
                 response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "A", policy["target"]))
                 self._log(client_ip, qname, qtype, "固定 A", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
+                return response.to_wire()
+            if policy and policy["action_type"] == "answer_pool":
+                response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
+                response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "A", *self._ordered_policy_addresses(policy)))
+                self._log(client_ip, qname, qtype, "A 轮询", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
                 return response.to_wire()
 
             group_name = policy["target"] if policy else None

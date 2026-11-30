@@ -102,6 +102,15 @@ def _artifact() -> dict:
                 "ttl_seconds": 60,
             },
             {
+                "id": 5,
+                "name": "engine-smoke-a-pool",
+                "status": "启用",
+                "priority": 105,
+                "match": {"client_cidr": "127.0.0.1/32", "domain": "balanced.test", "domain_mode": "exact"},
+                "decision": {"type": "return_a_pool", "addresses": ["192.0.2.61", "192.0.2.62"]},
+                "ttl_seconds": 60,
+            },
+            {
                 "id": 3,
                 "name": "engine-smoke-ipv6-cidr",
                 "status": "启用",
@@ -370,8 +379,12 @@ def main() -> None:
                 if response.rcode() != dns.rcode.NXDOMAIN:
                     transport = "TCP" if tcp else "UDP"
                     raise AssertionError(f"{transport} block rule expected NXDOMAIN, got {dns.rcode.to_text(response.rcode())}")
+                balanced = _query("balanced.test", listener_port, tcp)
+                if set(balanced) != {"192.0.2.61", "192.0.2.62"}:
+                    transport = "TCP" if tcp else "UDP"
+                    raise AssertionError(f"{transport} A pool returned unexpected targets: {balanced}")
             backend_type = "real Recursor" if args.recursor else "mock upstream"
-            print(f"dnsdist runtime smoke ({backend_type}; fixed A, named pool, default pool, block rule; UDP/TCP): PASS")
+            print(f"dnsdist runtime smoke ({backend_type}; fixed A, A address pool, named pool, default pool, block rule; UDP/TCP): PASS")
 
             if args.recursor:
                 recovery, recovery_log = _start_recursor(
