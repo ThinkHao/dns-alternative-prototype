@@ -1,0 +1,26 @@
+[Unit]
+Description=DomainHeng DNS Alternative
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/thinkhao/dns-alternative-prototype:v0.4.1
+ContainerName=dns-alternative
+Pull=missing
+Environment=DNS_ALT_API_HOST=0.0.0.0
+Environment=DNS_ALT_API_PORT=8765
+Environment=DNS_ALT_DNS_HOST=0.0.0.0
+Environment=DNS_ALT_DNS_PORT=15300
+Environment=DNS_ALT_DB_PATH=/data/dns-alternative-prototype.sqlite3
+PublishPort=127.0.0.1:8765:8765/tcp
+PublishPort=127.0.0.1:15300:15300/udp
+PublishPort=127.0.0.1:15300:15300/tcp
+Volume=/var/lib/dns-alternative:/data:Z
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target

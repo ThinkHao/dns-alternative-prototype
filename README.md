@@ -66,6 +66,47 @@ docker compose --env-file .env -f compose.release.yml up -d
 
 如需回退程序版本，把 `DNS_ALT_VERSION` 改回原 tag，再执行相同的 `pull` 和 `up -d`。如果同时要恢复 DNS 配置，在控制台导入之前导出的 JSON 备份；导入前会自动保存当前快照。数据库卷与配置备份分开管理，建议把配置备份放到部署主机以外的受控位置。
 
+## Rocky Linux / Podman Quadlet 部署
+
+适用于安装了 Podman 5 和 systemd 的 Rocky/RHEL 主机。此配置以 systemd 管理容器，数据保存在 `/var/lib/dns-alternative`；管理页面和 DNS 默认只绑定宿主机回环地址及高位端口，不会改动系统 DNS 或防火墙。
+
+先准备数据目录并安装 Quadlet 文件：
+
+```sh
+sudo install -d -o 10001 -g 10001 -m 0700 /var/lib/dns-alternative
+sudo install -D -m 0644 deploy/podman/dns-alternative.container /etc/containers/systemd/dns-alternative.container
+sudo systemctl daemon-reload
+sudo systemctl start dns-alternative.service
+```
+
+Quadlet 的 `[Install]` 配置由 systemd generator 在启动时自动转换为 `multi-user.target` 依赖；生成的 service 不使用 `systemctl enable`。
+
+检查服务和健康接口：
+
+```sh
+sudo systemctl status dns-alternative.service
+curl -fsS http://127.0.0.1:8765/api/health
+dig @127.0.0.1 -p 15300 example.com
+```
+
+升级前先导出配置备份，再把 Quadlet 文件中的 `Image=` 改为目标版本，拉取镜像并重启服务。回退时改回旧版本 tag 并重启；数据目录保持不变：
+
+```sh
+sudo podman pull ghcr.io/thinkhao/dns-alternative-prototype:v0.4.1
+sudo systemctl daemon-reload
+sudo systemctl restart dns-alternative.service
+```
+
+临时停止服务不会删除配置。若要移除服务并取消开机启动，先停止服务，再移除 Quadlet 文件并重载 systemd；`/var/lib/dns-alternative` 数据目录会保留：
+
+```sh
+sudo systemctl stop dns-alternative.service
+sudo rm /etc/containers/systemd/dns-alternative.container
+sudo systemctl daemon-reload
+```
+
+要给局域网客户端提供 DNS，需要有计划地修改两条 DNS `PublishPort=` 绑定并配置主机防火墙允许的客户端网段。管理 API 保持回环绑定；在实现认证前不要向局域网或公网开放管理端口。宿主机 53 端口不是默认配置。
+
 ### 从源码本机构建
 
 开发或离线部署可用仓库自带的 `docker-compose.yml` 构建源码：
