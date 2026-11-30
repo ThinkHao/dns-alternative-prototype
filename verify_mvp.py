@@ -970,6 +970,45 @@ def main() -> None:
         unblocked = dns.query.udp(dns.message.make_query("coin.blocked.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         assert unblocked.answer[0][0].address == "203.0.113.8"
 
+        feed_text = "BÜCHER.example.test\n0.0.0.0 malware.example.test alias.example.test\nmalware.example.test\nbad_domain"
+        status, feed_preview = _api(base, "/api/blocklists/preview", {"domains": feed_text})
+        assert status == 200 and feed_preview["domain_count"] == 3 and feed_preview["duplicate_count"] == 1 and feed_preview["invalid_count"] == 1
+        status, _ = _api(base, "/api/blocklists", {"name": "local-test-feed", "match_mode": "suffix", "client_networks": ["127.0.0.0/8", "::1/128"], "priority": 500, "domains": feed_text})
+        assert status == 400
+        valid_feed_text = "BÜCHER.example.test\n0.0.0.0 malware.example.test alias.example.test\nmalware.example.test"
+        status, feed_created = _api(base, "/api/blocklists", {"name": "local-test-feed", "match_mode": "suffix", "client_networks": ["127.0.0.0/8", "::1/128"], "priority": 500, "domains": valid_feed_text})
+        assert status == 201 and feed_created["domain_count"] == 3
+        status, artifact_preview = _api(base, "/api/preview", {})
+        threat_rules = [policy for policy in artifact_preview["artifact"]["policies"] if policy["name"].startswith("威胁域名库：local-test-feed")]
+        assert status == 200 and len(threat_rules) == 3 and all(policy["match"]["domain_mode"] == "suffix_inclusive" for policy in threat_rules)
+        assert "OrRule({NetmaskGroupRule" in artifact_preview["engine_preview"]["config"]
+        time.sleep(0.55)
+        runtime._active_blocklists()
+        threat_root = dns.query.udp(dns.message.make_query("malware.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        threat_child = dns.query.udp(dns.message.make_query("child.malware.example.test", "TXT"), "127.0.0.1", port=listen_port, timeout=2)
+        threat_idn = dns.query.udp(dns.message.make_query("xn--bcher-kva.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        threat_ipv6 = dns.query.udp(dns.message.make_query("malware.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
+        assert threat_root.rcode() == dns.rcode.NXDOMAIN and threat_child.rcode() == dns.rcode.NXDOMAIN and threat_idn.rcode() == dns.rcode.NXDOMAIN and threat_ipv6.rcode() == dns.rcode.NXDOMAIN
+        assert not any(candidate.get("_blocklist") for candidate in runtime._matching_policies("192.0.2.77", "malware.example.test", "A"))
+        exception_status, exception_policy = _api(base, "/api/policies", {"name": "威胁域名库优先级例外", "domain": "malware.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.88", "priority": 600, "ttl": 30})
+        assert exception_status == 201
+        status, _ = _api(base, f"/api/policies/{exception_policy['policy']['id']}/enable", {})
+        assert status == 200
+        exception_answer = dns.query.udp(dns.message.make_query("malware.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        assert exception_answer.answer[0][0].address == "192.0.2.88"
+        status, _ = _api(base, f"/api/policies/{exception_policy['policy']['id']}/disable", {})
+        assert status == 200
+        status, _ = _api(base, f"/api/policies/{exception_policy['policy']['id']}/delete", {})
+        assert status == 200
+        status, replaced_feed = _api(base, "/api/blocklists", {"name": "local-test-feed", "match_mode": "exact", "client_networks": ["127.0.0.0/8"], "priority": 500, "domains": "malware.example.test"})
+        assert status == 200 and replaced_feed["domain_count"] == 1
+        time.sleep(0.55)
+        runtime._active_blocklists()
+        exact_root = dns.query.udp(dns.message.make_query("malware.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        exact_child = dns.query.udp(dns.message.make_query("child.malware.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        assert exact_root.rcode() == dns.rcode.NXDOMAIN and exact_child.answer[0][0].address == "203.0.113.8"
+        blocklist_id = replaced_feed["blocklist_id"]
+
         status, created = _api(base, "/api/policies", {"name": "待发布应用验证", "domain": "apply.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.99", "priority": 600, "ttl": 30})
         assert status == 201 and created["policy"]["status"] == "待发布"
         status, _ = _api(base, "/api/apply", {})
@@ -985,6 +1024,7 @@ def main() -> None:
 
         status, backup = _api(base, "/api/config/export")
         assert status == 200 and backup["schema_version"] == "dns-local-config/v1" and len(backup["zones"]) == 2
+        assert len(backup["domain_blocklists"]) == 1 and backup["domain_blocklists"][0]["domains"] == ["malware.example.test"]
         assert next(zone for zone in backup["zones"] if zone["name"] == "hosted.example.test")["transfer_allow_cidrs"] == "127.0.0.1/32"
         backup_dot_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-dot")
         assert backup_dot_group["transport"] == "tls" and backup_dot_group["tls_server_name"] == "dns.example.test"
@@ -997,6 +1037,10 @@ def main() -> None:
         assert backup_schedule_policy["schedule"] == schedule
         status, imported = _api(base, "/api/config/import", {"config": backup})
         assert status == 200 and imported["imported_policies"] == len(backup["policies"]) and imported["imported_zones"] == 2
+        assert imported["state"]["blocklists"][0]["domain_count"] == 1
+        blocklist_id = imported["state"]["blocklists"][0]["id"]
+        legacy_config = server.normalize_config({"schema_version": "dns-local-config/v1", "policies": [], "upstream_groups": []})
+        assert legacy_config["domain_blocklists"] == []
         restored_schedule_policy = next(policy for policy in imported["state"]["policies"] if policy["id"] == scheduled_id)
         assert restored_schedule_policy["schedule"] == schedule
         restored_acl_zone = next(zone for zone in imported["state"]["zones"] if zone["name"] == "hosted.example.test")
@@ -1005,6 +1049,18 @@ def main() -> None:
         assert imported_dot_group["transport"] == "tls" and imported_dot_group["tls_server_name"] == "dns.example.test"
         imported_doh_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-doh")
         assert imported_doh_group["transport"] == "doh" and imported_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1"
+        status, _ = _api(base, f"/api/blocklists/{blocklist_id}/disable", {})
+        assert status == 200
+        time.sleep(0.55)
+        runtime._active_blocklists()
+        disabled_feed_answer = dns.query.udp(dns.message.make_query("malware.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        assert disabled_feed_answer.answer[0][0].address == "203.0.113.8"
+        status, _ = _api(base, f"/api/blocklists/{blocklist_id}/enable", {})
+        assert status == 200
+        status, _ = _api(base, f"/api/blocklists/{blocklist_id}/delete", {})
+        assert status == 200
+        status, after_delete = _api(base, "/api/state")
+        assert status == 200 and not after_delete["blocklists"]
         restored_zone_answer = dns.query.udp(dns.message.make_query("www.hosted.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
         assert restored_zone_answer.answer[0][0].address == "192.0.2.81" and restored_zone_answer.flags & dns.flags.AA
         restored_import_answer = dns.query.udp(dns.message.make_query("www.import.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
@@ -1035,6 +1091,7 @@ def main() -> None:
         assert any(row[2] == "balance.example.test" and row[7] == "A 轮询" for row in logs)
         assert any(row[2] == "balance-v6.example.test" and row[7] == "AAAA 轮询" for row in logs)
         assert any(row[2] == "denied.example.test" and row[4] == "REFUSED" and row[7] == "策略拦截" for row in logs)
+        assert any(row[2] == "malware.example.test" and row[7] == "威胁域名拦截" for row in logs)
         with server.connect() as db:
             stamp = server.now_text()
             db.executemany(
@@ -1134,6 +1191,10 @@ def main() -> None:
             "upstream_negative_without_soa_is_not_cached": True,
             "upstream_cache_bypasses_tsig_and_edns_options": True,
             "policy_domain_block_nxdomain_refused": True,
+            "local_blocklist_preview_import_idna_hosts_suffix_matching_and_dnsdist_export": True,
+            "blocklist_client_cidr_and_priority_exception": True,
+            "blocklist_exact_mode_replace_enable_disable_delete": True,
+            "blocklist_backup_restore_and_legacy_config_compatibility": True,
             "aaaa_falls_back": True,
             "policy_toggle_updates_runtime": True,
             "policy_edit_and_rollback": True,

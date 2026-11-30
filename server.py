@@ -116,6 +116,17 @@ def init_db() -> None:
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS domain_blocklists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                match_mode TEXT NOT NULL DEFAULT 'suffix',
+                client_networks_json TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 500,
+                domains_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT '启用',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 message TEXT NOT NULL,
@@ -267,6 +278,109 @@ def record_zone_snapshot(db: sqlite3.Connection, zone_id: int) -> None:
     )
 
 
+def normalize_blocklist_domains(value: object) -> tuple[list[str], list[str], int]:
+    if isinstance(value, str):
+        if len(value.encode("utf-8")) > 1_000_000:
+            raise ValueError("域名清单文本超过 1 MB。")
+        lines = value.splitlines()
+    elif isinstance(value, list):
+        if len(value) > 20_000:
+            raise ValueError("域名清单超过 20000 条。")
+        lines = value
+    else:
+        raise ValueError("域名清单必须是文本或字符串数组。")
+    domains = []
+    seen = set()
+    invalid = []
+    duplicates = 0
+    label_re = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+    for line_number, raw_line in enumerate(lines, 1):
+        if not isinstance(raw_line, str):
+            invalid.append(str(line_number))
+            continue
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        hosts_record = False
+        if len(parts) > 1:
+            try:
+                ipaddress.ip_address(parts[0])
+                parts = parts[1:]
+                hosts_record = True
+            except ValueError:
+                pass
+        if not parts or (len(parts) != 1 and not hosts_record):
+            invalid.append(str(line_number))
+            continue
+        line_invalid = False
+        for raw_domain in parts:
+            raw_domain = raw_domain.rstrip(".")
+            try:
+                domain = raw_domain.encode("idna").decode("ascii").lower()
+            except UnicodeError:
+                line_invalid = True
+                continue
+            labels = domain.split(".")
+            if len(domain) > 253 or len(labels) < 2 or any(not label_re.fullmatch(label) for label in labels):
+                line_invalid = True
+                continue
+            if domain in seen:
+                duplicates += 1
+                continue
+            seen.add(domain)
+            domains.append(domain)
+            if len(domains) > 20_000:
+                raise ValueError("域名清单超过 20000 条。")
+        if line_invalid:
+            invalid.append(str(line_number))
+    return domains, invalid, duplicates
+
+
+def normalize_blocklist(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError("威胁域名库配置项必须是 JSON 对象。")
+    name = str(payload.get("name", "")).strip()
+    if not name or len(name) > 64:
+        raise ValueError("域名库名称不能为空，且最多 64 个字符。")
+    match_mode = str(payload.get("match_mode", "suffix")).strip()
+    if match_mode not in {"exact", "suffix"}:
+        raise ValueError("匹配范围必须是 exact 或 suffix。")
+    raw_networks = payload.get("client_networks", ["0.0.0.0/0", "::/0"])
+    if isinstance(raw_networks, str):
+        raw_networks = raw_networks.split(",")
+    if not isinstance(raw_networks, list) or not raw_networks or len(raw_networks) > 32:
+        raise ValueError("客户端网段须为 1 至 32 个 IPv4/IPv6 CIDR。")
+    networks = []
+    for raw_network in raw_networks:
+        try:
+            network = str(ipaddress.ip_network(str(raw_network).strip(), strict=False))
+        except ValueError:
+            raise ValueError("客户端网段请使用有效的 IPv4 或 IPv6 CIDR。")
+        if network not in networks:
+            networks.append(network)
+    try:
+        priority = int(payload.get("priority", 500))
+    except (TypeError, ValueError):
+        raise ValueError("域名库优先级必须是整数。")
+    if priority < 0 or priority > 10000:
+        raise ValueError("域名库优先级须在 0 至 10000 之间。")
+    status = str(payload.get("status", "启用"))
+    if status not in {"启用", "停用"}:
+        raise ValueError("域名库状态只能为启用或停用。")
+    domains, invalid, _duplicates = normalize_blocklist_domains(payload.get("domains", []))
+    if invalid:
+        raise ValueError(f"域名清单包含无效行：{', '.join(invalid[:10])}。请先修正预览中的错误。")
+    if not domains:
+        raise ValueError("域名清单没有有效域名。")
+    return {
+        "name": name, "match_mode": match_mode, "client_networks": networks,
+        "priority": priority, "domains": domains, "status": status,
+        "created_at": str(payload.get("created_at") or now_text())[:64],
+        "updated_at": str(payload.get("updated_at") or now_text())[:64],
+    }
+
+
 def capture_config(db: sqlite3.Connection) -> dict:
     policies = []
     for row in db.execute("SELECT * FROM policies ORDER BY id"):
@@ -304,7 +418,11 @@ def capture_config(db: sqlite3.Connection) -> dict:
             "updated_at": row["updated_at"],
             "records": [dict(record) for record in db.execute("SELECT id,owner,type,value,ttl FROM zone_records WHERE zone_id=? ORDER BY owner,type,value", (row["id"],))],
         })
-    return {"schema_version": "dns-local-config/v1", "policies": policies, "upstream_groups": upstreams, "zones": zones}
+    blocklists = [
+        {"name": row["name"], "match_mode": row["match_mode"], "client_networks": json.loads(row["client_networks_json"]), "priority": row["priority"], "domains": json.loads(row["domains_json"]), "status": row["status"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
+        for row in db.execute("SELECT * FROM domain_blocklists ORDER BY name")
+    ]
+    return {"schema_version": "dns-local-config/v1", "policies": policies, "upstream_groups": upstreams, "zones": zones, "domain_blocklists": blocklists}
 
 
 def save_revision(db: sqlite3.Connection, kind: str, stamp: str) -> None:
@@ -322,12 +440,15 @@ def normalize_config(payload: dict) -> dict:
     raw_policies = payload.get("policies")
     raw_upstreams = payload.get("upstream_groups")
     raw_zones = payload.get("zones", [])
+    raw_blocklists = payload.get("domain_blocklists", [])
     if not isinstance(raw_policies, list) or len(raw_policies) > 5000:
         raise ValueError("策略清单格式不正确或超过 5000 条。")
     if not isinstance(raw_upstreams, list) or len(raw_upstreams) > 256:
         raise ValueError("上游组清单格式不正确或超过 256 组。")
     if not isinstance(raw_zones, list) or len(raw_zones) > 1000:
         raise ValueError("权威区域清单格式不正确或超过 1000 个区域。")
+    if not isinstance(raw_blocklists, list) or len(raw_blocklists) > 100:
+        raise ValueError("威胁域名库清单格式不正确或超过 100 个来源。")
     policies = []
     policy_names = set()
     policy_ids = set()
@@ -410,7 +531,19 @@ def normalize_config(payload: dict) -> dict:
             tsig_keys[key_name] = secret
     if record_total > 10000:
         raise ValueError("权威记录总数超过 10000 条。")
-    return {"schema_version": "dns-local-config/v1", "policies": policies, "upstream_groups": upstreams, "zones": zones}
+    blocklists = []
+    blocklist_names = set()
+    blocklist_domain_total = 0
+    for item in raw_blocklists:
+        blocklist = normalize_blocklist(item)
+        if blocklist["name"] in blocklist_names:
+            raise ValueError("配置中存在重复的威胁域名库名称。")
+        blocklist_names.add(blocklist["name"])
+        blocklist_domain_total += len(blocklist["domains"])
+        if blocklist_domain_total > 50_000:
+            raise ValueError("所有威胁域名库合计不得超过 50000 个域名。")
+        blocklists.append(blocklist)
+    return {"schema_version": "dns-local-config/v1", "policies": policies, "upstream_groups": upstreams, "zones": zones, "domain_blocklists": blocklists}
 
 
 def restore_config(db: sqlite3.Connection, config: dict) -> None:
@@ -419,10 +552,16 @@ def restore_config(db: sqlite3.Connection, config: dict) -> None:
     db.execute("DELETE FROM zones")
     db.execute("DELETE FROM policies")
     db.execute("DELETE FROM upstream_groups")
+    db.execute("DELETE FROM domain_blocklists")
     for group in config["upstream_groups"]:
         db.execute(
             "INSERT INTO upstream_groups(name,servers_json,transport,tls_server_name,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
             (group["name"], json.dumps(group["servers"]), group["transport"], group["tls_server_name"], int(group["is_default"]), group["created_at"], group["updated_at"]),
+        )
+    for blocklist in config.get("domain_blocklists", []):
+        db.execute(
+            "INSERT INTO domain_blocklists(name,match_mode,client_networks_json,priority,domains_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            (blocklist["name"], blocklist["match_mode"], json.dumps(blocklist["client_networks"]), blocklist["priority"], json.dumps(blocklist["domains"]), blocklist["status"], blocklist["created_at"], blocklist["updated_at"]),
         )
     for policy in config["policies"]:
         values = (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], json.dumps(policy["schedule"], ensure_ascii=False) if policy["schedule"] else "", policy["status"], policy["created_at"])
@@ -510,12 +649,16 @@ def read_state() -> dict:
             for row in db.execute("SELECT * FROM upstream_groups ORDER BY is_default DESC, name")
         ]
         zones = [zone_dict(db, row) for row in db.execute("SELECT * FROM zones ORDER BY name")]
+        blocklists = [
+            {"id": row["id"], "name": row["name"], "match_mode": row["match_mode"], "client_networks": json.loads(row["client_networks_json"]), "priority": row["priority"], "domain_count": len(json.loads(row["domains_json"])), "status": row["status"], "updated_at": row["updated_at"]}
+            for row in db.execute("SELECT * FROM domain_blocklists ORDER BY name")
+        ]
         logs = [
             [row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]]
             for row in db.execute("SELECT * FROM query_logs ORDER BY id DESC LIMIT 200")
         ]
     dns_runtime = RUNTIME.info() if RUNTIME else {"running": False, "host": DNS_HOST, "port": DNS_PORT, "endpoint": dns_endpoint(), "transports": [], "query_count": 0}
-    return {"policies": policies, "upstreams": upstreams, "zones": zones, "logs": logs, "events": events, "revision": revision, "revisions": revisions, "version": VERSION, "mode": "local-mvp", "dns_runtime": dns_runtime}
+    return {"policies": policies, "upstreams": upstreams, "zones": zones, "blocklists": blocklists, "logs": logs, "events": events, "revision": revision, "revisions": revisions, "version": VERSION, "mode": "local-mvp", "dns_runtime": dns_runtime}
 
 
 def prometheus_metrics() -> str:
@@ -1118,6 +1261,7 @@ def zone_file_text(db: sqlite3.Connection, zone: sqlite3.Row) -> str:
 def build_artifact() -> dict:
     with connect() as db:
         rows = db.execute("SELECT * FROM policies ORDER BY priority DESC, id").fetchall()
+        blocklist_rows = db.execute("SELECT * FROM domain_blocklists ORDER BY priority DESC, id").fetchall()
     policies = []
     for row in rows:
         policies.append({
@@ -1145,6 +1289,21 @@ def build_artifact() -> dict:
             "health_check": ({"type": row["probe_type"], "path": row["probe_path"], "port": row["probe_port"], "interval_seconds": row["probe_interval"]}
                               if row["action_type"] == "answer_pool" and row["probe_port"] else None),
         })
+    for source in blocklist_rows:
+        client_cidrs = json.loads(source["client_networks_json"])
+        for domain_index, domain in enumerate(json.loads(source["domains_json"])):
+            policies.append({
+                "id": -(source["id"] * 20_001 + domain_index + 1),
+                "name": f"威胁域名库：{source['name']} / {domain}",
+                "match": {"domain": domain, "domain_mode": "suffix_inclusive" if source["match_mode"] == "suffix" else "exact", "client_cidrs": client_cidrs},
+                "decision": {"type": "block_nxdomain"},
+                "egress_line": "威胁域名库",
+                "priority": source["priority"],
+                "ttl_seconds": 30,
+                "schedule": None,
+                "status": source["status"],
+                "health_check": None,
+            })
     return {"schema_version": "dns-policy/v1", "generated_at": now_text(), "policies": policies}
 
 
@@ -1427,8 +1586,13 @@ class Handler(SimpleHTTPRequestHandler):
         if path.startswith("/api/") and not self.require_auth():
             return
         try:
-            max_bytes = 2_097_152 if path == "/api/zones/import" else 1_048_576 if path == "/api/config/import" else 16_384
+            max_bytes = 2_097_152 if path == "/api/zones/import" else 1_048_576 if path in {"/api/config/import", "/api/blocklists", "/api/blocklists/preview"} else 16_384
             payload = self.read_json(max_bytes=max_bytes)
+            if path == "/api/blocklists/preview":
+                domains, invalid, duplicates = normalize_blocklist_domains(payload.get("domains", ""))
+                return self.send_json(200, {"domain_count": len(domains), "duplicate_count": duplicates, "invalid_count": len(invalid), "invalid_lines": invalid[:20], "sample": domains[:10]})
+            if path == "/api/blocklists":
+                return self.save_blocklist(payload)
             if path == "/api/policies":
                 return self.create_policy(payload)
             if path == "/api/zones/import":
@@ -1455,6 +1619,9 @@ class Handler(SimpleHTTPRequestHandler):
             match = re.fullmatch(r"/api/policies/(\d+)/(enable|disable|delete)", path)
             if match:
                 return self.policy_action(int(match.group(1)), match.group(2))
+            match = re.fullmatch(r"/api/blocklists/(\d+)/(enable|disable|delete)", path)
+            if match:
+                return self.blocklist_action(int(match.group(1)), match.group(2))
             match = re.fullmatch(r"/api/zones/(\d+)/records/(\d+)/delete", path)
             if match:
                 return self.delete_zone_record(int(match.group(1)), int(match.group(2)))
@@ -1471,7 +1638,7 @@ class Handler(SimpleHTTPRequestHandler):
         except ValueError as exc:
             return self.send_json(400, {"error": str(exc)})
         except sqlite3.IntegrityError:
-            return self.send_json(409, {"error": "策略、区域或记录名称已存在。"})
+            return self.send_json(409, {"error": "策略、区域、记录或域名库名称已存在。"})
 
     def do_PUT(self):
         if not self.host_allowed():
@@ -1503,6 +1670,51 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(400, {"error": str(exc)})
         except sqlite3.IntegrityError:
             return self.send_json(409, {"error": "策略或区域记录已存在。"})
+
+    def save_blocklist(self, payload: dict) -> None:
+        domains, invalid, _duplicates = normalize_blocklist_domains(payload.get("domains", ""))
+        if invalid:
+            raise ValueError(f"域名清单包含无效行：{', '.join(invalid[:10])}。请先预览并修正。")
+        blocklist = normalize_blocklist({**payload, "domains": domains})
+        stamp = now_text()
+        with connect() as db:
+            existing = db.execute("SELECT id FROM domain_blocklists WHERE name=?", (blocklist["name"],)).fetchone()
+            domain_total = sum(len(json.loads(row[0])) for row in db.execute("SELECT domains_json FROM domain_blocklists WHERE name<>?", (blocklist["name"],)))
+            if domain_total + len(blocklist["domains"]) > 50_000:
+                raise ValueError("所有威胁域名库合计不得超过 50000 个域名。")
+            save_revision(db, ("替换" if existing else "新增") + f"威胁域名库 {blocklist['name']} 前", stamp)
+            if existing:
+                db.execute(
+                    "UPDATE domain_blocklists SET match_mode=?,client_networks_json=?,priority=?,domains_json=?,status=?,updated_at=? WHERE id=?",
+                    (blocklist["match_mode"], json.dumps(blocklist["client_networks"]), blocklist["priority"], json.dumps(blocklist["domains"]), blocklist["status"], stamp, existing["id"]),
+                )
+                blocklist_id = existing["id"]
+                action = "替换"
+            else:
+                cursor = db.execute(
+                    "INSERT INTO domain_blocklists(name,match_mode,client_networks_json,priority,domains_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (blocklist["name"], blocklist["match_mode"], json.dumps(blocklist["client_networks"]), blocklist["priority"], json.dumps(blocklist["domains"]), blocklist["status"], stamp, stamp),
+                )
+                blocklist_id = cursor.lastrowid
+                action = "新增"
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"{action}威胁域名库 {blocklist['name']}：{len(blocklist['domains'])} 个域名，状态{blocklist['status']}", "管理员", stamp))
+        return self.send_json(200 if existing else 201, {"state": read_state(), "blocklist_id": blocklist_id, "domain_count": len(blocklist["domains"])})
+
+    def blocklist_action(self, blocklist_id: int, action: str) -> None:
+        stamp = now_text()
+        with connect() as db:
+            row = db.execute("SELECT name FROM domain_blocklists WHERE id=?", (blocklist_id,)).fetchone()
+            if row is None:
+                return self.send_json(404, {"error": "威胁域名库不存在。"})
+            save_revision(db, f"{action}威胁域名库 {row['name']} 前", stamp)
+            if action == "delete":
+                db.execute("DELETE FROM domain_blocklists WHERE id=?", (blocklist_id,))
+            else:
+                status = "启用" if action == "enable" else "停用"
+                db.execute("UPDATE domain_blocklists SET status=?,updated_at=? WHERE id=?", (status, stamp, blocklist_id))
+            message = f"{'删除' if action == 'delete' else '启用' if action == 'enable' else '停用'}威胁域名库 {row['name']}"
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (message, "管理员", stamp))
+        return self.send_json(200, {"state": read_state()})
 
     def create_policy(self, payload: dict) -> None:
         policy = normalize_policy(payload)

@@ -129,6 +129,15 @@ def _artifact() -> dict:
                 "ttl_seconds": 60,
             },
             {
+                "id": 8,
+                "name": "engine-smoke-threat-feed",
+                "status": "启用",
+                "priority": 100,
+                "match": {"client_cidrs": ["127.0.0.1/32", "::1/128"], "domain": "threat-feed.test", "domain_mode": "suffix_inclusive"},
+                "decision": {"type": "block_nxdomain"},
+                "ttl_seconds": 30,
+            },
+            {
                 "id": 3,
                 "name": "engine-smoke-ipv6-cidr",
                 "status": "启用",
@@ -397,6 +406,12 @@ def main() -> None:
                 if response.rcode() != dns.rcode.NXDOMAIN:
                     transport = "TCP" if tcp else "UDP"
                     raise AssertionError(f"{transport} block rule expected NXDOMAIN, got {dns.rcode.to_text(response.rcode())}")
+                for name in ("threat-feed.test", "child.threat-feed.test"):
+                    threat_query = dns.message.make_query(name, dns.rdatatype.A)
+                    threat_response = dns.query.tcp(threat_query, "127.0.0.1", port=listener_port, timeout=2) if tcp else dns.query.udp(threat_query, "127.0.0.1", port=listener_port, timeout=2)
+                    if threat_response.rcode() != dns.rcode.NXDOMAIN:
+                        transport = "TCP" if tcp else "UDP"
+                        raise AssertionError(f"{transport} threat-feed {name} expected NXDOMAIN, got {dns.rcode.to_text(threat_response.rcode())}")
                 balanced = _query("balanced.test", listener_port, tcp)
                 if set(balanced) != {"192.0.2.61", "192.0.2.62"}:
                     transport = "TCP" if tcp else "UDP"
@@ -410,7 +425,7 @@ def main() -> None:
                     transport = "TCP" if tcp else "UDP"
                     raise AssertionError(f"{transport} AAAA pool returned unexpected targets: {balanced_aaaa}")
             backend_type = "real Recursor" if args.recursor else "mock upstream"
-            print(f"dnsdist runtime smoke ({backend_type}; fixed A/AAAA, A/AAAA address pools, named pool, default pool, block rule; UDP/TCP): PASS")
+            print(f"dnsdist runtime smoke ({backend_type}; fixed A/AAAA, A/AAAA address pools, named pool, default pool, block rules including suffix apex; UDP/TCP): PASS")
 
             if args.recursor:
                 recovery, recovery_log = _start_recursor(

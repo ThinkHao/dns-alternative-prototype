@@ -34,14 +34,18 @@ def compile_fragment(artifact: dict) -> dict:
             scheduled_policies.append(str(policy.get("name", "未命名策略")))
             continue
         health_checked_pools = health_checked_pools or bool(health_check.get("port"))
-        cidr = str(match.get("client_cidr", ""))
+        raw_cidrs = match.get("client_cidrs")
+        if raw_cidrs is None:
+            raw_cidrs = [match.get("client_cidr", "")]
+        if not isinstance(raw_cidrs, list) or not raw_cidrs or len(raw_cidrs) > 32:
+            raise ValueError(f"策略「{policy.get('name', '')}」的客户端网段无效。")
         domain = str(match.get("domain", ""))
         domain_mode = match.get("domain_mode")
         try:
-            network = ipaddress.ip_network(cidr, strict=False)
+            networks = [ipaddress.ip_network(str(cidr), strict=False) for cidr in raw_cidrs]
         except ValueError:
             raise ValueError(f"策略「{policy.get('name', '')}」的客户端网段无效。")
-        if not domain or domain_mode not in {"exact", "suffix"}:
+        if not domain or domain_mode not in {"exact", "suffix", "suffix_inclusive"}:
             raise ValueError(f"策略「{policy.get('name', '')}」的域名匹配条件无效。")
         try:
             priority = int(policy.get("priority", 100))
@@ -52,15 +56,15 @@ def compile_fragment(artifact: dict) -> dict:
             raise ValueError(f"策略「{policy.get('name', '')}」的优先级或 TTL 超出范围。")
 
         qname = domain.removeprefix("*.").rstrip(".") + "."
-        selectors = [f"NetmaskGroupRule({lua_string(cidr)})"]
+        network_rules = [f"NetmaskGroupRule({lua_string(str(network))})" for network in networks]
+        selectors = [network_rules[0] if len(network_rules) == 1 else f"OrRule({{{', '.join(network_rules)}}})"]
         if domain_mode == "exact":
             selectors.append(f"QNameRule({lua_string(qname)})")
         else:
-            # Wildcard-style suffix policies exclude the suffix apex itself.
-            selectors.extend([
-                f"QNameSuffixRule({lua_string(qname)})",
-                f"NotRule(QNameRule({lua_string(qname)}))",
-            ])
+            selectors.append(f"QNameSuffixRule({lua_string(qname)})")
+            if domain_mode == "suffix":
+                # Wildcard-style suffix policies exclude the suffix apex itself.
+                selectors.append(f"NotRule(QNameRule({lua_string(qname)}))")
 
         action_type = decision.get("type")
         if action_type == "forward_group":
@@ -125,7 +129,7 @@ def compile_fragment(artifact: dict) -> dict:
 
         rules.append({
             "priority": priority,
-            "network_prefix": network.prefixlen,
+            "network_prefix": max(network.prefixlen for network in networks),
             "domain_specificity": (1 if domain_mode == "exact" else 0, len(qname)),
             "id": int(policy.get("id", 0) or 0),
             "name": str(policy.get("name", "")),

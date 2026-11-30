@@ -223,6 +223,7 @@
       <section class="page hidden" data-view="policies">
         <div class="page-head"><div><h1>解析策略</h1><p class="lead">按客户端网段、域名和可选周计划时间窗匹配，返回固定记录、转发到上游组或拦截请求</p></div><div class="head-right"><button class="btn" onclick="exportConfig()">导出备份</button><button class="btn" onclick="document.getElementById('configFile').click()">导入备份</button><input id="configFile" type="file" accept="application/json,.json" hidden onchange="importConfig(this)"><button class="btn" id="rollbackButton" onclick="rollbackConfig()">回滚最近快照</button><button class="btn" onclick="openPreview()">预览并校验</button><button class="btn btn-primary" onclick="openPolicyModal()">＋ 新建策略</button></div></div>
         <div class="section"><div class="section-head"><h2>策略列表 <span class="section-meta" id="policyTotal"></span></h2><div class="toolbar"><input class="filter" id="policyFilter" placeholder="搜索策略、域名或网段" aria-label="搜索解析策略"></div></div><div class="section-body table-wrap content-table"><table><thead><tr><th>策略名称</th><th>匹配条件</th><th>线路 / 目标</th><th>生效时段</th><th>优先级</th><th>TTL</th><th>状态</th><th></th></tr></thead><tbody id="policyTable"></tbody></table></div></div>
+        <div class="section"><div class="section-head"><h2>威胁域名库 <span class="section-meta" id="blocklistTotal"></span></h2><button class="btn btn-primary" onclick="openBlocklistModal()">＋ 导入 / 替换域名库</button></div><div class="section-body table-wrap content-table"><table><thead><tr><th>来源</th><th>匹配范围</th><th>客户端网段</th><th>优先级</th><th>域名数</th><th>状态</th><th>更新时间</th><th></th></tr></thead><tbody id="blocklistTable"></tbody></table></div><div class="section-meta" style="padding:10px 16px">本地手动/文件导入；同名来源执行替换。更高优先级的解析策略可以作为例外。单来源上限 20000 个、所有来源合计 50000 个。当前不自动连接第三方情报源。</div></div>
         <div class="demo-strip"><strong>运行范围</strong><span>启用/停用和编辑会立即影响本机 DNS 查询；待发布策略需先通过预览，再应用到本机。所有变更会留存回滚快照，不会下发到其他节点。</span></div>
       </section>
 
@@ -285,6 +286,23 @@
         </div>
         <div class="form-error" id="formError" role="alert"></div>
         <div class="modal-foot"><button class="btn" type="button" onclick="closePolicyModal()">取消</button><button class="btn btn-primary" id="policySubmit" type="submit">保存草稿</button></div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="blocklistModal">
+    <form id="blocklistForm">
+      <div class="modal-head"><div><h3>导入 / 替换威胁域名库</h3><p>导入前先预览；同名来源会整库替换，并自动保存回滚快照</p></div><button class="close" type="button" onclick="document.getElementById('blocklistModal').close()" aria-label="关闭">×</button></div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <div class="field full"><label for="blocklistName">来源名称</label><input id="blocklistName" required maxlength="64" placeholder="例如：组织自维护阻断清单"></div>
+          <div class="field"><label for="blocklistMode">匹配范围</label><select id="blocklistMode"><option value="suffix">域名及其所有子域名</option><option value="exact">仅精确域名</option></select></div>
+          <div class="field"><label for="blocklistPriority">优先级</label><input id="blocklistPriority" type="number" min="-10000" max="10000" value="500" required></div>
+          <div class="field full"><label for="blocklistNetworks">适用客户端网段（逗号分隔）</label><input id="blocklistNetworks" value="0.0.0.0/0, ::/0" required><span class="section-meta">默认覆盖 IPv4 和 IPv6 全部客户端</span></div>
+          <div class="field full"><label for="blocklistDomains">域名清单</label><textarea id="blocklistDomains" rows="12" required placeholder="bad.example&#10;0.0.0.0 malware.example&#10;# 以 # 开始的注释会忽略"></textarea><span class="section-meta">支持每行一个域名、hosts 格式及 # 注释；每来源最多 20000 个、总计 50000 个，支持 IDN。</span></div>
+          <div class="field full"><div id="blocklistPreview" class="section-meta">预览后才能导入。无效行必须先修正。</div><div id="blocklistError" class="form-error" role="alert"></div></div>
+        </div>
+        <div class="modal-actions"><button class="btn" type="button" id="blocklistPreviewButton">预览清单</button><button class="btn btn-primary" type="submit">导入并生效</button></div>
       </div>
     </form>
   </dialog>
@@ -515,6 +533,7 @@
     function render() {
       const runtime = state.dns_runtime || {};
       const running = Boolean(runtime.running);
+      renderBlocklists();
       const enabledPolicies = state.policies.filter(policy => policy.status === '启用').length;
       const upstreamList = state.upstreams || [];
       const defaultUpstream = upstreamList.find(group => group.is_default);
@@ -690,6 +709,7 @@
       state.policies = serverState.policies;
       state.upstreams = serverState.upstreams || [];
       state.zones = serverState.zones || [];
+      state.blocklists = serverState.blocklists || [];
       state.logs = serverState.logs || [];
       state.events = serverState.events || [];
       state.revisions = serverState.revisions || [];
@@ -789,6 +809,47 @@
         applyServerState(result.state);
         toast(action === 'delete' ? '策略已删除' : action === 'enable' ? '策略已在本机 DNS 启用' : '策略已停用');
       } catch (error) { toast(error.message); }
+    }
+    function renderBlocklists() {
+      const items = state.blocklists || [];
+      const total = document.getElementById('blocklistTotal');
+      const table = document.getElementById('blocklistTable');
+      if (!total || !table) return;
+      total.textContent = `· ${items.length} 个来源`;
+      table.innerHTML = items.length ? items.map(item => `<tr><td class="name">${esc(item.name)}</td><td>${item.match_mode === 'suffix' ? '域名及子域名' : '精确域名'}</td><td>${esc((item.client_networks || []).join(', '))}</td><td>${esc(item.priority)}</td><td>${Number(item.domain_count || 0).toLocaleString('zh-CN')}</td><td><span class="status ${item.status === '启用' ? '' : 'warn'}">${esc(item.status)}</span></td><td>${esc(shortLogTime(item.updated_at))}</td><td>${window.apiConnected && item.id ? `<button class="row-action" onclick="blocklistAction(${item.id}, '${item.status === '启用' ? 'disable' : 'enable'}')">${item.status === '启用' ? '停用' : '启用'}</button> <button class="row-action" onclick="blocklistAction(${item.id}, 'delete')">删除</button>` : ''}</td></tr>`).join('') : '<tr><td colspan="8" class="empty">暂无威胁域名库；可导入本地维护的清单</td></tr>';
+    }
+    function openBlocklistModal() {
+      if (!window.apiConnected) { toast('请先启动本机 API 后导入威胁域名库'); return; }
+      document.getElementById('blocklistForm').reset();
+      document.getElementById('blocklistPreview').textContent = '预览后才能导入。无效行必须先修正。';
+      document.getElementById('blocklistError').textContent = '';
+      window.blocklistPreviewKey = null;
+      document.getElementById('blocklistModal').showModal();
+    }
+    function blocklistInputKey() {
+      return JSON.stringify(['blocklistName','blocklistMode','blocklistPriority','blocklistNetworks','blocklistDomains'].map(id => document.getElementById(id).value));
+    }
+    async function previewBlocklist() {
+      const error = document.getElementById('blocklistError');
+      error.textContent = '';
+      try {
+        const response = await fetch('/api/blocklists/preview', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({domains:document.getElementById('blocklistDomains').value})});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '清单预览失败');
+        document.getElementById('blocklistPreview').textContent = `${result.domain_count} 个有效域名，去重 ${result.duplicate_count} 条，无效 ${result.invalid_count} 行${result.invalid_lines.length ? `（行号：${result.invalid_lines.join(', ')}）` : ''}${result.sample.length ? `；示例：${result.sample.join(', ')}` : ''}`;
+        window.blocklistPreviewKey = result.domain_count > 0 && result.invalid_count === 0 ? blocklistInputKey() : null;
+      } catch (exception) { error.textContent = exception.message; window.blocklistPreviewKey = null; }
+    }
+    async function blocklistAction(id, action) {
+      if (!window.apiConnected) { toast('请启动本机 API 后管理威胁域名库'); return; }
+      if (action === 'delete' && !window.confirm('删除该威胁域名库？')) return;
+      try {
+        const response = await fetch(`/api/blocklists/${id}/${action}`, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '域名库操作失败');
+        applyServerState(result.state);
+        toast(action === 'delete' ? '威胁域名库已删除' : action === 'enable' ? '威胁域名库已启用' : '威胁域名库已停用');
+      } catch (exception) { toast(exception.message); }
     }
     async function deleteUpstream(name) {
       if (!window.apiConnected) { toast('请启动本机 API 后管理上游组'); return; }
@@ -1175,6 +1236,29 @@
     });
     document.querySelectorAll('.nav button').forEach(button => button.addEventListener('click', () => navigate(button.dataset.page)));
     document.getElementById('policyFilter').addEventListener('input', render);
+    document.getElementById('blocklistPreviewButton').addEventListener('click', previewBlocklist);
+    ['blocklistName','blocklistMode','blocklistPriority','blocklistNetworks','blocklistDomains'].forEach(id => document.getElementById(id).addEventListener('input', () => { window.blocklistPreviewKey = null; }));
+    document.getElementById('blocklistForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      const error = document.getElementById('blocklistError');
+      error.textContent = '';
+      if (window.blocklistPreviewKey !== blocklistInputKey()) { error.textContent = '清单或参数已变化，请重新预览后导入。'; return; }
+      try {
+        const response = await fetch('/api/blocklists', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
+          name:document.getElementById('blocklistName').value,
+          match_mode:document.getElementById('blocklistMode').value,
+          priority:Number(document.getElementById('blocklistPriority').value),
+          client_networks:document.getElementById('blocklistNetworks').value.split(',').map(value => value.trim()).filter(Boolean),
+          domains:document.getElementById('blocklistDomains').value,
+          status:'启用',
+        })});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '威胁域名库导入失败');
+        applyServerState(result.state);
+        document.getElementById('blocklistModal').close();
+        toast(`威胁域名库已保存，${result.domain_count} 个域名生效`);
+      } catch (exception) { error.textContent = exception.message; }
+    });
     document.getElementById('pProbeType').addEventListener('change', syncActionFields);
     document.getElementById('pScheduleEnabled').addEventListener('change', syncScheduleFields);
     document.getElementById('logFilter').addEventListener('input', () => {

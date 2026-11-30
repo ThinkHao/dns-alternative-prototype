@@ -157,6 +157,9 @@ class DnsRuntime:
         self._cache_misses = 0
         self._server_offsets: dict[str, int] = {}
         self._policy_offsets: dict[int, int] = {}
+        self._blocklist_cache_lock = threading.Lock()
+        self._blocklist_cache_loaded_at = 0.0
+        self._blocklist_cache: list[dict] = []
         self._query_count = 0
         self._health_stop = threading.Event()
         self._health_thread: threading.Thread | None = None
@@ -367,8 +370,43 @@ class DnsRuntime:
                 if qtype != expected_qtype:
                     continue
             candidates.append({**dict(row), "prefix": network.prefixlen, "exact": not suffix_policy, "domain_length": len(root)})
+        for source in self._active_blocklists():
+            matching_networks = [network for network in source["networks"] if any(address.version == network.version and address in network for address in client_addresses)]
+            if not matching_networks:
+                continue
+            labels = qname.split(".")
+            roots = [".".join(labels[index:]) for index in range(len(labels) - 1)]
+            matched_domain = next((root for root in roots if root in source["domains"]), None)
+            if matched_domain is None or (source["match_mode"] == "exact" and matched_domain != qname):
+                continue
+            candidates.append({
+                "id": -source["id"], "name": f"威胁域名库：{source['name']}", "domain": matched_domain,
+                "network": ", ".join(source["client_networks"]), "line": "威胁域名库", "priority": source["priority"],
+                "action_type": "block_nxdomain", "target": source["name"], "ttl": 30, "status": ACTIVE_STATUS,
+                "prefix": max(network.prefixlen for network in matching_networks), "exact": source["match_mode"] == "exact",
+                "domain_length": len(matched_domain), "_blocklist": True,
+            })
         candidates.sort(key=lambda row: (-row["priority"], -row["prefix"], -int(row["exact"]), -row["domain_length"], row["id"]))
         return candidates
+
+    def _active_blocklists(self) -> list[dict]:
+        now = time.monotonic()
+        with self._blocklist_cache_lock:
+            if now - self._blocklist_cache_loaded_at < 0.5:
+                return self._blocklist_cache
+            with self._connect() as db:
+                rows = db.execute("SELECT id,name,match_mode,client_networks_json,priority,domains_json FROM domain_blocklists WHERE status='启用'").fetchall()
+            cache = []
+            for row in rows:
+                try:
+                    networks = tuple(ipaddress.ip_network(value, strict=False) for value in json.loads(row["client_networks_json"]))
+                    domains = frozenset(json.loads(row["domains_json"]))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    continue
+                cache.append({"id": row["id"], "name": row["name"], "match_mode": row["match_mode"], "client_networks": [str(value) for value in networks], "networks": networks, "priority": row["priority"], "domains": domains})
+            self._blocklist_cache = cache
+            self._blocklist_cache_loaded_at = now
+            return self._blocklist_cache
 
     def _recursion_allowed(self, client_ip: str) -> bool:
         try:
@@ -886,7 +924,8 @@ class DnsRuntime:
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
                 rcode = dns.rcode.NXDOMAIN if policy["action_type"] == "block_nxdomain" else dns.rcode.REFUSED
                 response.set_rcode(rcode)
-                self._log(client_ip, qname, qtype, "策略拦截", policy["name"], dns.rcode.to_text(rcode), (time.monotonic() - started) * 1000)
+                action = "威胁域名拦截" if policy.get("_blocklist") else "策略拦截"
+                self._log(client_ip, qname, qtype, action, policy["name"], dns.rcode.to_text(rcode), (time.monotonic() - started) * 1000)
                 return response.to_wire()
             if policy and policy["action_type"] == "answer":
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
