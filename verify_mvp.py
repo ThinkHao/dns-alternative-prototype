@@ -183,6 +183,8 @@ def _verify_management_auth(base: str) -> None:
 
 
 def _verify_legacy_migration() -> None:
+    legacy_config_zone = server.normalize_zone({"name": "legacy-config.example.test"})
+    assert (legacy_config_zone["soa_refresh"], legacy_config_zone["soa_retry"], legacy_config_zone["soa_expire"]) == (3600, 600, 1209600)
     original_path = server.DB_PATH
     server.DB_PATH = Path(TEMP.name) / "legacy.sqlite3"
     with sqlite3.connect(server.DB_PATH) as db:
@@ -197,8 +199,8 @@ def _verify_legacy_migration() -> None:
         stamp = server.now_text()
         legacy_group = db.execute("SELECT transport,tls_server_name FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
         assert tuple(legacy_group) == ("udp", "")
-        legacy_zone = db.execute("SELECT mname,rname,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret FROM zones WHERE name='legacy.example.test'").fetchone()
-        assert tuple(legacy_zone) == ("ns1.legacy.example.test.", "hostmaster.legacy.example.test.", "", "", "")
+        legacy_zone = db.execute("SELECT mname,rname,soa_refresh,soa_retry,soa_expire,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret FROM zones WHERE name='legacy.example.test'").fetchone()
+        assert tuple(legacy_zone) == ("ns1.legacy.example.test.", "hostmaster.legacy.example.test.", 3600, 600, 1209600, "", "", "")
         db.executemany(
             "INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
             [
@@ -591,11 +593,12 @@ def main() -> None:
         assert apex_ns["value"] == zone["mname"]
         status, _ = _api(base, f"/api/zones/{zone_id}/records/{apex_ns['id']}/delete", {})
         assert status == 400
-        bind_zone = "$ORIGIN import.example.test.\n$TTL 60\n@ IN SOA ns1.import.example.test. hostmaster.import.example.test. 42 3600 600 1209600 30\n@ IN NS ns1.import.example.test.\n@ IN CAA 0 issue \"letsencrypt.org\"\nns1 IN A 192.0.2.53\nwww IN A 192.0.2.54\nlegacy IN DNAME target.import.example.test.\n4 IN PTR ptr.import.example.test.\n_sip._tcp IN SRV 10 5 5060 sip.import.example.test.\nweb IN HTTPS 1 . alpn=\"h2\" ipv4hint=192.0.2.55\n_svc IN SVCB 1 svc.import.example.test. alpn=\"h2\"\n"
+        bind_zone = "$ORIGIN import.example.test.\n$TTL 60\n@ IN SOA ns1.import.example.test. hostmaster.import.example.test. 42 7200 900 1814400 30\n@ IN NS ns1.import.example.test.\n@ IN CAA 0 issue \"letsencrypt.org\"\nns1 IN A 192.0.2.53\nwww IN A 192.0.2.54\nlegacy IN DNAME target.import.example.test.\n4 IN PTR ptr.import.example.test.\n_sip._tcp IN SRV 10 5 5060 sip.import.example.test.\nweb IN HTTPS 1 . alpn=\"h2\" ipv4hint=192.0.2.55\n_svc IN SVCB 1 svc.import.example.test. alpn=\"h2\"\n"
         status, imported_zone = _api(base, "/api/zones/import", {"name": "import.example.test", "zone_file": bind_zone})
         assert status == 201
         imported_zone_state = next(item for item in imported_zone["state"]["zones"] if item["name"] == "import.example.test")
         imported_zone_id = imported_zone_state["id"]
+        assert (imported_zone_state["soa_refresh"], imported_zone_state["soa_retry"], imported_zone_state["soa_expire"]) == (7200, 900, 1814400)
         status, _ = _api(base, f"/api/zones/{imported_zone_id}/transfer-settings", {"transfer_allow_cidrs": "127.0.0.1/32", "transfer_tsig_key_name": transfer_key_name, "transfer_tsig_secret": base64.b64encode(b"different shared secret").decode("ascii")}, method="PUT")
         assert status == 400
         assert imported_zone_state["serial"] == 42 and imported_zone_state["mname"] == "ns1.import.example.test."
@@ -606,6 +609,7 @@ def main() -> None:
             assert response.status == 200 and response.headers.get_content_type() == "text/plain"
         roundtrip_zone = server.normalize_zone_file("import.example.test", exported_zone_text)
         assert roundtrip_zone["serial"] == 42 and {record["type"] for record in roundtrip_zone["records"]} >= {"A", "CAA", "DNAME", "HTTPS", "NS", "PTR", "SRV", "SVCB"}
+        assert (roundtrip_zone["soa_refresh"], roundtrip_zone["soa_retry"], roundtrip_zone["soa_expire"]) == (7200, 900, 1814400)
         status, added_record = _api(base, f"/api/zones/{zone_id}/records", {"owner": "www", "type": "A", "value": "192.0.2.80", "ttl": 120})
         assert status == 201
         zone = next(item for item in added_record["state"]["zones"] if item["id"] == zone_id)
@@ -735,25 +739,36 @@ def main() -> None:
         fallback_rrsets = [rrset for message in fallback_ixfr for rrset in message.answer]
         assert len([rrset for rrset in fallback_rrsets if rrset.rdtype == dns.rdatatype.SOA]) == 2
         assert any(rrset.rdtype == dns.rdatatype.TXT and rrset.name.to_text() == "transfer-0.hosted.example.test." for rrset in fallback_rrsets)
-        status, soa_settings = _api(base, f"/api/zones/{zone_id}", {"mname": "ns2.hosted.example.test.", "rname": "dns-ops.hosted.example.test.", "default_ttl": 600}, method="PUT")
+        status, soa_settings = _api(base, f"/api/zones/{zone_id}", {"mname": "ns2.hosted.example.test.", "rname": "dns-ops.hosted.example.test.", "default_ttl": 600, "soa_refresh": 7200, "soa_retry": 900, "soa_expire": 1814400}, method="PUT")
         assert status == 200
         updated_soa_zone = next(item for item in soa_settings["state"]["zones"] if item["id"] == zone_id)
         assert updated_soa_zone["mname"] == "ns2.hosted.example.test." and updated_soa_zone["rname"] == "dns-ops.hosted.example.test."
         assert updated_soa_zone["default_ttl"] == 600 and updated_soa_zone["serial"] == ixfr_delete_serial + 1
-        status, unchanged_soa = _api(base, f"/api/zones/{zone_id}", {"mname": "ns2.hosted.example.test.", "rname": "dns-ops.hosted.example.test.", "default_ttl": 600}, method="PUT")
+        assert (updated_soa_zone["soa_refresh"], updated_soa_zone["soa_retry"], updated_soa_zone["soa_expire"]) == (7200, 900, 1814400)
+        status, unchanged_soa = _api(base, f"/api/zones/{zone_id}", {"mname": "ns2.hosted.example.test.", "rname": "dns-ops.hosted.example.test.", "default_ttl": 600, "soa_refresh": 7200, "soa_retry": 900, "soa_expire": 1814400}, method="PUT")
         assert status == 200 and next(item for item in unchanged_soa["state"]["zones"] if item["id"] == zone_id)["serial"] == updated_soa_zone["serial"]
         status, _ = _api(base, f"/api/zones/{zone_id}", {"mname": "ns2.hosted.example.test.", "rname": "dns-ops.hosted.example.test.", "default_ttl": 0}, method="PUT")
+        assert status == 400
+        status, _ = _api(base, f"/api/zones/{zone_id}", {"soa_refresh": 4294967296}, method="PUT")
+        assert status == 400
+        status, _ = _api(base, f"/api/zones/{zone_id}", {"soa_retry": 1.5}, method="PUT")
         assert status == 400
         soa_after_update = dns.query.udp(dns.message.make_query("hosted.example.test", "SOA"), "127.0.0.1", port=runtime.port, timeout=2)
         assert soa_after_update.answer[0].ttl == 600 and soa_after_update.answer[0][0].serial == updated_soa_zone["serial"]
         assert soa_after_update.answer[0][0].mname.to_text() == "ns2.hosted.example.test." and soa_after_update.answer[0][0].rname.to_text() == "dns-ops.hosted.example.test."
+        assert (soa_after_update.answer[0][0].refresh, soa_after_update.answer[0][0].retry, soa_after_update.answer[0][0].expire) == (7200, 900, 1814400)
+        negative_soa = dns.query.udp(dns.message.make_query("missing.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert (negative_soa.authority[0][0].refresh, negative_soa.authority[0][0].retry, negative_soa.authority[0][0].expire) == (7200, 900, 1814400)
         metadata_fallback = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=ixfr_delete_serial, keyring=transfer_keyring, keyname=transfer_key_name))
         metadata_fallback_rrsets = [rrset for message in metadata_fallback for rrset in message.answer]
-        assert [rrset[0].serial for rrset in metadata_fallback_rrsets if rrset.rdtype == dns.rdatatype.SOA] == [updated_soa_zone["serial"], updated_soa_zone["serial"]]
+        metadata_fallback_soa = [rrset[0] for rrset in metadata_fallback_rrsets if rrset.rdtype == dns.rdatatype.SOA]
+        assert [soa.serial for soa in metadata_fallback_soa] == [updated_soa_zone["serial"], updated_soa_zone["serial"]]
+        assert all((soa.refresh, soa.retry, soa.expire) == (7200, 900, 1814400) for soa in metadata_fallback_soa)
         status, exported_config = _api(base, "/api/config/export")
         exported_zone = next(item for item in exported_config["zones"] if item["name"] == "hosted.example.test")
         assert status == 200 and exported_zone["transfer_allow_cidrs"] == "127.0.0.1/32"
         assert exported_zone["mname"] == "ns2.hosted.example.test." and exported_zone["rname"] == "dns-ops.hosted.example.test." and exported_zone["default_ttl"] == 600
+        assert (exported_zone["soa_refresh"], exported_zone["soa_retry"], exported_zone["soa_expire"]) == (7200, 900, 1814400)
         assert exported_zone["transfer_tsig_key_name"] == transfer_key_name and exported_zone["transfer_tsig_secret"] == transfer_key_secret
         conflicting_config = json.loads(json.dumps(exported_config))
         conflicting_zone = next(item for item in conflicting_config["zones"] if item["name"] == "import.example.test")
@@ -766,6 +781,7 @@ def main() -> None:
         restored_zone = next(item for item in imported_config["state"]["zones"] if item["name"] == "hosted.example.test")
         assert restored_zone["transfer_tsig_configured"] and "transfer_tsig_secret" not in restored_zone
         assert restored_zone["mname"] == "ns2.hosted.example.test." and restored_zone["rname"] == "dns-ops.hosted.example.test." and restored_zone["default_ttl"] == 600
+        assert (restored_zone["soa_refresh"], restored_zone["soa_retry"], restored_zone["soa_expire"]) == (7200, 900, 1814400)
         up_to_date_ixfr = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=restored_zone["serial"], keyring=transfer_keyring, keyname=transfer_key_name))
         assert len(up_to_date_ixfr) == 1 and len(up_to_date_ixfr[0].answer) == 1
         assert up_to_date_ixfr[0].answer[0][0].rdtype == dns.rdatatype.SOA and up_to_date_ixfr[0].answer[0][0].serial == restored_zone["serial"]
@@ -1036,7 +1052,7 @@ def main() -> None:
             "ipv4_mapped_v6_cidr_matching": True,
             "ipv6_upstream_forward": True,
             "authoritative_zone_a_aaaa_soa": True,
-            "authoritative_zone_soa_settings_edit": True,
+            "authoritative_zone_soa_settings_edit_and_timers": True,
             "authoritative_zone_record_edit_and_serial": True,
             "authoritative_dname_redirection_and_yxdomain": True,
             "authoritative_zone_axfr_acl": True,

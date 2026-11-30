@@ -7,7 +7,7 @@
 - 按客户端 IPv4/IPv6 CIDR、域名精确匹配或通配后缀、优先级匹配策略。
 - 策略可选按周一至周日和服务器本地时间窗口生效，包含起始时刻、不包含结束时刻，并支持跨午夜；关闭时间条件时全天生效。时间窗口由本机 Python DNS 运行时执行，dnsdist 预览会提示并排除这类策略，避免被误当作全天规则。
 - 策略动作支持固定 A/AAAA、2–16 个 IPv4 地址的 A 多地址轮询、上游转发及域名拦截；轮询策略可选 TCP 或 HTTP GET 健康检查（5–300 秒），故障地址会从答复中摘除，全部故障时回退到下一条匹配策略或默认上游。启动或变更后首次探测完成前，未知目标暂按可用处理。TCP 检查连接端口；HTTP 检查只接受 2xx 状态，不验证 HTTPS、响应内容或业务语义；dnsdist 预览片段不执行此健康检查。拦截可返回 NXDOMAIN 或 REFUSED，拦截决策会写入查询日志；拦截规则由管理员维护，未接入在线威胁情报订阅。
-- 管理单机权威区域和 A、AAAA、CAA、CNAME、DNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；DNAME 为子域查询返回标准 DNAME 与合成 CNAME；支持 DNS 通配符合成和空非终端 NODATA；子域 NS 委派返回非权威 referral，并附带区内名称服务器的 A/AAAA glue；控制台支持编辑区域记录和 SOA 的 MNAME、RNAME、默认/负缓存 TTL；支持 BIND 区域文件导入/导出、TCP AXFR 和基于最近 16 个 serial 快照的 IXFR 增量；区域传送默认拒绝，可按区域同时校验来源 CIDR 与 TSIG HMAC-SHA256。请求 serial 超出保留历史时回退为完整 AXFR。自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录或 SOA 设置变更时递增 SOA serial。
+- 管理单机权威区域和 A、AAAA、CAA、CNAME、DNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；DNAME 为子域查询返回标准 DNAME 与合成 CNAME；支持 DNS 通配符合成和空非终端 NODATA；子域 NS 委派返回非权威 referral，并附带区内名称服务器的 A/AAAA glue；控制台支持编辑区域记录和 SOA 的 MNAME、RNAME、默认/负缓存 TTL、refresh、retry、expire；支持 BIND 区域文件导入/导出、TCP AXFR 和基于最近 16 个 serial 快照的 IXFR 增量；区域传送默认拒绝，可按区域同时校验来源 CIDR 与 TSIG HMAC-SHA256。请求 serial 超出保留历史时回退为完整 AXFR。自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录或 SOA 设置变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。
 - 保存上游组前可从控制台并行测试每个端点，以 `example.com. A` 检查 DNS 响应、RCODE 与延迟；测试不会保存配置。DoH/DoT 测试沿用实际转发时的证书校验，查询结果只反映该测试时刻和探测域名。
@@ -28,7 +28,7 @@
 
 本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口、周计划时间策略和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。策略时间使用运行主机的本地时区，只在 Python DNS 运行时生效；dnsdist 预览片段不携带该调度能力。策略中的“出口线路”目前只是元数据，实际 DNS 目标由上游组决定；未实现网卡绑定或操作系统策略路由。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持 DNSSEC 验证/签名、多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页明确显示未实现，不作为运行状态依据。
 
-SOA 的 MNAME、RNAME 和默认/负缓存 TTL 可编辑；refresh、retry、expire 目前固定为 3600、600、1209600 秒。修改 SOA 设置会递增 serial，并清除该区 IXFR 历史，使旧 serial 请求安全回退完整 AXFR。
+SOA 的 MNAME、RNAME、默认/负缓存 TTL、refresh、retry、expire 均可编辑；计时字段接受 0 至 4294967295 秒，并由权威查询、负缓存 SOA、AXFR/IXFR 与 BIND 导入导出共用。修改 SOA 设置会递增 serial，并清除该区 IXFR 历史，使旧 serial 请求安全回退完整 AXFR。
 
 区域传送默认拒绝；启用后应使用可信从服务器的固定来源 CIDR，并配置至少 16 字节随机 TSIG 密钥。TSIG 密钥以 Base64 保存在 SQLite 和配置快照中；配置导出 JSON 会包含密钥明文，须按密码材料保护、限制访问并加密异机备份。TSIG 提供消息认证与完整性，不加密 DNS 流量；仍应在防火墙/VPN 层限制 TCP DNS 入口，不要把区域传送网段设为公网或整个办公网。
 
@@ -181,7 +181,7 @@ sh ./run.sh
 - `POST /api/zones`：创建权威区域，可选提供 SOA 主名称服务器、负责人名称和传送授权 CIDR。
 - `POST /api/zones/import`：导入包含 SOA/NS 的 BIND 区域文件（最大 1 MB）；仅接受当前支持的六类记录。
 - `GET /api/zones/{id}/export`：导出 BIND 区域文件。
-- `PUT /api/zones/{id}`：更新 SOA 的 MNAME、RNAME 和默认/负缓存 TTL；实际变更递增 serial，清除 IXFR 历史并使旧 serial 回退完整 AXFR。
+- `PUT /api/zones/{id}`：更新 SOA 的 MNAME、RNAME、默认/负缓存 TTL 与 refresh/retry/expire 计时参数；实际变更递增 serial，清除 IXFR 历史并使旧 serial 回退完整 AXFR。
 - `PUT /api/zones/{id}/transfer-settings`：配置 AXFR/IXFR 来源 CIDR 与 TSIG HMAC-SHA256 key；两项授权同时满足才允许传送。更换 key 时提供 Base64 密钥；密钥留空保留原值，清空 key 名可删除。
 - `PUT /api/zones/{id}/transfer-acl`：兼容旧接口，只配置来源 CIDR；留空时拒绝所有区域传送。若该区域启用 TSIG，旧接口不会更改 TSIG 设置。
 - `POST /api/zones/{id}/records`：新增权威记录；`PUT /api/zones/{id}/records/{record_id}` 编辑记录；`POST /api/zones/{id}/records/{record_id}/delete` 删除记录。新增和编辑均校验区域内名称、记录值和类型冲突；内容变更会备份区域快照并递增 SOA serial，相同内容的重复保存不会递增 serial。

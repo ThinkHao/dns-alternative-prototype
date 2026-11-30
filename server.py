@@ -144,6 +144,9 @@ def init_db() -> None:
                 mname TEXT NOT NULL DEFAULT '',
                 rname TEXT NOT NULL DEFAULT '',
                 default_ttl INTEGER NOT NULL DEFAULT 300,
+                soa_refresh INTEGER NOT NULL DEFAULT 3600,
+                soa_retry INTEGER NOT NULL DEFAULT 600,
+                soa_expire INTEGER NOT NULL DEFAULT 1209600,
                 transfer_allow_cidrs TEXT NOT NULL DEFAULT '',
                 transfer_tsig_key_name TEXT NOT NULL DEFAULT '',
                 transfer_tsig_secret TEXT NOT NULL DEFAULT '',
@@ -225,6 +228,12 @@ def init_db() -> None:
             db.execute("ALTER TABLE zones ADD COLUMN mname TEXT NOT NULL DEFAULT ''")
         if "rname" not in zone_columns:
             db.execute("ALTER TABLE zones ADD COLUMN rname TEXT NOT NULL DEFAULT ''")
+        if "soa_refresh" not in zone_columns:
+            db.execute("ALTER TABLE zones ADD COLUMN soa_refresh INTEGER NOT NULL DEFAULT 3600")
+        if "soa_retry" not in zone_columns:
+            db.execute("ALTER TABLE zones ADD COLUMN soa_retry INTEGER NOT NULL DEFAULT 600")
+        if "soa_expire" not in zone_columns:
+            db.execute("ALTER TABLE zones ADD COLUMN soa_expire INTEGER NOT NULL DEFAULT 1209600")
         if "transfer_allow_cidrs" not in zone_columns:
             db.execute("ALTER TABLE zones ADD COLUMN transfer_allow_cidrs TEXT NOT NULL DEFAULT ''")
         if "transfer_tsig_key_name" not in zone_columns:
@@ -284,6 +293,9 @@ def capture_config(db: sqlite3.Connection) -> dict:
             "mname": row["mname"],
             "rname": row["rname"],
             "default_ttl": row["default_ttl"],
+            "soa_refresh": row["soa_refresh"],
+            "soa_retry": row["soa_retry"],
+            "soa_expire": row["soa_expire"],
             "transfer_allow_cidrs": row["transfer_allow_cidrs"],
             "transfer_tsig_key_name": row["transfer_tsig_key_name"],
             "transfer_tsig_secret": row["transfer_tsig_secret"],
@@ -419,11 +431,11 @@ def restore_config(db: sqlite3.Connection, config: dict) -> None:
         else:
             db.execute("INSERT INTO policies(id,name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,schedule_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (policy["id"], *values))
     for zone in config["zones"]:
-        values = (zone["name"], zone["serial"], zone["mname"], zone["rname"], zone["default_ttl"], zone["transfer_allow_cidrs"], zone["transfer_tsig_key_name"], zone["transfer_tsig_secret"], zone["status"], zone["created_at"], zone["updated_at"])
+        values = (zone["name"], zone["serial"], zone["mname"], zone["rname"], zone["default_ttl"], zone["soa_refresh"], zone["soa_retry"], zone["soa_expire"], zone["transfer_allow_cidrs"], zone["transfer_tsig_key_name"], zone["transfer_tsig_secret"], zone["status"], zone["created_at"], zone["updated_at"])
         if zone["id"] is None:
-            cursor = db.execute("INSERT INTO zones(name,serial,mname,rname,default_ttl,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", values)
+            cursor = db.execute("INSERT INTO zones(name,serial,mname,rname,default_ttl,soa_refresh,soa_retry,soa_expire,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values)
         else:
-            cursor = db.execute("INSERT INTO zones(id,name,serial,mname,rname,default_ttl,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (zone["id"], *values))
+            cursor = db.execute("INSERT INTO zones(id,name,serial,mname,rname,default_ttl,soa_refresh,soa_retry,soa_expire,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (zone["id"], *values))
         for record in zone["records"]:
             record_values = (cursor.lastrowid, record["owner"], record["type"], record["value"], record["ttl"])
             if record["id"] is None:
@@ -465,7 +477,9 @@ def zone_dict(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     return {
         "id": row["id"], "name": row["name"], "serial": row["serial"],
         "mname": row["mname"], "rname": row["rname"],
-        "default_ttl": row["default_ttl"], "transfer_allow_cidrs": row["transfer_allow_cidrs"],
+        "default_ttl": row["default_ttl"], "soa_refresh": row["soa_refresh"],
+        "soa_retry": row["soa_retry"], "soa_expire": row["soa_expire"],
+        "transfer_allow_cidrs": row["transfer_allow_cidrs"],
         "transfer_tsig_key_name": row["transfer_tsig_key_name"], "transfer_tsig_configured": bool(row["transfer_tsig_secret"]),
         "status": row["status"],
         "created_at": row["created_at"], "updated_at": row["updated_at"],
@@ -922,8 +936,11 @@ def normalize_zone(payload: dict) -> dict:
     try:
         serial = int(payload.get("serial", 1))
         default_ttl = int(payload.get("default_ttl", 300))
+        soa_refresh = normalize_soa_timer(payload.get("soa_refresh", 3600), "refresh")
+        soa_retry = normalize_soa_timer(payload.get("soa_retry", 600), "retry")
+        soa_expire = normalize_soa_timer(payload.get("soa_expire", 1209600), "expire")
     except (TypeError, ValueError):
-        raise ValueError(f"区域「{name}」的 SOA serial 或默认 TTL 无效。")
+        raise ValueError(f"区域「{name}」的 SOA serial、默认 TTL 或计时参数无效。")
     if serial < 0 or serial > 4294967295 or default_ttl < 1 or default_ttl > 86400:
         raise ValueError(f"区域「{name}」的 SOA serial 或默认 TTL 超出范围。")
     status = str(payload.get("status", "启用"))
@@ -957,6 +974,9 @@ def normalize_zone(payload: dict) -> dict:
         "mname": mname,
         "rname": rname,
         "default_ttl": default_ttl,
+        "soa_refresh": soa_refresh,
+        "soa_retry": soa_retry,
+        "soa_expire": soa_expire,
         "transfer_allow_cidrs": transfer_allow_cidrs,
         "transfer_tsig_key_name": transfer_tsig_key_name,
         "transfer_tsig_secret": transfer_tsig_secret,
@@ -965,6 +985,20 @@ def normalize_zone(payload: dict) -> dict:
         "updated_at": str(payload.get("updated_at") or now_text())[:64],
         "records": records,
     }
+
+
+def normalize_soa_timer(value: object, field: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"SOA {field} 必须是 0 至 4294967295 秒的整数。")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError(f"SOA {field} 必须是 0 至 4294967295 秒的整数。")
+    try:
+        timer = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"SOA {field} 必须是 0 至 4294967295 秒的整数。") from exc
+    if timer < 0 or timer > 4294967295:
+        raise ValueError(f"SOA {field} 必须是 0 至 4294967295 秒的整数。")
+    return timer
 
 
 def normalize_transfer_allow_cidrs(value: object) -> str:
@@ -1040,14 +1074,17 @@ def normalize_zone_file(zone_name: str, text: str) -> dict:
         "mname": soa.mname.to_text(),
         "rname": soa.rname.to_text(),
         "default_ttl": soa.minimum,
+        "soa_refresh": soa.refresh,
+        "soa_retry": soa.retry,
+        "soa_expire": soa.expire,
         "records": records,
     })
 
 
 def insert_zone(db: sqlite3.Connection, zone: dict, serial: int, stamp: str) -> int:
     cursor = db.execute(
-        "INSERT INTO zones(name,serial,mname,rname,default_ttl,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        (zone["name"], serial, zone["mname"], zone["rname"], zone["default_ttl"], zone["transfer_allow_cidrs"], zone["transfer_tsig_key_name"], zone["transfer_tsig_secret"], zone["status"], stamp, stamp),
+        "INSERT INTO zones(name,serial,mname,rname,default_ttl,soa_refresh,soa_retry,soa_expire,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (zone["name"], serial, zone["mname"], zone["rname"], zone["default_ttl"], zone["soa_refresh"], zone["soa_retry"], zone["soa_expire"], zone["transfer_allow_cidrs"], zone["transfer_tsig_key_name"], zone["transfer_tsig_secret"], zone["status"], stamp, stamp),
     )
     for record in zone["records"]:
         db.execute(
@@ -1063,7 +1100,7 @@ def zone_file_text(db: sqlite3.Connection, zone: sqlite3.Row) -> str:
         f"$ORIGIN {zone['name']}.",
         f"$TTL {zone['default_ttl']}",
         f"@ {zone['default_ttl']} IN SOA {zone['mname']} {zone['rname']} (",
-        f"  {zone['serial']} 3600 600 1209600 {zone['default_ttl']}",
+        f"  {zone['serial']} {zone['soa_refresh']} {zone['soa_retry']} {zone['soa_expire']} {zone['default_ttl']}",
         ")",
     ]
     for record in db.execute("SELECT * FROM zone_records WHERE zone_id=? ORDER BY owner,type,value", (zone["id"],)):
@@ -1563,15 +1600,18 @@ class Handler(SimpleHTTPRequestHandler):
                 raise ValueError("SOA 默认 TTL 必须是 1 至 86400 秒的整数。")
             if default_ttl < 1 or default_ttl > 86400:
                 raise ValueError("SOA 默认 TTL 必须是 1 至 86400 秒的整数。")
-            if (mname, rname, default_ttl) == (zone["mname"], zone["rname"], zone["default_ttl"]):
+            soa_refresh = normalize_soa_timer(payload.get("soa_refresh", zone["soa_refresh"]), "refresh")
+            soa_retry = normalize_soa_timer(payload.get("soa_retry", zone["soa_retry"]), "retry")
+            soa_expire = normalize_soa_timer(payload.get("soa_expire", zone["soa_expire"]), "expire")
+            if (mname, rname, default_ttl, soa_refresh, soa_retry, soa_expire) == (zone["mname"], zone["rname"], zone["default_ttl"], zone["soa_refresh"], zone["soa_retry"], zone["soa_expire"]):
                 return self.send_json(200, {"state": read_state()})
             save_revision(db, f"修改区域 {zone['name']} SOA 设置前", stamp)
             # Zone history stores record sets only; force old IXFR requests to use a safe full AXFR.
             db.execute("DELETE FROM zone_history WHERE zone_id=?", (zone_id,))
             serial = (zone["serial"] + 1) % 4294967296
             db.execute(
-                "UPDATE zones SET mname=?,rname=?,default_ttl=?,serial=?,updated_at=? WHERE id=?",
-                (mname, rname, default_ttl, serial, stamp, zone_id),
+                "UPDATE zones SET mname=?,rname=?,default_ttl=?,soa_refresh=?,soa_retry=?,soa_expire=?,serial=?,updated_at=? WHERE id=?",
+                (mname, rname, default_ttl, soa_refresh, soa_retry, soa_expire, serial, stamp, zone_id),
             )
             record_zone_snapshot(db, zone_id)
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"区域「{zone['name']}」SOA 设置已更新，serial={serial}", "管理员", stamp))

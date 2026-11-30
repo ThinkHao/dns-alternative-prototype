@@ -472,7 +472,7 @@ class DnsRuntime:
         def soa_for(serial: int) -> dns.rrset.RRset:
             return dns.rrset.from_text(
                 origin, zone["default_ttl"], "IN", "SOA",
-                f"{zone['mname']} {zone['rname']} {serial} 3600 600 1209600 {zone['default_ttl']}",
+                f"{zone['mname']} {zone['rname']} {serial} {zone['soa_refresh']} {zone['soa_retry']} {zone['soa_expire']} {zone['default_ttl']}",
             )
 
         current_soa = soa_for(zone["serial"])
@@ -582,7 +582,7 @@ class DnsRuntime:
             else:
                 response.flags |= dns.flags.AA
                 if qtype == "SOA" and owner == origin:
-                    soa = f"{zone['mname']} {zone['rname']} {zone['serial']} 3600 600 1209600 {zone['default_ttl']}"
+                    soa = f"{zone['mname']} {zone['rname']} {zone['serial']} {zone['soa_refresh']} {zone['soa_retry']} {zone['soa_expire']} {zone['default_ttl']}"
                     response.answer.append(dns.rrset.from_text(origin, zone["default_ttl"], "IN", "SOA", soa))
                 else:
                     owner_records = records_by_owner.get(owner, [])
@@ -645,7 +645,7 @@ class DnsRuntime:
                         if not owner_exists:
                             response.set_rcode(dns.rcode.NXDOMAIN)
                             rcode = dns.rcode.NXDOMAIN
-                        soa = f"{zone['mname']} {zone['rname']} {zone['serial']} 3600 600 1209600 {zone['default_ttl']}"
+                        soa = f"{zone['mname']} {zone['rname']} {zone['serial']} {zone['soa_refresh']} {zone['soa_retry']} {zone['soa_expire']} {zone['default_ttl']}"
                         response.authority.append(dns.rrset.from_text(origin, zone["default_ttl"], "IN", "SOA", soa))
         self._log(client_ip, qname, qtype, action, zone["name"], dns.rcode.to_text(rcode), (time.monotonic() - started) * 1000)
         return response.to_wire()

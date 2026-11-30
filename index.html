@@ -317,6 +317,9 @@
           <div class="field"><label for="zoneMname">SOA 主名称服务器</label><input id="zoneMname" name="mname" placeholder="ns1.example.test."></div>
           <div class="field"><label for="zoneRname">SOA 负责人名称</label><input id="zoneRname" name="rname" placeholder="hostmaster.example.test."></div>
           <div class="field"><label for="zoneDefaultTtl">SOA 默认/负缓存 TTL（秒）</label><input id="zoneDefaultTtl" name="default_ttl" type="number" min="1" max="86400" value="300" required></div>
+          <div class="field"><label for="zoneRefresh">SOA Refresh（秒）</label><input id="zoneRefresh" name="soa_refresh" type="number" min="0" max="4294967295" value="3600" required></div>
+          <div class="field"><label for="zoneRetry">SOA Retry（秒）</label><input id="zoneRetry" name="soa_retry" type="number" min="0" max="4294967295" value="600" required></div>
+          <div class="field"><label for="zoneExpire">SOA Expire（秒）</label><input id="zoneExpire" name="soa_expire" type="number" min="0" max="4294967295" value="1209600" required></div>
         </div>
         <div class="form-error" id="zoneError" role="alert"></div>
         <div class="modal-foot"><button class="btn" type="button" onclick="document.getElementById('zoneModal').close()">取消</button><button class="btn btn-primary" id="zoneSubmitButton" type="submit">创建区域</button></div>
@@ -812,6 +815,9 @@
         document.getElementById('zoneMname').value = zone.mname;
         document.getElementById('zoneRname').value = zone.rname;
         document.getElementById('zoneDefaultTtl').value = zone.default_ttl;
+        document.getElementById('zoneRefresh').value = zone.soa_refresh;
+        document.getElementById('zoneRetry').value = zone.soa_retry;
+        document.getElementById('zoneExpire').value = zone.soa_expire;
       }
       document.getElementById('zoneModal').showModal();
     }
@@ -1033,7 +1039,7 @@
       try {
         const form = new FormData(event.currentTarget);
         const zoneId = String(form.get('zone_id') || '').trim();
-        const payload = {mname:String(form.get('mname')).trim(),rname:String(form.get('rname')).trim(),default_ttl:Number(form.get('default_ttl'))};
+        const payload = {mname:String(form.get('mname')).trim(),rname:String(form.get('rname')).trim(),default_ttl:Number(form.get('default_ttl')),soa_refresh:Number(form.get('soa_refresh')),soa_retry:Number(form.get('soa_retry')),soa_expire:Number(form.get('soa_expire'))};
         if (!zoneId) payload.name = String(form.get('name')).trim();
         const response = await fetch(zoneId ? `/api/zones/${zoneId}` : '/api/zones', {method:zoneId ? 'PUT' : 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
         const result = await response.json();
