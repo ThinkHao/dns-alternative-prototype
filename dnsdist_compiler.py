@@ -21,6 +21,7 @@ def compile_fragment(artifact: dict) -> dict:
     skipped = []
     pools = set()
     health_checked_pools = False
+    scheduled_policies = []
     for policy in artifact.get("policies", []):
         status = policy.get("status")
         if status not in ACTIVE_STATUSES:
@@ -29,6 +30,9 @@ def compile_fragment(artifact: dict) -> dict:
         match = policy.get("match") or {}
         decision = policy.get("decision") or {}
         health_check = policy.get("health_check") or {}
+        if policy.get("schedule"):
+            scheduled_policies.append(str(policy.get("name", "未命名策略")))
+            continue
         health_checked_pools = health_checked_pools or bool(health_check.get("port"))
         cidr = str(match.get("client_cidr", ""))
         domain = str(match.get("domain", ""))
@@ -136,6 +140,8 @@ def compile_fragment(artifact: dict) -> dict:
         warnings.append("已排除未启用/待复核策略：" + "、".join(skipped))
     if health_checked_pools:
         warnings.append("A 轮询健康检查仅由本机 Python DNS 运行时执行；生成的 dnsdist 规则片段不会检测或摘除故障目标。")
+    if scheduled_policies:
+        warnings.append("dnsdist 规则片段不支持时间调度，以下策略已排除；它们仅由本机 Python DNS 运行时执行：" + "、".join(scheduled_policies))
     return {
         "target": "dnsdist Lua rules",
         "complete_config": False,

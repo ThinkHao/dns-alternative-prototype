@@ -5,6 +5,7 @@
 ## 功能范围
 
 - 按客户端 IPv4/IPv6 CIDR、域名精确匹配或通配后缀、优先级匹配策略。
+- 策略可选按周一至周日和服务器本地时间窗口生效，包含起始时刻、不包含结束时刻，并支持跨午夜；关闭时间条件时全天生效。时间窗口由本机 Python DNS 运行时执行，dnsdist 预览会提示并排除这类策略，避免被误当作全天规则。
 - 策略动作支持固定 A/AAAA、2–16 个 IPv4 地址的 A 多地址轮询、上游转发及域名拦截；轮询策略可选 TCP 或 HTTP GET 健康检查（5–300 秒），故障地址会从答复中摘除，全部故障时回退到下一条匹配策略或默认上游。启动或变更后首次探测完成前，未知目标暂按可用处理。TCP 检查连接端口；HTTP 检查只接受 2xx 状态，不验证 HTTPS、响应内容或业务语义；dnsdist 预览片段不执行此健康检查。拦截可返回 NXDOMAIN 或 REFUSED，拦截决策会写入查询日志；拦截规则由管理员维护，未接入在线威胁情报订阅。
 - 管理单机权威区域和 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；支持 BIND 区域文件导入/导出、TCP AXFR 和基于最近 16 个 serial 快照的 IXFR 增量；区域传送默认拒绝，可按区域同时校验来源 CIDR 与 TSIG HMAC-SHA256。请求 serial 超出保留历史时回退为完整 AXFR。自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
@@ -24,7 +25,7 @@
 - API/控制台仅绑定宿主机回环地址；DNS 也默认只监听本机高位端口。
 - GitHub Actions 覆盖 Windows、macOS、Linux 和 dnsdist/Recursor 集成验证；版本 tag 构建 amd64/arm64 GHCR 镜像并创建 GitHub Release。
 
-本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持 DNSSEC 验证/签名、多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页仍为静态样例，不能作为设备运行状态依据。
+本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口、周计划时间策略和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。策略时间使用运行主机的本地时区，只在 Python DNS 运行时生效；dnsdist 预览片段不携带该调度能力。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持 DNSSEC 验证/签名、多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页仍为静态样例，不能作为设备运行状态依据。
 
 区域传送默认拒绝；启用后应使用可信从服务器的固定来源 CIDR，并配置至少 16 字节随机 TSIG 密钥。TSIG 密钥以 Base64 保存在 SQLite 和配置快照中；配置导出 JSON 会包含密钥明文，须按密码材料保护、限制访问并加密异机备份。TSIG 提供消息认证与完整性，不加密 DNS 流量；仍应在防火墙/VPN 层限制 TCP DNS 入口，不要把区域传送网段设为公网或整个办公网。
 

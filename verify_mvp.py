@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 import http.cookiejar
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -210,6 +211,7 @@ def _verify_legacy_migration() -> None:
     assert states["旧模拟策略"]["status"] == "待发布"
     assert states["旧模拟策略"]["probe_port"] == 0 and states["旧模拟策略"]["probe_interval"] == 15
     assert states["旧模拟策略"]["probe_type"] == "tcp" and states["旧模拟策略"]["probe_path"] == "/"
+    assert states["旧模拟策略"]["schedule_json"] == ""
     server.DB_PATH = original_path
 
 
@@ -299,6 +301,28 @@ def main() -> None:
         outside_wire = runtime.answer(outside_query.to_wire(), "203.0.113.25")
         outside_answer = dns.message.from_wire(outside_wire)
         assert outside_answer.rcode() == dns.rcode.REFUSED and not (outside_answer.flags & dns.flags.RA)
+
+        schedule = {"weekdays": [1], "start": "09:00", "end": "17:00"}
+        status, scheduled = _api(base, "/api/policies", {"name": "工作时段策略验证", "domain": "scheduled.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.91", "priority": 999, "ttl": 30, "schedule": schedule})
+        assert status == 201 and scheduled["policy"]["schedule"] == schedule
+        scheduled_id = scheduled["policy"]["id"]
+        status, fallback = _api(base, "/api/policies", {"name": "定时策略回退验证", "domain": "scheduled.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.92", "priority": 100, "ttl": 30})
+        assert status == 201 and fallback["policy"]["schedule"] is None
+        fallback_id = fallback["policy"]["id"]
+        for policy_id in (scheduled_id, fallback_id):
+            status, _ = _api(base, f"/api/policies/{policy_id}/enable", {})
+            assert status == 200
+        assert runtime._matching_policies("127.0.0.1", "scheduled.example.test", "A", datetime(2026, 11, 30, 10, 0))[0]["id"] == scheduled_id
+        assert runtime._matching_policies("127.0.0.1", "scheduled.example.test", "A", datetime(2026, 11, 30, 17, 0))[0]["id"] == fallback_id
+        assert runtime._matching_policies("127.0.0.1", "scheduled.example.test", "A", datetime(2026, 12, 1, 10, 0))[0]["id"] == fallback_id
+        overnight = json.dumps({"weekdays": [7], "start": "22:00", "end": "02:00"})
+        assert runtime._schedule_is_active(overnight, datetime(2026, 11, 29, 23, 0))
+        assert runtime._schedule_is_active(overnight, datetime(2026, 11, 30, 1, 59))
+        assert not runtime._schedule_is_active(overnight, datetime(2026, 11, 30, 2, 0))
+        assert not runtime._schedule_is_active(overnight, datetime(2026, 11, 30, 10, 0))
+        assert not runtime._schedule_is_active('{"weekdays":[1],"start":3,"end":"22:00"}', datetime(2026, 11, 30, 10, 0))
+        status, invalid_schedule = _api(base, "/api/policies", {"name": "无效时间表", "domain": "invalid-schedule.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.93", "schedule": {"weekdays": [], "start": "09:00", "end": "17:00"}})
+        assert status == 400 and "生效星期" in invalid_schedule["error"]
         status, dot_policy = _api(base, "/api/policies", {"name": "DNS-over-TLS 转发验证", "domain": "dot-route.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "forward", "target": "lab-dot", "priority": 900, "ttl": 30})
         assert status == 201
         status, _ = _api(base, f"/api/policies/{dot_policy['policy']['id']}/enable", {})
@@ -783,6 +807,8 @@ def main() -> None:
         assert http_health_fallback.answer[0][0].address == "203.0.113.8"
         status, health_preview = _api(base, "/api/preview", {})
         assert status == 200 and any("仅由本机 Python DNS 运行时执行" in warning for warning in health_preview["dnsdist_lab_preview"]["warnings"])
+        assert any("dnsdist 规则片段不支持时间调度" in warning and "工作时段策略验证" in warning for warning in health_preview["dnsdist_lab_preview"]["warnings"])
+        assert "工作时段策略验证" not in health_preview["dnsdist_lab_preview"]["config"]
         health_http.shutdown()
         health_http.server_close()
         health_http = None
@@ -828,8 +854,12 @@ def main() -> None:
         backup_health_policy = next(policy for policy in backup["policies"] if policy["id"] == health_policy_id)
         assert backup_health_policy["probe_port"] > 0 and backup_health_policy["probe_interval"] == 5
         assert backup_health_policy["probe_type"] == "http" and backup_health_policy["probe_path"] == "/fail"
+        backup_schedule_policy = next(policy for policy in backup["policies"] if policy["id"] == scheduled_id)
+        assert backup_schedule_policy["schedule"] == schedule
         status, imported = _api(base, "/api/config/import", {"config": backup})
         assert status == 200 and imported["imported_policies"] == len(backup["policies"]) and imported["imported_zones"] == 2
+        restored_schedule_policy = next(policy for policy in imported["state"]["policies"] if policy["id"] == scheduled_id)
+        assert restored_schedule_policy["schedule"] == schedule
         restored_acl_zone = next(zone for zone in imported["state"]["zones"] if zone["name"] == "hosted.example.test")
         assert restored_acl_zone["transfer_allow_cidrs"] == "127.0.0.1/32"
         imported_dot_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-dot")
@@ -933,6 +963,10 @@ def main() -> None:
             "aaaa_falls_back": True,
             "policy_toggle_updates_runtime": True,
             "policy_edit_and_rollback": True,
+            "weekly_policy_schedule_and_fallback": True,
+            "dnsdist_preview_excludes_scheduled_policies": True,
+            "overnight_policy_schedule_boundaries": True,
+            "policy_schedule_backup_restore": True,
             "pending_apply_and_rollback": True,
             "config_backup_restore": True,
             "fresh_database_has_no_demo_policy": True,

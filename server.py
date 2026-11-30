@@ -112,6 +112,7 @@ def init_db() -> None:
                 probe_interval INTEGER NOT NULL DEFAULT 15,
                 probe_type TEXT NOT NULL DEFAULT 'tcp',
                 probe_path TEXT NOT NULL DEFAULT '/',
+                schedule_json TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
@@ -199,6 +200,8 @@ def init_db() -> None:
             db.execute("ALTER TABLE policies ADD COLUMN probe_type TEXT NOT NULL DEFAULT 'tcp'")
         if "probe_path" not in columns:
             db.execute("ALTER TABLE policies ADD COLUMN probe_path TEXT NOT NULL DEFAULT '/'")
+        if "schedule_json" not in columns:
+            db.execute("ALTER TABLE policies ADD COLUMN schedule_json TEXT NOT NULL DEFAULT ''")
         if db.execute("SELECT COUNT(*) FROM upstream_groups").fetchone()[0] == 0:
             db.execute("UPDATE policies SET status='待复核' WHERE action_type='forward' AND status='启用'")
         stamp = now_text()
@@ -256,7 +259,11 @@ def record_zone_snapshot(db: sqlite3.Connection, zone_id: int) -> None:
 
 
 def capture_config(db: sqlite3.Connection) -> dict:
-    policies = [dict(row) for row in db.execute("SELECT * FROM policies ORDER BY id")]
+    policies = []
+    for row in db.execute("SELECT * FROM policies ORDER BY id"):
+        policy = dict(row)
+        policy["schedule"] = json.loads(policy.pop("schedule_json") or "null")
+        policies.append(policy)
     upstreams = []
     for row in db.execute("SELECT * FROM upstream_groups ORDER BY name"):
         upstreams.append({
@@ -406,11 +413,11 @@ def restore_config(db: sqlite3.Connection, config: dict) -> None:
             (group["name"], json.dumps(group["servers"]), group["transport"], group["tls_server_name"], int(group["is_default"]), group["created_at"], group["updated_at"]),
         )
     for policy in config["policies"]:
-        values = (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], policy["status"], policy["created_at"])
+        values = (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], json.dumps(policy["schedule"], ensure_ascii=False) if policy["schedule"] else "", policy["status"], policy["created_at"])
         if policy["id"] is None:
-            db.execute("INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values)
+            db.execute("INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,schedule_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values)
         else:
-            db.execute("INSERT INTO policies(id,name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (policy["id"], *values))
+            db.execute("INSERT INTO policies(id,name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,schedule_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (policy["id"], *values))
     for zone in config["zones"]:
         values = (zone["name"], zone["serial"], zone["mname"], zone["rname"], zone["default_ttl"], zone["transfer_allow_cidrs"], zone["transfer_tsig_key_name"], zone["transfer_tsig_secret"], zone["status"], zone["created_at"], zone["updated_at"])
         if zone["id"] is None:
@@ -443,6 +450,7 @@ def policy_dict(row: sqlite3.Row) -> dict:
         "probe_interval": row["probe_interval"],
         "probe_type": row["probe_type"],
         "probe_path": row["probe_path"],
+        "schedule": json.loads(row["schedule_json"] or "null"),
         "status": row["status"],
         "created_at": row["created_at"],
     }
@@ -683,6 +691,7 @@ def normalize_policy(payload: dict) -> dict:
         raise ValueError("TCP 健康检查端口和间隔必须是整数。")
     probe_type = str(payload.get("probe_type", "tcp")).strip().lower()
     probe_path = str(payload.get("probe_path", "/")).strip()
+    schedule = normalize_policy_schedule(payload.get("schedule"))
 
     if not name or len(name) > 48:
         raise ValueError("策略名称不能为空，且最多 48 个字符。")
@@ -756,7 +765,27 @@ def normalize_policy(payload: dict) -> dict:
         raise ValueError("优先级必须为 0 至 10000；数值越大越优先。")
     if ttl < 1 or ttl > 86400:
         raise ValueError("TTL 必须为 1 至 86400 秒。")
-    return {"name": name, "domain": domain, "network": network, "line": line, "priority": priority, "action_type": action_type, "target": target, "ttl": ttl, "probe_port": probe_port, "probe_interval": probe_interval, "probe_type": probe_type, "probe_path": probe_path}
+    return {"name": name, "domain": domain, "network": network, "line": line, "priority": priority, "action_type": action_type, "target": target, "ttl": ttl, "probe_port": probe_port, "probe_interval": probe_interval, "probe_type": probe_type, "probe_path": probe_path, "schedule": schedule}
+
+
+def normalize_policy_schedule(value: object) -> dict | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, dict) or set(value) != {"weekdays", "start", "end"}:
+        raise ValueError("策略时间表需包含 weekdays、start 和 end 字段。")
+    weekdays = value["weekdays"]
+    start = value["start"]
+    end = value["end"]
+    if not isinstance(weekdays, list) or not weekdays or any(isinstance(day, bool) or not isinstance(day, int) or day < 1 or day > 7 for day in weekdays):
+        raise ValueError("生效星期需至少选择一天，使用 1 至 7 表示周一至周日。")
+    if len(set(weekdays)) != len(weekdays):
+        raise ValueError("生效星期不能重复。")
+    time_pattern = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    if not isinstance(start, str) or not isinstance(end, str) or not time_pattern.fullmatch(start) or not time_pattern.fullmatch(end):
+        raise ValueError("策略开始和结束时间需使用 24 小时制 HH:MM。")
+    if start == end:
+        raise ValueError("策略开始和结束时间不能相同；留空时间可设置为全天生效。")
+    return {"weekdays": sorted(weekdays), "start": start, "end": end}
 
 
 def normalize_zone_name(value: str) -> str:
@@ -1039,6 +1068,7 @@ def build_artifact() -> dict:
             "egress_line": row["line"],
             "priority": row["priority"],
             "ttl_seconds": row["ttl"],
+            "schedule": json.loads(row["schedule_json"] or "null"),
             "status": row["status"],
             "health_check": ({"type": row["probe_type"], "path": row["probe_path"], "port": row["probe_port"], "interval_seconds": row["probe_interval"]}
                               if row["action_type"] == "answer_pool" and row["probe_port"] else None),
@@ -1378,8 +1408,8 @@ class Handler(SimpleHTTPRequestHandler):
         with connect() as db:
             save_revision(db, "新增策略前", stamp)
             cursor = db.execute(
-                "INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], "待发布", stamp),
+                "INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,schedule_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], json.dumps(policy["schedule"], ensure_ascii=False) if policy["schedule"] else "", "待发布", stamp),
             )
             policy_id = cursor.lastrowid
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f'新增策略草稿「{policy["name"]}」', "管理员", stamp))
@@ -1398,8 +1428,8 @@ class Handler(SimpleHTTPRequestHandler):
                     raise ValueError("该上游组不存在或没有配置 DNS 服务器。")
             save_revision(db, f"编辑策略前 #{policy_id}", stamp)
             db.execute(
-                "UPDATE policies SET name=?,domain=?,network=?,line=?,priority=?,action_type=?,target=?,ttl=?,probe_port=?,probe_interval=?,probe_type=?,probe_path=? WHERE id=?",
-                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], policy_id),
+                "UPDATE policies SET name=?,domain=?,network=?,line=?,priority=?,action_type=?,target=?,ttl=?,probe_port=?,probe_interval=?,probe_type=?,probe_path=?,schedule_json=? WHERE id=?",
+                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], json.dumps(policy["schedule"], ensure_ascii=False) if policy["schedule"] else "", policy_id),
             )
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f'编辑策略「{policy["name"]}」', "管理员", stamp))
         return self.send_json(200, {"state": read_state()})

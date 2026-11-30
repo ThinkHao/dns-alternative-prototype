@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import http.client
 import json
+import re
 import socket
 import socketserver
 import sqlite3
@@ -298,7 +299,41 @@ class DnsRuntime:
         finally:
             db.close()
 
-    def _matching_policies(self, client_ip: str, qname: str, qtype: str) -> list[dict]:
+    @staticmethod
+    def _schedule_is_active(schedule_json: str, now: datetime) -> bool:
+        if not schedule_json:
+            return True
+        try:
+            schedule = json.loads(schedule_json)
+            if not isinstance(schedule, dict) or set(schedule) != {"weekdays", "start", "end"}:
+                return False
+            weekdays = schedule["weekdays"]
+            start_text = schedule["start"]
+            end_text = schedule["end"]
+            if (not isinstance(weekdays, list) or not weekdays
+                    or any(isinstance(day, bool) or not isinstance(day, int) or day < 1 or day > 7 for day in weekdays)
+                    or len(set(weekdays)) != len(weekdays)
+                    or not isinstance(start_text, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", start_text)
+                    or not isinstance(end_text, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", end_text)
+                    or start_text == end_text):
+                return False
+            weekdays = set(weekdays)
+            start_hour, start_minute = map(int, start_text.split(":"))
+            end_hour, end_minute = map(int, end_text.split(":"))
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return False
+        current = now.hour * 60 + now.minute
+        start = start_hour * 60 + start_minute
+        end = end_hour * 60 + end_minute
+        weekday = now.isoweekday()
+        if start < end:
+            return weekday in weekdays and start <= current < end
+        if current >= start:
+            return weekday in weekdays
+        previous_weekday = ((weekday - 2) % 7) + 1
+        return current < end and previous_weekday in weekdays
+
+    def _matching_policies(self, client_ip: str, qname: str, qtype: str, now: datetime | None = None) -> list[dict]:
         try:
             client = ipaddress.ip_address(client_ip.split("%", 1)[0])
         except ipaddress.AddressValueError:
@@ -307,10 +342,13 @@ class DnsRuntime:
         if isinstance(client, ipaddress.IPv6Address) and client.ipv4_mapped:
             client_addresses.append(client.ipv4_mapped)
         qname = qname.rstrip(".").encode("idna").decode("ascii").lower()
+        local_now = now or datetime.now().astimezone()
         candidates = []
         with self._connect() as db:
             rows = db.execute("SELECT * FROM policies WHERE status=?", (ACTIVE_STATUS,)).fetchall()
         for row in rows:
+            if not self._schedule_is_active(row["schedule_json"], local_now):
+                continue
             try:
                 network = ipaddress.ip_network(row["network"], strict=False)
             except ValueError:
