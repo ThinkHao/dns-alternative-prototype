@@ -264,8 +264,10 @@
           <div class="field"><label for="pLine">出口线路</label><select id="pLine" name="line"><option>教育网</option><option>中国电信</option><option>中国联通</option><option>中国移动</option><option>备用线路</option><option>内网</option></select></div>
           <div class="field"><label for="pAction">解析动作</label><select id="pAction" name="action_type"><option value="answer">返回固定 A 记录</option><option value="answer_aaaa">返回固定 AAAA 记录</option><option value="answer_pool">A 多地址轮询</option><option value="forward">转发到上游组</option><option value="block_nxdomain">拦截并返回 NXDOMAIN</option><option value="block_refused">拦截并返回 REFUSED</option></select></div>
           <div class="field"><label id="targetLabel" for="pTarget">A 记录返回地址（IPv4）</label><input id="pTarget" name="target" required placeholder="10.20.8.15"></div>
-          <div class="field" id="poolHealthFields" style="display:none"><label for="pProbePort">TCP 健康检查端口</label><input id="pProbePort" name="probe_port" type="number" min="0" max="65535" value="0"><span class="section-meta">0 表示关闭；仅检查 TCP 连接</span></div>
+          <div class="field" id="poolHealthFields" style="display:none"><label for="pProbePort">健康检查端口</label><input id="pProbePort" name="probe_port" type="number" min="0" max="65535" value="0"><span class="section-meta">0 表示关闭；HTTP 模式仅接受 2xx 状态码</span></div>
+          <div class="field" id="poolProbeTypeField" style="display:none"><label for="pProbeType">检查方式</label><select id="pProbeType" name="probe_type"><option value="tcp">TCP 连接</option><option value="http">HTTP GET</option></select></div>
           <div class="field" id="poolIntervalField" style="display:none"><label for="pProbeInterval">检查间隔（秒）</label><input id="pProbeInterval" name="probe_interval" type="number" min="5" max="300" value="15"></div>
+          <div class="field" id="poolProbePathField" style="display:none"><label for="pProbePath">HTTP 检查路径</label><input id="pProbePath" name="probe_path" maxlength="256" value="/health" placeholder="/health"></div>
           <datalist id="upstreamOptions"></datalist>
           <div class="field"><label for="pPriority">策略优先级</label><input id="pPriority" name="priority" type="number" min="0" max="10000" value="100" required><span class="section-meta">数值越大越优先</span></div>
           <div class="field"><label for="pTtl">TTL（秒）</label><input id="pTtl" name="ttl" type="number" min="1" max="86400" value="60" required></div>
@@ -394,7 +396,8 @@
       if (policy.action_type.startsWith('block_')) return `拦截 ${policy.target}`;
       if (policy.action_type === 'answer_pool') {
         const health = state.dns_runtime?.target_health?.[String(policy.id)];
-        const status = !policy.probe_port ? '' : health ? ` · TCP ${policy.probe_port} 正常 ${health.healthy.length}、故障 ${health.unhealthy.length}${health.unknown.length ? `、未知 ${health.unknown.length}` : ''}` : ` · TCP ${policy.probe_port} 探测中`;
+        const probe = policy.probe_type === 'http' ? `HTTP GET :${policy.probe_port}${policy.probe_path}` : `TCP ${policy.probe_port}`;
+        const status = !policy.probe_port ? '' : health ? ` · ${probe} 正常 ${health.healthy.length}、故障 ${health.unhealthy.length}${health.unknown.length ? `、未知 ${health.unknown.length}` : ''}` : ` · ${probe} 探测中`;
         return `A 轮询 ${policy.target}${status}`;
       }
       return policy.action_type === 'answer_aaaa' ? `AAAA ${policy.target}` : `A ${policy.target}`;
@@ -490,6 +493,7 @@
       const forwarding = action === 'forward';
       const blocking = action.startsWith('block_');
       const pool = action === 'answer_pool';
+      const httpProbe = document.getElementById('pProbeType').value === 'http';
       const target = document.getElementById('pTarget');
       const wasBlocking = target.readOnly;
       document.getElementById('targetLabel').textContent = forwarding ? '上游组名称' : blocking ? '拦截响应码' : action === 'answer_pool' ? 'IPv4 地址列表' : action === 'answer_aaaa' ? 'AAAA 记录返回地址（IPv6）' : 'A 记录返回地址（IPv4）';
@@ -500,7 +504,9 @@
       if (forwarding) document.getElementById('pTarget').setAttribute('list', 'upstreamOptions');
       else document.getElementById('pTarget').removeAttribute('list');
       document.getElementById('poolHealthFields').style.display = pool ? '' : 'none';
+      document.getElementById('poolProbeTypeField').style.display = pool ? '' : 'none';
       document.getElementById('poolIntervalField').style.display = pool ? '' : 'none';
+      document.getElementById('poolProbePathField').style.display = pool && httpProbe ? '' : 'none';
     }
     function openPolicyModal(policyId = null) {
       const form = document.getElementById('policyForm');
@@ -521,6 +527,8 @@
         document.getElementById('pTtl').value = policy.ttl_seconds;
         document.getElementById('pProbePort').value = policy.probe_port || 0;
         document.getElementById('pProbeInterval').value = policy.probe_interval || 15;
+        document.getElementById('pProbeType').value = policy.probe_type || 'tcp';
+        document.getElementById('pProbePath').value = policy.probe_path || '/health';
       }
       syncActionFields();
       document.getElementById('policyModal').showModal();
@@ -850,6 +858,8 @@
       const rawProbePort = String(form.get('probe_port') || '').trim();
       const probePort = action_type === 'answer_pool' && rawProbePort ? Number(rawProbePort) : 0;
       const probeInterval = action_type === 'answer_pool' ? Number(form.get('probe_interval') || 15) : 15;
+      const probeType = action_type === 'answer_pool' && probePort > 0 ? String(form.get('probe_type') || 'tcp') : 'tcp';
+      const probePath = probeType === 'http' ? String(form.get('probe_path') || '/').trim() : '/';
       const ttl = Number(form.get('ttl')), priority = Number(form.get('priority'));
       const error = document.getElementById('formError');
       const isIPv4 = value => value.split('.').length === 4 && value.split('.').every(part => /^\d{1,3}$/.test(part) && Number(part) >= 0 && Number(part) <= 255);
@@ -884,6 +894,7 @@
         if (addresses.length < 2 || addresses.length > 16 || addresses.some(address => !isIPv4(address)) || new Set(addresses).size !== addresses.length) { error.textContent = 'A 轮询策略需填写 2 至 16 个不重复的有效 IPv4 地址。'; return; }
         if (!Number.isInteger(probePort) || probePort < 0 || probePort > 65535) { error.textContent = 'TCP 健康检查端口需为 0 至 65535 的整数。'; return; }
         if (probePort > 0 && (!Number.isInteger(probeInterval) || probeInterval < 5 || probeInterval > 300)) { error.textContent = '检查间隔需为 5 至 300 秒的整数。'; return; }
+        if (probeType === 'http' && (!probePath.startsWith('/') || probePath.length > 256 || /[\u0000-\u001f\u007f#]/.test(probePath))) { error.textContent = 'HTTP 检查路径需以 / 开头，且不能包含控制字符或 #。'; return; }
       }
       if (action_type === 'forward' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(target)) { error.textContent = '上游组名称只能包含字母、数字、点、下划线和连字符。'; return; }
       if (!Number.isInteger(priority) || priority < 0 || priority > 10000) { error.textContent = '优先级必须为 0 至 10000 的整数。'; return; }
@@ -891,19 +902,20 @@
       const policyId = Number(document.getElementById('pId').value) || null;
       if (window.apiConnected) {
         try {
-          const response = await fetch(policyId ? `/api/policies/${policyId}` : '/api/policies', {method:policyId ? 'PUT' : 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name,domain,network,line:String(form.get('line')),action_type,target,priority,ttl,probe_port:probePort,probe_interval:probeInterval})});
+          const response = await fetch(policyId ? `/api/policies/${policyId}` : '/api/policies', {method:policyId ? 'PUT' : 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name,domain,network,line:String(form.get('line')),action_type,target,priority,ttl,probe_port:probePort,probe_interval:probeInterval,probe_type:probeType,probe_path:probePath})});
           const result = await response.json();
           if (!response.ok) throw new Error(result.error || '策略保存失败');
           applyServerState(result.state);
         } catch (saveError) { error.textContent = saveError.message; return; }
       } else {
-        state.pending.push({name, domain, network, line:String(form.get('line')), action_type, target, priority, ttl, probe_port:probePort, probe_interval:probeInterval});
+        state.pending.push({name, domain, network, line:String(form.get('line')), action_type, target, priority, ttl, probe_port:probePort, probe_interval:probeInterval, probe_type:probeType, probe_path:probePath});
         state.events.unshift({ text: `新增策略草稿「${name}」`, time: `本地会话 · ${new Date().toLocaleTimeString('zh-CN', {hour12:false})} · 管理员` });
       }
       closePolicyModal(); event.currentTarget.reset(); syncActionFields(); render(); toast(window.apiConnected ? (policyId ? '策略修改已保存' : '草稿已保存到本地数据库') : '草稿已保存到当前页面会话');
     });
     document.querySelectorAll('.nav button').forEach(button => button.addEventListener('click', () => navigate(button.dataset.page)));
     document.getElementById('policyFilter').addEventListener('input', render);
+    document.getElementById('pProbeType').addEventListener('change', syncActionFields);
     document.getElementById('logFilter').addEventListener('input', render);
     document.getElementById('clock').textContent = new Date().toLocaleString('zh-CN', {hour12:false});
     window.apiConnected = false;

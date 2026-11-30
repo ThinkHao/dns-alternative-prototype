@@ -28,7 +28,7 @@ def compile_fragment(artifact: dict) -> dict:
             continue
         match = policy.get("match") or {}
         decision = policy.get("decision") or {}
-        health_check = policy.get("tcp_health_check") or {}
+        health_check = policy.get("health_check") or {}
         health_checked_pools = health_checked_pools or bool(health_check.get("port"))
         cidr = str(match.get("client_cidr", ""))
         domain = str(match.get("domain", ""))

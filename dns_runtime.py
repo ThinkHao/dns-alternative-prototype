@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import http.client
 import json
 import socket
 import socketserver
@@ -147,25 +148,43 @@ class DnsRuntime:
         }
         try:
             with self._connect() as db:
-                policies = db.execute("SELECT id,name,target,probe_port,probe_interval FROM policies WHERE status=? AND action_type='answer_pool' AND probe_port>0", (ACTIVE_STATUS,)).fetchall()
+                policies = db.execute("SELECT id,name,domain,target,probe_port,probe_interval,probe_type,probe_path FROM policies WHERE status=? AND action_type='answer_pool' AND probe_port>0", (ACTIVE_STATUS,)).fetchall()
         except sqlite3.Error:
             policies = []
         with self._lock:
-            result["target_health"] = {
-                str(row["id"]): {
+            health_state = {}
+            for row in policies:
+                status = self._target_health.get(row["id"], {}) if self._health_configs.get(row["id"]) == self._probe_signature(row) else {}
+                health_state[str(row["id"])] = {
                     "name": row["name"],
                     "port": row["probe_port"],
                     "interval_seconds": row["probe_interval"],
-                    "healthy": [address for address in row["target"].split(",") if self._target_health.get(row["id"], {}).get(address) is True],
-                    "unhealthy": [address for address in row["target"].split(",") if self._target_health.get(row["id"], {}).get(address) is False],
-                    "unknown": [address for address in row["target"].split(",") if address not in self._target_health.get(row["id"], {})],
+                    "type": row["probe_type"],
+                    "path": row["probe_path"],
+                    "healthy": [address for address in row["target"].split(",") if status.get(address) is True],
+                    "unhealthy": [address for address in row["target"].split(",") if status.get(address) is False],
+                    "unknown": [address for address in row["target"].split(",") if address not in status],
                 }
-                for row in policies
-            }
+            result["target_health"] = health_state
         return result
 
     @staticmethod
-    def _probe_target(address: str, port: int) -> bool:
+    def _probe_signature(policy: dict) -> tuple:
+        return (policy["domain"], policy["target"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"])
+
+    @staticmethod
+    def _probe_target(address: str, port: int, probe_type: str, path: str, host: str) -> bool:
+        if probe_type == "http":
+            connection = http.client.HTTPConnection(address, port, timeout=0.5)
+            try:
+                connection.request("GET", path, headers={"Host": host, "Connection": "close"})
+                response = connection.getresponse()
+                response.read(1024)
+                return 200 <= response.status < 300
+            except (OSError, http.client.HTTPException):
+                return False
+            finally:
+                connection.close()
         try:
             with socket.create_connection((address, port), timeout=0.3):
                 return True
@@ -177,11 +196,11 @@ class DnsRuntime:
             try:
                 with self._connect() as db:
                     policies = [dict(row) for row in db.execute(
-                        "SELECT id,target,probe_port,probe_interval FROM policies WHERE status=? AND action_type='answer_pool' AND probe_port>0",
+                        "SELECT id,domain,target,probe_port,probe_interval,probe_type,probe_path FROM policies WHERE status=? AND action_type='answer_pool' AND probe_port>0",
                         (ACTIVE_STATUS,),
                     )]
                 active_ids = {row["id"] for row in policies}
-                signatures = {row["id"]: (row["target"], row["probe_port"], row["probe_interval"]) for row in policies}
+                signatures = {row["id"]: self._probe_signature(row) for row in policies}
                 now = time.monotonic()
                 due = []
                 with self._lock:
@@ -200,8 +219,9 @@ class DnsRuntime:
                             due.append(row)
                 for row in due:
                     addresses = row["target"].split(",")
+                    host = row["domain"][2:] if row["domain"].startswith("*.") else row["domain"]
                     with ThreadPoolExecutor(max_workers=min(len(addresses), 16)) as pool:
-                        statuses = dict(zip(addresses, pool.map(lambda address: self._probe_target(address, row["probe_port"]), addresses)))
+                        statuses = dict(zip(addresses, pool.map(lambda address: self._probe_target(address, row["probe_port"], row["probe_type"], row["probe_path"], host), addresses)))
                     with self._lock:
                         self._target_health[row["id"]] = statuses
             except (OSError, sqlite3.Error):
@@ -213,7 +233,7 @@ class DnsRuntime:
         if not policy.get("probe_port"):
             return addresses
         with self._lock:
-            status = self._target_health.get(policy["id"], {})
+            status = self._target_health.get(policy["id"], {}) if self._health_configs.get(policy["id"]) == self._probe_signature(policy) else {}
             return [address for address in addresses if status.get(address) is not False]
 
     @contextmanager

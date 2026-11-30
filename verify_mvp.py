@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -57,6 +58,15 @@ class _HealthTCPHandler(socketserver.BaseRequestHandler):
 class _HealthTCPServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = False
+
+
+class _HealthHTTPHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(503 if self.path == "/fail" else 200)
+        self.end_headers()
+
+    def log_message(self, fmt, *args):
+        return
 
 
 def _mock_response(wire: bytes) -> bytes:
@@ -102,6 +112,7 @@ def _verify_legacy_migration() -> None:
     assert states["教学平台优选线路"]["status"] == "待复核"
     assert states["旧模拟策略"]["status"] == "待发布"
     assert states["旧模拟策略"]["probe_port"] == 0 and states["旧模拟策略"]["probe_interval"] == 15
+    assert states["旧模拟策略"]["probe_type"] == "tcp" and states["旧模拟策略"]["probe_path"] == "/"
     server.DB_PATH = original_path
 
 
@@ -120,6 +131,7 @@ def main() -> None:
     ipv6_runtime = None
     dualstack_runtime = None
     health_tcp = None
+    health_http = None
     server.RUNTIME = runtime
     http = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     server.PORT = int(http.server_address[1])
@@ -339,6 +351,37 @@ def main() -> None:
         health_fallback = dns.query.udp(dns.message.make_query("health.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         assert health_fallback.answer[0][0].address == "203.0.113.8"
 
+        health_http = ThreadingHTTPServer(("127.0.0.1", 0), _HealthHTTPHandler)
+        health_http_thread = threading.Thread(target=health_http.serve_forever, daemon=True)
+        health_http_thread.start()
+        http_health_policy = {"name": "TCP 健康摘除验证", "domain": "health.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer_pool", "target": "127.0.0.1,127.0.0.2", "probe_port": health_http.server_address[1], "probe_interval": 5, "probe_type": "http", "probe_path": "/ok", "priority": 710, "ttl": 30}
+        status, _ = _api(base, f"/api/policies/{health_policy_id}", http_health_policy, method="PUT")
+        assert status == 200
+        health_deadline = time.monotonic() + 4
+        health_state = runtime.info()["target_health"].get(str(health_policy_id), {})
+        while health_deadline > time.monotonic() and len(health_state.get("healthy", [])) + len(health_state.get("unhealthy", [])) < 2:
+            time.sleep(0.05)
+            health_state = runtime.info()["target_health"].get(str(health_policy_id), {})
+        assert health_state.get("healthy") == ["127.0.0.1"] and health_state.get("unhealthy") == ["127.0.0.2"], health_state
+        http_health_answer = dns.query.udp(dns.message.make_query("health.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        assert [record.address for record in http_health_answer.answer[0]] == ["127.0.0.1"]
+        http_health_policy["probe_path"] = "/fail"
+        status, _ = _api(base, f"/api/policies/{health_policy_id}", http_health_policy, method="PUT")
+        assert status == 200
+        health_deadline = time.monotonic() + 4
+        health_state = runtime.info()["target_health"].get(str(health_policy_id), {})
+        while health_deadline > time.monotonic() and len(health_state.get("unhealthy", [])) < 2:
+            time.sleep(0.05)
+            health_state = runtime.info()["target_health"].get(str(health_policy_id), {})
+        assert health_state.get("unhealthy") == ["127.0.0.1", "127.0.0.2"], health_state
+        http_health_fallback = dns.query.udp(dns.message.make_query("health.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        assert http_health_fallback.answer[0][0].address == "203.0.113.8"
+        status, health_preview = _api(base, "/api/preview", {})
+        assert status == 200 and any("仅由本机 Python DNS 运行时执行" in warning for warning in health_preview["dnsdist_lab_preview"]["warnings"])
+        health_http.shutdown()
+        health_http.server_close()
+        health_http = None
+
         status, blocked = _api(base, "/api/policies", {"name": "恶意域名拦截验证", "domain": "*.blocked.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "block_nxdomain", "priority": 800, "ttl": 30})
         assert status == 201 and blocked["policy"]["target"] == "NXDOMAIN"
         status, _ = _api(base, f"/api/policies/{blocked['policy']['id']}/enable", {})
@@ -374,6 +417,7 @@ def main() -> None:
         assert status == 200 and backup["schema_version"] == "dns-local-config/v1" and len(backup["zones"]) == 2
         backup_health_policy = next(policy for policy in backup["policies"] if policy["id"] == health_policy_id)
         assert backup_health_policy["probe_port"] > 0 and backup_health_policy["probe_interval"] == 5
+        assert backup_health_policy["probe_type"] == "http" and backup_health_policy["probe_path"] == "/fail"
         status, imported = _api(base, "/api/config/import", {"config": backup})
         assert status == 200 and imported["imported_policies"] == len(backup["policies"]) and imported["imported_zones"] == 2
         restored_zone_answer = dns.query.udp(dns.message.make_query("www.hosted.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
@@ -437,6 +481,8 @@ def main() -> None:
             "policy_a_multi_address_round_robin": True,
             "tcp_health_check_removes_failed_pool_targets": True,
             "tcp_health_all_failed_falls_back_to_upstream": True,
+            "http_health_check_uses_get_path_and_2xx_status": True,
+            "http_non_2xx_marks_target_unhealthy": True,
             "policy_domain_block_nxdomain_refused": True,
             "aaaa_falls_back": True,
             "policy_toggle_updates_runtime": True,
@@ -460,6 +506,9 @@ def main() -> None:
         if health_tcp:
             health_tcp.shutdown()
             health_tcp.server_close()
+        if health_http:
+            health_http.shutdown()
+            health_http.server_close()
         runtime.stop()
         server.RUNTIME = None
         mock_udp.shutdown()
