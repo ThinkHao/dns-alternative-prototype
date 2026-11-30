@@ -9,6 +9,7 @@
 - 管理单机权威区域和 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；支持 BIND 区域文件导入/导出，自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
 - DNS 使用 UDP/TCP；日志保留最近 2000 条，界面显示最近 200 条。
+- 递归转发按客户端 CIDR 白名单控制；默认允许回环、RFC1918 私网和 IPv6 ULA，其他来源收到 REFUSED。此限制只作用于递归上游，已配置的权威区域仍可公开应答；可通过 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄为实际客户端网段。
 - 查询日志显示处理动作，并与变更记录一起导出为 UTF-8 CSV，范围分别为当前筛选后的最近 200 条和最近 50 条。
 - 运行总览显示本机 DNS 状态、策略/上游组数量、最近请求和当前 QPS；QPS 按浏览器 5 秒轮询本机进程计数估算，进程重启后计数归零。
 - 提供 `/metrics` Prometheus 文本接口，导出 DNS 运行状态、进程启动以来查询数、策略/权威区域/上游组数量和目标健康状态；不包含域名、客户端地址等高敏感或高基数标签。
@@ -59,7 +60,7 @@ docker compose --env-file .env -f compose.release.yml up -d
 
 需要双栈容器网络时，将启动命令中的 Compose 文件增加 `-f compose.ipv6.yml`。Docker Engine 的 IPv6 网络能力和主机 IPv6 路由仍需由部署环境提供。
 
-默认管理页面只在部署主机访问：`http://127.0.0.1:8765`，API 端口也只映射到宿主机回环地址。需要远程管理时，设置至少 12 字符的 `DNS_ALT_ADMIN_PASSWORD` 和 `DNS_ALT_ALLOWED_HOSTS`，再由部署主机上的 HTTPS 反向代理转发到 `127.0.0.1:8765`；反向代理应保留浏览器的 Host 和 Origin。添加远程 Host 白名单时，应用会为会话 Cookie 设置 Secure 标志，并要求 HTTPS 来源。不要直接把未加密的 API 端口暴露到网络。DNS 监听 `0.0.0.0:53` 后，需在主机防火墙限制允许的客户端网段。若只是本机试用，可保留示例的 `127.0.0.1:15300`，并让两个可选认证变量保持空值。
+默认管理页面只在部署主机访问：`http://127.0.0.1:8765`，API 端口也只映射到宿主机回环地址。需要远程管理时，设置至少 12 字符的 `DNS_ALT_ADMIN_PASSWORD` 和 `DNS_ALT_ALLOWED_HOSTS`，再由部署主机上的 HTTPS 反向代理转发到 `127.0.0.1:8765`；反向代理应保留浏览器的 Host 和 Origin。添加远程 Host 白名单时，应用会为会话 Cookie 设置 Secure 标志，并要求 HTTPS 来源。不要直接把未加密的 API 端口暴露到网络。DNS 监听 `0.0.0.0:53` 后，建议把 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄为实际客户端网段，并在主机防火墙设置相同边界；公网权威区域数据不受递归白名单限制。若只是本机试用，可保留示例的 `127.0.0.1:15300`，并让两个可选认证变量保持空值。
 
 首次使用请在“上游组”配置 DNS 服务器，并设为默认回退组；空配置没有默认上游时，未命中的递归查询会返回 `SERVFAIL`。权威区域需添加业务记录，并在域名注册商处配置 NS 委派和所需 glue；启用区域后，未命中客户端策略的区域查询由本机直接权威应答。客户端策略优先于权威区数据，可用于按来源网段覆盖解析结果。然后新增策略，预览并应用待发布策略。区域和固定 A 策略的变更会立即影响本机 DNS。
 
@@ -155,7 +156,7 @@ python3 -m venv .venv
 sh ./run.sh
 ```
 
-控制台为 `http://127.0.0.1:8765`，DNS 默认监听 `127.0.0.1:15300` 的 UDP/TCP。原生运行的 SQLite 默认保存在仓库父目录下的 `work/dns-alternative-prototype.sqlite3`。可用 `DNS_ALT_API_PORT`、`DNS_ALT_DNS_HOST`、`DNS_ALT_DNS_PORT` 和 `DNS_ALT_DB_PATH` 配置；原生 DNS 端口保持在 1024–65535。
+控制台为 `http://127.0.0.1:8765`，DNS 默认监听 `127.0.0.1:15300` 的 UDP/TCP。原生运行的 SQLite 默认保存在仓库父目录下的 `work/dns-alternative-prototype.sqlite3`。可用 `DNS_ALT_API_PORT`、`DNS_ALT_DNS_HOST`、`DNS_ALT_DNS_PORT`、`DNS_ALT_DB_PATH` 和 `DNS_ALT_RECURSION_ALLOW_CIDRS` 配置；原生 DNS 端口保持在 1024–65535。
 
 ## 配置接口
 

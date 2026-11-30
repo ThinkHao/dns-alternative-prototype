@@ -1332,9 +1332,10 @@ def main() -> None:
     global RUNTIME
     init_db()
     server = ThreadingHTTPServer((API_HOST, PORT), Handler)
-    from dns_runtime import DnsRuntime
+    from dns_runtime import DEFAULT_RECURSION_ALLOW_CIDRS, DnsRuntime
     try:
-        RUNTIME = DnsRuntime(DB_PATH, DNS_HOST, DNS_PORT)
+        allow_cidrs = tuple(value.strip() for value in os.environ.get("DNS_ALT_RECURSION_ALLOW_CIDRS", ",".join(DEFAULT_RECURSION_ALLOW_CIDRS)).split(",") if value.strip())
+        RUNTIME = DnsRuntime(DB_PATH, DNS_HOST, DNS_PORT, recursion_allow_cidrs=allow_cidrs)
         RUNTIME.start()
     except Exception:
         server.server_close()

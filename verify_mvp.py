@@ -181,6 +181,12 @@ def _verify_legacy_migration() -> None:
 def main() -> None:
     _verify_legacy_migration()
     server.init_db()
+    try:
+        DnsRuntime(server.DB_PATH, port=0, recursion_allow_cidrs=("not-a-cidr",))
+    except ValueError as error:
+        assert "网段无效" in str(error)
+    else:
+        raise AssertionError("invalid recursion allowlist should fail before binding sockets")
     mock_udp = _UDPServer(("127.0.0.1", 0), _MockUDPHandler)
     mock_port = mock_udp.server_address[1]
     threading.Thread(target=mock_udp.serve_forever, daemon=True).start()
@@ -216,6 +222,13 @@ def main() -> None:
         assert status == 201
         status, _ = _api(base, "/api/upstreams", {"name": "ipv6-upstream", "servers": [f"[::1]:{mock_ipv6_port}"]})
         assert status == 201
+        assert runtime._recursion_allowed("127.0.0.1") and runtime._recursion_allowed("::ffff:127.0.0.1")
+        assert runtime._recursion_allowed("10.20.30.40") and runtime._recursion_allowed("fd12::10")
+        assert not runtime._recursion_allowed("203.0.113.25") and not runtime._recursion_allowed("2001:db8::25")
+        outside_query = dns.message.make_query("outside.example.test", "A")
+        outside_wire = runtime.answer(outside_query.to_wire(), "203.0.113.25")
+        outside_answer = dns.message.from_wire(outside_wire)
+        assert outside_answer.rcode() == dns.rcode.REFUSED and not (outside_answer.flags & dns.flags.RA)
 
         status, created = _api(base, "/api/policies", {"name": "固定回答验证", "domain": "fixed.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.42", "priority": 500, "ttl": 45})
         assert status == 201
@@ -323,6 +336,10 @@ def main() -> None:
         nxdomain = dns.query.udp(dns.message.make_query("missing.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         nodata = dns.query.udp(dns.message.make_query("www.hosted.example.test", "MX"), "127.0.0.1", port=runtime.port, timeout=2)
         assert authority_a.answer[0][0].address == "198.51.100.80" and not (authority_a.flags & dns.flags.AA)
+        public_zone_wire = runtime.answer(dns.message.make_query("www.hosted.example.test", "A").to_wire(), "203.0.113.25")
+        public_zone_answer = dns.message.from_wire(public_zone_wire)
+        assert public_zone_answer.rcode() == dns.rcode.NOERROR and public_zone_answer.flags & dns.flags.AA
+        assert public_zone_answer.answer[0][0].address == "192.0.2.80"
         assert authority_a_v6.answer[0][0].address == "192.0.2.80" and authority_a_v6.flags & dns.flags.AA
         assert authority_aaaa.answer[0][0].address == "2001:db8::80" and authority_aaaa.flags & dns.flags.AA
         assert authority_cname.answer[0][0].rdtype == dns.rdatatype.CNAME and authority_cname.flags & dns.flags.AA
@@ -558,6 +575,8 @@ def main() -> None:
             "management_api_optional_password_auth": True,
             "management_api_session_logout_and_secure_cookie": True,
             "management_api_origin_and_remote_host_controls": True,
+            "recursion_acl_refuses_public_clients": True,
+            "recursion_acl_preserves_public_authoritative_answers": True,
             "policy_domain_block_nxdomain_refused": True,
             "aaaa_falls_back": True,
             "policy_toggle_updates_runtime": True,

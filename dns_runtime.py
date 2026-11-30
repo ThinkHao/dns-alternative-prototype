@@ -33,6 +33,10 @@ import dns.rrset
 
 ACTIVE_STATUS = "启用"
 DEFAULT_GROUP = "default"
+DEFAULT_RECURSION_ALLOW_CIDRS = (
+    "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12",
+    "192.168.0.0/16", "fc00::/7",
+)
 
 
 def now_text() -> str:
@@ -83,11 +87,15 @@ class _TCPHandler(socketserver.StreamRequestHandler):
 
 
 class DnsRuntime:
-    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5):
+    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5, recursion_allow_cidrs: tuple[str, ...] = DEFAULT_RECURSION_ALLOW_CIDRS):
         self.db_path = Path(db_path)
         self.host = host
         self.port = port
         self.timeout = timeout
+        try:
+            self.recursion_allow_networks = tuple(ipaddress.ip_network(value.strip(), strict=False) for value in recursion_allow_cidrs if value.strip())
+        except ValueError as exc:
+            raise ValueError(f"DNS 递归允许网段无效：{exc}") from exc
         last_error = None
         for _ in range(30 if port == 0 else 1):
             udp_server = _UDPServer((host, port), _UDPHandler)
@@ -282,6 +290,16 @@ class DnsRuntime:
         candidates.sort(key=lambda row: (-row["priority"], -row["prefix"], -int(row["exact"]), -row["domain_length"], row["id"]))
         return candidates
 
+    def _recursion_allowed(self, client_ip: str) -> bool:
+        try:
+            client = ipaddress.ip_address(client_ip.split("%", 1)[0])
+        except ipaddress.AddressValueError:
+            return False
+        addresses = [client]
+        if isinstance(client, ipaddress.IPv6Address) and client.ipv4_mapped:
+            addresses.append(client.ipv4_mapped)
+        return any(address.version == network.version and address in network for address in addresses for network in self.recursion_allow_networks)
+
     def _matching_zone(self, qname: str) -> dict | None:
         normalized = qname.rstrip(".").lower()
         with self._connect() as db:
@@ -422,6 +440,11 @@ class DnsRuntime:
                 return response.to_wire(want_shuffle=False)
 
             group_name = policy["target"] if policy else None
+            if not self._recursion_allowed(client_ip):
+                response = dns.message.make_response(query, recursion_available=False)
+                response.set_rcode(dns.rcode.REFUSED)
+                self._log(client_ip, qname, qtype, "递归访问控制拒绝", group_name or "默认上游", "REFUSED", (time.monotonic() - started) * 1000)
+                return response.to_wire()
             group = self._get_group(group_name)
             route_name = policy["line"] if policy else "默认上游"
             if group is None:
