@@ -125,6 +125,8 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS upstream_groups (
                 name TEXT PRIMARY KEY,
                 servers_json TEXT NOT NULL,
+                transport TEXT NOT NULL DEFAULT 'udp',
+                tls_server_name TEXT NOT NULL DEFAULT '',
                 is_default INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -162,6 +164,11 @@ def init_db() -> None:
             );
             """
         )
+        upstream_columns = {row[1] for row in db.execute("PRAGMA table_info(upstream_groups)")}
+        if "transport" not in upstream_columns:
+            db.execute("ALTER TABLE upstream_groups ADD COLUMN transport TEXT NOT NULL DEFAULT 'udp'")
+        if "tls_server_name" not in upstream_columns:
+            db.execute("ALTER TABLE upstream_groups ADD COLUMN tls_server_name TEXT NOT NULL DEFAULT ''")
         columns = {row[1] for row in db.execute("PRAGMA table_info(policies)")}
         if "priority" not in columns:
             db.execute("ALTER TABLE policies ADD COLUMN priority INTEGER NOT NULL DEFAULT 100")
@@ -209,6 +216,8 @@ def capture_config(db: sqlite3.Connection) -> dict:
         upstreams.append({
             "name": row["name"],
             "servers": json.loads(row["servers_json"]),
+            "transport": row["transport"],
+            "tls_server_name": row["tls_server_name"],
             "is_default": bool(row["is_default"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -335,8 +344,8 @@ def restore_config(db: sqlite3.Connection, config: dict) -> None:
     db.execute("DELETE FROM upstream_groups")
     for group in config["upstream_groups"]:
         db.execute(
-            "INSERT INTO upstream_groups(name,servers_json,is_default,created_at,updated_at) VALUES(?,?,?,?,?)",
-            (group["name"], json.dumps(group["servers"]), int(group["is_default"]), group["created_at"], group["updated_at"]),
+            "INSERT INTO upstream_groups(name,servers_json,transport,tls_server_name,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+            (group["name"], json.dumps(group["servers"]), group["transport"], group["tls_server_name"], int(group["is_default"]), group["created_at"], group["updated_at"]),
         )
     for policy in config["policies"]:
         values = (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], policy["status"], policy["created_at"])
@@ -414,7 +423,7 @@ def read_state() -> dict:
                 if len(revisions) == 20:
                     break
         upstreams = [
-            {"name": row["name"], "servers": json.loads(row["servers_json"]), "is_default": bool(row["is_default"])}
+            {"name": row["name"], "servers": json.loads(row["servers_json"]), "transport": row["transport"], "tls_server_name": row["tls_server_name"], "is_default": bool(row["is_default"])}
             for row in db.execute("SELECT * FROM upstream_groups ORDER BY is_default DESC, name")
         ]
         zones = [zone_dict(db, row) for row in db.execute("SELECT * FROM zones ORDER BY name")]
@@ -477,10 +486,26 @@ def normalize_upstream(payload: dict) -> dict:
     name = str(payload.get("name", "")).strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name):
         raise ValueError("上游组名称只能包含字母、数字、点、下划线和连字符。")
+    transport = str(payload.get("transport", "udp")).strip().lower()
+    if transport not in {"udp", "tls"}:
+        raise ValueError("上游传输方式只支持 UDP/TCP 回退或 DNS-over-TLS。")
+    tls_server_name = str(payload.get("tls_server_name", "")).strip().rstrip(".")
+    if tls_server_name:
+        try:
+            tls_server_name = str(ipaddress.ip_address(tls_server_name))
+        except ValueError:
+            try:
+                tls_server_name = tls_server_name.encode("idna").decode("ascii").lower()
+            except UnicodeError:
+                raise ValueError("TLS 证书名称格式不正确。")
+            labels = tls_server_name.split(".")
+            if len(tls_server_name) > 253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+                raise ValueError("TLS 证书名称必须是有效的主机名。")
     raw_servers = payload.get("servers")
     if not isinstance(raw_servers, list) or not 1 <= len(raw_servers) <= 8:
         raise ValueError("每个上游组需要配置 1 至 8 个 IPv4 或 IPv6 DNS 服务器。")
     servers = []
+    default_port = 853 if transport == "tls" else 53
     for raw in raw_servers:
         if isinstance(raw, str):
             server_text = raw.strip()
@@ -489,11 +514,11 @@ def normalize_upstream(payload: dict) -> dict:
                 if not match:
                     raise ValueError("IPv6 上游地址请使用 [2001:db8::53]:5353 格式。")
                 host, port_text = match.groups()
-                port = int(port_text) if port_text else 53
+                port = int(port_text) if port_text else default_port
             else:
                 try:
                     host = str(ipaddress.ip_address(server_text))
-                    port = 53
+                    port = default_port
                 except ValueError:
                     if server_text.count(":") != 1:
                         raise ValueError("上游 DNS 地址必须是 IPv4/IPv6 地址；IPv6 自定义端口请用方括号。")
@@ -505,7 +530,7 @@ def normalize_upstream(payload: dict) -> dict:
         elif isinstance(raw, dict):
             host = str(raw.get("address", "")).strip()
             try:
-                port = int(raw.get("port", 53))
+                port = int(raw.get("port", default_port))
             except (TypeError, ValueError):
                 raise ValueError("上游 DNS 端口必须是整数。")
         else:
@@ -524,7 +549,7 @@ def normalize_upstream(payload: dict) -> dict:
     is_default = payload.get("is_default", False)
     if not isinstance(is_default, bool):
         raise ValueError("默认上游标记必须是布尔值。")
-    return {"name": name, "servers": servers, "is_default": is_default}
+    return {"name": name, "servers": servers, "transport": transport, "tls_server_name": tls_server_name, "is_default": is_default}
 
 
 def normalize_policy(payload: dict) -> dict:
@@ -1141,9 +1166,9 @@ class Handler(SimpleHTTPRequestHandler):
                 db.execute("UPDATE upstream_groups SET is_default=0")
             existing = db.execute("SELECT 1 FROM upstream_groups WHERE name=?", (upstream["name"],)).fetchone()
             db.execute(
-                "INSERT INTO upstream_groups(name,servers_json,is_default,created_at,updated_at) VALUES(?,?,?,?,?) "
-                "ON CONFLICT(name) DO UPDATE SET servers_json=excluded.servers_json,is_default=excluded.is_default,updated_at=excluded.updated_at",
-                (upstream["name"], json.dumps(upstream["servers"]), int(upstream["is_default"]), stamp, stamp),
+                "INSERT INTO upstream_groups(name,servers_json,transport,tls_server_name,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(name) DO UPDATE SET servers_json=excluded.servers_json,transport=excluded.transport,tls_server_name=excluded.tls_server_name,is_default=excluded.is_default,updated_at=excluded.updated_at",
+                (upstream["name"], json.dumps(upstream["servers"]), upstream["transport"], upstream["tls_server_name"], int(upstream["is_default"]), stamp, stamp),
             )
             verb = "更新" if existing else "新增"
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f'{verb}上游组「{upstream["name"]}」', "管理员", stamp))

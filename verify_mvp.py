@@ -168,9 +168,14 @@ def _verify_legacy_migration() -> None:
     server.DB_PATH = Path(TEMP.name) / "legacy.sqlite3"
     with sqlite3.connect(server.DB_PATH) as db:
         db.execute("CREATE TABLE policies (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, domain TEXT NOT NULL, network TEXT NOT NULL, line TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 100, action_type TEXT NOT NULL DEFAULT 'answer', target TEXT NOT NULL, ttl INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)")
+        db.execute("CREATE TABLE upstream_groups (name TEXT PRIMARY KEY, servers_json TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        stamp = server.now_text()
+        db.execute("INSERT INTO upstream_groups(name,servers_json,is_default,created_at,updated_at) VALUES(?,?,?,?,?)", ("legacy-upstream", '[{"address":"192.0.2.53","port":53}]', 0, stamp, stamp))
     server.init_db()
     with server.connect() as db:
         stamp = server.now_text()
+        legacy_group = db.execute("SELECT transport,tls_server_name FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
+        assert tuple(legacy_group) == ("udp", "")
         db.executemany(
             "INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
             [
@@ -197,6 +202,18 @@ def main() -> None:
         assert "网段无效" in str(error)
     else:
         raise AssertionError("invalid recursion allowlist should fail before binding sockets")
+    tls_defaults = server.normalize_upstream({"name": "dot-default", "transport": "tls", "tls_server_name": "DNS.Google.", "servers": ["8.8.8.8"]})
+    assert tls_defaults["servers"] == [{"address": "8.8.8.8", "port": 853}]
+    assert tls_defaults["transport"] == "tls" and tls_defaults["tls_server_name"] == "dns.google"
+    legacy_config = server.normalize_config({"schema_version": "dns-local-config/v1", "policies": [], "upstream_groups": [{"name": "legacy-upstream", "servers": ["192.0.2.53"], "is_default": True}]})
+    assert legacy_config["upstream_groups"][0]["transport"] == "udp"
+    assert legacy_config["upstream_groups"][0]["servers"] == [{"address": "192.0.2.53", "port": 53}]
+    try:
+        server.normalize_upstream({"name": "bad-transport", "transport": "https", "servers": ["8.8.8.8"]})
+    except ValueError as error:
+        assert "传输方式" in str(error)
+    else:
+        raise AssertionError("unsupported upstream transport should be rejected")
     mock_udp = _UDPServer(("127.0.0.1", 0), _MockUDPHandler)
     mock_port = mock_udp.server_address[1]
     threading.Thread(target=mock_udp.serve_forever, daemon=True).start()
@@ -232,6 +249,10 @@ def main() -> None:
         assert status == 201
         status, _ = _api(base, "/api/upstreams", {"name": "ipv6-upstream", "servers": [f"[::1]:{mock_ipv6_port}"]})
         assert status == 201
+        status, tls_group_result = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test"})
+        assert status == 201
+        tls_group = next(group for group in tls_group_result["state"]["upstreams"] if group["name"] == "lab-dot")
+        assert tls_group["servers"] == [{"address": "127.0.0.1", "port": 853}] and tls_group["tls_server_name"] == "dns.example.test"
         assert runtime._recursion_allowed("127.0.0.1") and runtime._recursion_allowed("::ffff:127.0.0.1")
         assert runtime._recursion_allowed("10.20.30.40") and runtime._recursion_allowed("fd12::10")
         assert not runtime._recursion_allowed("203.0.113.25") and not runtime._recursion_allowed("2001:db8::25")
@@ -239,6 +260,24 @@ def main() -> None:
         outside_wire = runtime.answer(outside_query.to_wire(), "203.0.113.25")
         outside_answer = dns.message.from_wire(outside_wire)
         assert outside_answer.rcode() == dns.rcode.REFUSED and not (outside_answer.flags & dns.flags.RA)
+        status, dot_policy = _api(base, "/api/policies", {"name": "DNS-over-TLS 转发验证", "domain": "dot-route.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "forward", "target": "lab-dot", "priority": 900, "ttl": 30})
+        assert status == 201
+        status, _ = _api(base, f"/api/policies/{dot_policy['policy']['id']}/enable", {})
+        assert status == 200
+        original_tls = dns.query.tls
+        tls_calls = []
+
+        def mock_tls_query(query, where, timeout, port, server_hostname, verify):
+            tls_calls.append((where, port, server_hostname, verify))
+            return dns.message.from_wire(_mock_response(query.to_wire()))
+
+        dns.query.tls = mock_tls_query
+        try:
+            dot_answer = dns.query.udp(dns.message.make_query("dot-route.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        finally:
+            dns.query.tls = original_tls
+        assert dot_answer.answer[0][0].address == "203.0.113.8"
+        assert tls_calls == [("127.0.0.1", 853, "dns.example.test", True)]
         cache_query = dns.message.make_query("cache.example.test", "A")
         cache_first = dns.query.udp(cache_query, "127.0.0.1", port=runtime.port, timeout=2)
         time.sleep(1.1)
@@ -568,11 +607,15 @@ def main() -> None:
 
         status, backup = _api(base, "/api/config/export")
         assert status == 200 and backup["schema_version"] == "dns-local-config/v1" and len(backup["zones"]) == 2
+        backup_dot_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-dot")
+        assert backup_dot_group["transport"] == "tls" and backup_dot_group["tls_server_name"] == "dns.example.test"
         backup_health_policy = next(policy for policy in backup["policies"] if policy["id"] == health_policy_id)
         assert backup_health_policy["probe_port"] > 0 and backup_health_policy["probe_interval"] == 5
         assert backup_health_policy["probe_type"] == "http" and backup_health_policy["probe_path"] == "/fail"
         status, imported = _api(base, "/api/config/import", {"config": backup})
         assert status == 200 and imported["imported_policies"] == len(backup["policies"]) and imported["imported_zones"] == 2
+        imported_dot_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-dot")
+        assert imported_dot_group["transport"] == "tls" and imported_dot_group["tls_server_name"] == "dns.example.test"
         restored_zone_answer = dns.query.udp(dns.message.make_query("www.hosted.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
         assert restored_zone_answer.answer[0][0].address == "192.0.2.80" and restored_zone_answer.flags & dns.flags.AA
         restored_import_answer = dns.query.udp(dns.message.make_query("www.import.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
@@ -653,6 +696,7 @@ def main() -> None:
             "management_api_origin_and_remote_host_controls": True,
             "recursion_acl_refuses_public_clients": True,
             "recursion_acl_preserves_public_authoritative_answers": True,
+            "upstream_dns_over_tls_uses_verified_hostname": True,
             "upstream_positive_cache_serves_hits": True,
             "upstream_cache_ttl_decrements": True,
             "upstream_cache_expiration_and_query_id_isolation": True,

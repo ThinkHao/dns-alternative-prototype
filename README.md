@@ -8,6 +8,7 @@
 - 策略动作支持固定 A/AAAA、2–16 个 IPv4 地址的 A 多地址轮询、上游转发及域名拦截；轮询策略可选 TCP 或 HTTP GET 健康检查（5–300 秒），故障地址会从答复中摘除，全部故障时回退到下一条匹配策略或默认上游。启动或变更后首次探测完成前，未知目标暂按可用处理。TCP 检查连接端口；HTTP 检查只接受 2xx 状态，不验证 HTTPS、响应内容或业务语义；dnsdist 预览片段不执行此健康检查。拦截可返回 NXDOMAIN 或 REFUSED，拦截决策会写入查询日志；拦截规则由管理员维护，未接入在线威胁情报订阅。
 - 管理单机权威区域和 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；支持 BIND 区域文件导入/导出，自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
+- 上游可使用标准 DNS（UDP，截断时回退 TCP）或 DNS-over-TLS；TLS 默认验证系统信任链，证书主机名可配置，未配置时按上游 IP 校验。
 - DNS 使用 UDP/TCP；日志保留最近 2000 条，界面显示最近 200 条。
 - 上游转发缓存正、负响应：正答遵守响应 RR TTL，NXDOMAIN/NODATA 负答按 SOA TTL 与 SOA.MINIMUM 的较小值过期；负答必须包含 SOA，且不缓存 SERVFAIL 或无 SOA 依据的负答。容量最多 4096 条，缓存位于单进程内，重启后清空。
 - 递归转发按客户端 CIDR 白名单控制；默认允许回环、RFC1918 私网和 IPv6 ULA，其他来源收到 REFUSED。此限制只作用于递归上游，已配置的权威区域仍可公开应答；可通过 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄为实际客户端网段。

@@ -392,7 +392,7 @@ class DnsRuntime:
         query_wire = bytearray(query.to_wire())
         query_wire[:2] = b"\x00\x00"
         servers = tuple((server["address"], server["port"]) for server in group["servers"])
-        return group["name"], servers, bytes(query_wire)
+        return group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""), servers, bytes(query_wire)
 
     @staticmethod
     def _has_message_signature(message: dns.message.Message) -> bool:
@@ -553,12 +553,22 @@ class DnsRuntime:
             response = None
             for server in self._ordered_servers(group):
                 try:
-                    response, _used_tcp = dns.query.udp_with_fallback(
-                        query,
-                        where=server["address"],
-                        port=server["port"],
-                        timeout=self.timeout,
-                    )
+                    if group.get("transport", "udp") == "tls":
+                        response = dns.query.tls(
+                            query,
+                            where=server["address"],
+                            port=server["port"],
+                            timeout=self.timeout,
+                            server_hostname=group.get("tls_server_name") or server["address"],
+                            verify=True,
+                        )
+                    else:
+                        response, _used_tcp = dns.query.udp_with_fallback(
+                            query,
+                            where=server["address"],
+                            port=server["port"],
+                            timeout=self.timeout,
+                        )
                     break
                 except (dns.exception.DNSException, OSError):
                     response = None

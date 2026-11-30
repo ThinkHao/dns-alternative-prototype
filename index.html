@@ -229,7 +229,7 @@
 
       <section class="page hidden" data-view="upstreams">
         <div class="page-head"><div><h1>上游组</h1><p class="lead">配置 DNS 转发目标，并选择未命中策略时的默认组</p></div><div class="head-right"><button class="btn btn-primary" onclick="openUpstreamModal()">＋ 新建上游组</button></div></div>
-        <div class="section"><div class="section-head"><h2>DNS 上游清单 <span class="section-meta" id="upstreamTotal"></span></h2><span class="section-meta">最多 8 个 IPv4/IPv6 地址 / 组</span></div><div class="section-body table-wrap content-table"><table><thead><tr><th>组名</th><th>服务器地址</th><th>默认回退</th><th></th></tr></thead><tbody id="upstreamTable"></tbody></table></div></div>
+        <div class="section"><div class="section-head"><h2>DNS 上游清单 <span class="section-meta" id="upstreamTotal"></span></h2><span class="section-meta">最多 8 个 IPv4/IPv6 地址 / 组</span></div><div class="section-body table-wrap content-table"><table><thead><tr><th>组名</th><th>服务器地址与传输</th><th>默认回退</th><th></th></tr></thead><tbody id="upstreamTable"></tbody></table></div></div>
         <div class="demo-strip"><strong>当前运行时</strong><span id="dnsEndpointNote">只监听本机回环地址；没有预置公共上游，避免未经配置的外发查询。</span></div>
       </section>
 
@@ -280,11 +280,13 @@
 
   <dialog id="upstreamModal">
     <form id="upstreamForm">
-      <div class="modal-head"><div><h3 id="upstreamModalTitle">新建上游组</h3><p>接受 IPv4/IPv6 地址；IPv6 自定义端口写作 [2001:db8::53]:5353</p></div><button class="close" type="button" onclick="closeUpstreamModal()" aria-label="关闭">×</button></div>
+      <div class="modal-head"><div><h3 id="upstreamModalTitle">新建上游组</h3><p>支持标准 DNS UDP/TCP 回退和 DNS-over-TLS；IPv6 自定义端口写作 [2001:db8::53]:5353</p></div><button class="close" type="button" onclick="closeUpstreamModal()" aria-label="关闭">×</button></div>
       <div class="modal-body">
         <div class="form-grid">
           <div class="field full"><label for="uName">上游组名称</label><input id="uName" name="name" required maxlength="64" placeholder="例如：campus-upstream"></div>
           <div class="field full"><label for="uServers">DNS 服务器（每行一个）</label><textarea id="uServers" name="servers" required placeholder="127.0.0.1:15353&#10;2001:db8::53&#10;[2001:db8::54]:5353"></textarea></div>
+          <div class="field"><label for="uTransport">传输方式</label><select id="uTransport" name="transport"><option value="udp">标准 DNS（UDP，截断时回退 TCP）</option><option value="tls">DNS-over-TLS</option></select></div>
+          <div class="field"><label for="uTlsServerName">TLS 证书主机名</label><input id="uTlsServerName" name="tls_server_name" maxlength="253" placeholder="可选，例如 dns.google"><span class="section-meta">启用证书链和主机名校验；留空时用服务器 IP 校验</span></div>
           <div class="field full"><label><input id="uDefault" name="is_default" type="checkbox"> 设为未命中时的默认回退组</label></div>
         </div>
         <div class="form-error" id="upstreamError" role="alert"></div>
@@ -480,7 +482,7 @@
       document.getElementById('policyTotal').textContent = `· ${filtered.length} 条`;
       document.getElementById('policyTable').innerHTML = filtered.length ? filtered.map(p => `<tr><td class="name">${esc(p.name)}</td><td>${esc(p.domain)}<span class="sub">${esc(p.match)}</span></td><td>${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></td><td>${esc(p.priority ?? 100)}</td><td>${esc(p.ttl)}</td><td><span class="status ${p.status === '启用' ? '' : 'warn'}">${esc(p.status)}</span></td><td>${window.apiConnected && p.id ? `<button class="row-action" onclick="openPolicyModal(${p.id})">编辑</button> <button class="row-action" onclick="policyAction(${p.id}, '${p.status === '启用' ? 'disable' : 'enable'}')">${p.status === '启用' ? '停用' : '启用'}</button> <button class="row-action" onclick="policyAction(${p.id}, 'delete')">删除</button>` : '<span class="section-meta">静态样例</span>'}</td></tr>`).join('') : '<tr><td colspan="7" class="empty">没有匹配的策略</td></tr>';
       document.getElementById('upstreamTotal').textContent = `· ${upstreamList.length} 组`;
-      document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(group => `<tr><td class="name">${esc(group.name)}</td><td>${group.servers.map(server => `${server.address.includes(':') ? `[${esc(server.address)}]` : esc(server.address)}:${esc(server.port)}`).join('<span class="sub">、</span>')}</td><td>${group.is_default ? '<span class="status">默认</span>' : '<span class="section-meta">—</span>'}</td><td><button class="row-action" onclick="editUpstream('${esc(group.name)}')">编辑</button> <button class="row-action" onclick="deleteUpstream('${esc(group.name)}')">删除</button></td></tr>`).join('') : '<tr><td colspan="4" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
+      document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(group => `<tr><td class="name">${esc(group.name)}</td><td>${group.servers.map(server => `${server.address.includes(':') ? `[${esc(server.address)}]` : esc(server.address)}:${esc(server.port)}`).join('<span class="sub">、</span>')}<div class="sub">${group.transport === 'tls' ? `DNS-over-TLS${group.tls_server_name ? ` · ${esc(group.tls_server_name)}` : ''}` : '标准 DNS · UDP/TCP 回退'}</div></td><td>${group.is_default ? '<span class="status">默认</span>' : '<span class="section-meta">—</span>'}</td><td><button class="row-action" onclick="editUpstream('${esc(group.name)}')">编辑</button> <button class="row-action" onclick="deleteUpstream('${esc(group.name)}')">删除</button></td></tr>`).join('') : '<tr><td colspan="4" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
       document.getElementById('upstreamOptions').innerHTML = upstreamList.map(group => `<option value="${esc(group.name)}"></option>`).join('');
       const zones = state.zones || [];
       const expandedZones = new Set([...document.querySelectorAll('#zoneTable details[open]')].map(details => details.dataset.zone));
@@ -554,6 +556,8 @@
       if (group) {
         document.getElementById('uName').value = group.name;
         document.getElementById('uServers').value = group.servers.map(server => server.address.includes(':') ? (server.port === 53 ? server.address : `[${server.address}]:${server.port}`) : `${server.address}:${server.port}`).join('\n');
+        document.getElementById('uTransport').value = group.transport || 'udp';
+        document.getElementById('uTlsServerName').value = group.tls_server_name || '';
         document.getElementById('uDefault').checked = group.is_default;
       }
       document.getElementById('upstreamModal').showModal();
@@ -856,7 +860,7 @@
         return (value.match(/:/g) || []).length > 1 ? {address:value,port:53} : value;
       });
       try {
-        const response = await fetch('/api/upstreams', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name:String(form.get('name')).trim(),servers,is_default:document.getElementById('uDefault').checked})});
+        const response = await fetch('/api/upstreams', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name:String(form.get('name')).trim(),servers,transport:String(form.get('transport') || 'udp'),tls_server_name:String(form.get('tls_server_name') || '').trim(),is_default:document.getElementById('uDefault').checked})});
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || '上游组保存失败');
         applyServerState(result.state);
