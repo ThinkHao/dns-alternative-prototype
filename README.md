@@ -105,7 +105,7 @@ sudo rm /etc/containers/systemd/dns-alternative.container
 sudo systemctl daemon-reload
 ```
 
-要给局域网客户端提供 DNS，需要有计划地修改两条 DNS `PublishPort=` 绑定并配置主机防火墙允许的客户端网段。管理 API 保持回环绑定；在实现认证前不要向局域网或公网开放管理端口。宿主机 53 端口不是默认配置。
+当前 Quadlet 配置保持回环监听。Rocky Linux 9.5 / Podman 5.2.2 实测中，桥接模式把 `PublishPort=` 绑定到宿主机内网地址后，客户端仍可访问 15300 端口，尽管 firewalld 的 `--query-port=15300/udp` 和 `--query-port=15300/tcp` 都返回 `no`；改为 host 网络并直接绑定网卡后，客户端查询超时、宿主机本机查询正常。因此不要只改 `PublishPort=` 就把 DNS 暴露到局域网，也不要假设 firewalld 的已开放端口列表会限制 Podman 桥接发布端口。正式启用局域网 DNS 前，必须验证实际流量过滤路径和来源网段规则。管理 API 继续保持回环绑定；在实现认证前不要向局域网或公网开放管理端口。宿主机 53 端口不是默认配置。
 
 ### 从源码本机构建
 
