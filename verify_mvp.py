@@ -273,6 +273,24 @@ def main() -> None:
         assert default_tcp.answer[0][0].address == "203.0.113.8"
         assert aaaa.answer[0][0].address == "2001:db8::8"
 
+        status, blocked = _api(base, "/api/policies", {"name": "恶意域名拦截验证", "domain": "*.blocked.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "block_nxdomain", "priority": 800, "ttl": 30})
+        assert status == 201 and blocked["policy"]["target"] == "NXDOMAIN"
+        status, _ = _api(base, f"/api/policies/{blocked['policy']['id']}/enable", {})
+        assert status == 200
+        blocked_udp = dns.query.udp(dns.message.make_query("coin.blocked.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        blocked_txt = dns.query.tcp(dns.message.make_query("coin.blocked.example.test", "TXT"), "127.0.0.1", port=listen_port, timeout=2)
+        assert blocked_udp.rcode() == dns.rcode.NXDOMAIN and blocked_txt.rcode() == dns.rcode.NXDOMAIN
+        status, refused = _api(base, "/api/policies", {"name": "拒绝响应验证", "domain": "denied.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "block_refused", "priority": 800, "ttl": 30})
+        assert status == 201 and refused["policy"]["target"] == "REFUSED"
+        status, _ = _api(base, f"/api/policies/{refused['policy']['id']}/enable", {})
+        assert status == 200
+        refused_udp = dns.query.udp(dns.message.make_query("denied.example.test", "AAAA"), "127.0.0.1", port=listen_port, timeout=2)
+        assert refused_udp.rcode() == dns.rcode.REFUSED
+        status, _ = _api(base, f"/api/policies/{blocked['policy']['id']}/disable", {})
+        assert status == 200
+        unblocked = dns.query.udp(dns.message.make_query("coin.blocked.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        assert unblocked.answer[0][0].address == "203.0.113.8"
+
         status, created = _api(base, "/api/policies", {"name": "待发布应用验证", "domain": "apply.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.99", "priority": 600, "ttl": 30})
         assert status == 201 and created["policy"]["status"] == "待发布"
         status, _ = _api(base, "/api/apply", {})
@@ -317,6 +335,7 @@ def main() -> None:
         assert len(logs) >= 7
         assert any(row[2] == "route.example.test" and row[5] == "默认上游" for row in logs)
         assert any(row[2] == "www.route.example.test" and row[5] == "教育网" for row in logs)
+        assert any(row[2] == "denied.example.test" and row[4] == "REFUSED" and row[7] == "策略拦截" for row in logs)
 
         status, preview = _api(base, "/api/preview", {})
         assert status == 200 and preview["dnsdist_lab_preview"]["complete_config"]
@@ -345,6 +364,7 @@ def main() -> None:
             "suffix_forward": True,
             "suffix_root_uses_default": True,
             "default_forward_tcp": True,
+            "policy_domain_block_nxdomain_refused": True,
             "aaaa_falls_back": True,
             "policy_toggle_updates_runtime": True,
             "policy_edit_and_rollback": True,

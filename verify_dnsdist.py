@@ -18,6 +18,7 @@ from pathlib import Path
 
 import dns.message
 import dns.query
+import dns.rcode
 import dns.rdatatype
 import dns.rrset
 
@@ -89,6 +90,15 @@ def _artifact() -> dict:
                 "priority": 90,
                 "match": {"client_cidr": "127.0.0.1/32", "domain": "forward.test", "domain_mode": "suffix"},
                 "decision": {"type": "forward_group", "group": "smoke-pool"},
+                "ttl_seconds": 60,
+            },
+            {
+                "id": 4,
+                "name": "engine-smoke-block",
+                "status": "启用",
+                "priority": 110,
+                "match": {"client_cidr": "127.0.0.1/32", "domain": "blocked.test", "domain_mode": "exact"},
+                "decision": {"type": "block_nxdomain"},
                 "ttl_seconds": 60,
             },
             {
@@ -355,8 +365,13 @@ def main() -> None:
                     if actual != [expected]:
                         transport = "TCP" if tcp else "UDP"
                         raise AssertionError(f"{transport} {name}: expected {expected}, got {actual}")
+                query = dns.message.make_query("blocked.test", dns.rdatatype.A)
+                response = dns.query.tcp(query, "127.0.0.1", port=listener_port, timeout=2) if tcp else dns.query.udp(query, "127.0.0.1", port=listener_port, timeout=2)
+                if response.rcode() != dns.rcode.NXDOMAIN:
+                    transport = "TCP" if tcp else "UDP"
+                    raise AssertionError(f"{transport} block rule expected NXDOMAIN, got {dns.rcode.to_text(response.rcode())}")
             backend_type = "real Recursor" if args.recursor else "mock upstream"
-            print(f"dnsdist runtime smoke ({backend_type}; fixed A, named pool, default pool; UDP/TCP): PASS")
+            print(f"dnsdist runtime smoke ({backend_type}; fixed A, named pool, default pool, block rule; UDP/TCP): PASS")
 
             if args.recursor:
                 recovery, recovery_log = _start_recursor(

@@ -279,6 +279,12 @@ class DnsRuntime:
                 authoritative = self._authoritative_answer(query, qname, qtype, client_ip, started)
                 if authoritative is not None:
                     return authoritative
+            if policy and policy["action_type"] in {"block_nxdomain", "block_refused"}:
+                response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
+                rcode = dns.rcode.NXDOMAIN if policy["action_type"] == "block_nxdomain" else dns.rcode.REFUSED
+                response.set_rcode(rcode)
+                self._log(client_ip, qname, qtype, "策略拦截", policy["name"], dns.rcode.to_text(rcode), (time.monotonic() - started) * 1000)
+                return response.to_wire()
             if policy and policy["action_type"] == "answer":
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
                 response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "A", policy["target"]))

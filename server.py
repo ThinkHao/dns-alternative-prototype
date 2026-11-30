@@ -381,7 +381,7 @@ def read_state() -> dict:
         ]
         zones = [zone_dict(db, row) for row in db.execute("SELECT * FROM zones ORDER BY name")]
         logs = [
-            [row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms']
+            [row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]]
             for row in db.execute("SELECT * FROM query_logs ORDER BY id DESC LIMIT 200")
         ]
     dns_runtime = RUNTIME.info() if RUNTIME else {"running": False, "host": DNS_HOST, "port": DNS_PORT, "endpoint": dns_endpoint(), "transports": [], "query_count": 0}
@@ -486,6 +486,10 @@ def normalize_policy(payload: dict) -> dict:
     elif action_type == "forward":
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", target):
             raise ValueError("上游组名称只能包含字母、数字、点、下划线和连字符。")
+    elif action_type == "block_nxdomain":
+        target = "NXDOMAIN"
+    elif action_type == "block_refused":
+        target = "REFUSED"
     else:
         raise ValueError("请选择支持的策略动作。")
     if line not in ALLOWED_LINES:
@@ -723,7 +727,9 @@ def build_artifact() -> dict:
             },
             "decision": ({"type": "return_a", "address": row["target"]}
                          if row["action_type"] == "answer"
-                         else {"type": "forward_group", "group": row["target"]}),
+                         else {"type": "forward_group", "group": row["target"]}
+                         if row["action_type"] == "forward"
+                         else {"type": row["action_type"]}),
             "egress_line": row["line"],
             "priority": row["priority"],
             "ttl_seconds": row["ttl"],

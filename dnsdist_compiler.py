@@ -70,6 +70,10 @@ def compile_fragment(artifact: dict) -> dict:
                 raise ValueError(f"策略「{policy.get('name', '')}」的 A 记录地址无效。")
             selectors.append("QTypeRule(DNSQType.A)")
             action = f"SpoofAction({lua_string(address)}, {{ttl={ttl}}})"
+        elif action_type == "block_nxdomain":
+            action = "RCodeAction(DNSRCode.NXDOMAIN)"
+        elif action_type == "block_refused":
+            action = "RCodeAction(DNSRCode.REFUSED)"
         else:
             raise ValueError(f"策略「{policy.get('name', '')}」包含当前编译器不支持的动作。")
 

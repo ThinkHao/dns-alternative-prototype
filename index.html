@@ -216,7 +216,7 @@
       </section>
 
       <section class="page hidden" data-view="policies">
-        <div class="page-head"><div><h1>解析策略</h1><p class="lead">按客户端网段与域名匹配，返回固定记录或转发到上游组</p></div><div class="head-right"><button class="btn" onclick="exportConfig()">导出备份</button><button class="btn" onclick="document.getElementById('configFile').click()">导入备份</button><input id="configFile" type="file" accept="application/json,.json" hidden onchange="importConfig(this)"><button class="btn" id="rollbackButton" onclick="rollbackConfig()">回滚最近快照</button><button class="btn" onclick="openPreview()">预览并校验</button><button class="btn btn-primary" onclick="openPolicyModal()">＋ 新建策略</button></div></div>
+        <div class="page-head"><div><h1>解析策略</h1><p class="lead">按客户端网段与域名匹配，返回固定记录、转发到上游组或拦截请求</p></div><div class="head-right"><button class="btn" onclick="exportConfig()">导出备份</button><button class="btn" onclick="document.getElementById('configFile').click()">导入备份</button><input id="configFile" type="file" accept="application/json,.json" hidden onchange="importConfig(this)"><button class="btn" id="rollbackButton" onclick="rollbackConfig()">回滚最近快照</button><button class="btn" onclick="openPreview()">预览并校验</button><button class="btn btn-primary" onclick="openPolicyModal()">＋ 新建策略</button></div></div>
         <div class="section"><div class="section-head"><h2>策略列表 <span class="section-meta" id="policyTotal"></span></h2><div class="toolbar"><input class="filter" id="policyFilter" placeholder="搜索策略、域名或网段" aria-label="搜索解析策略"></div></div><div class="section-body table-wrap content-table"><table><thead><tr><th>策略名称</th><th>匹配条件</th><th>线路 / 目标</th><th>优先级</th><th>TTL</th><th>状态</th><th></th></tr></thead><tbody id="policyTable"></tbody></table></div></div>
         <div class="demo-strip"><strong>运行范围</strong><span>启用/停用和编辑会立即影响本机 DNS 查询；待发布策略需先通过预览，再应用到本机。所有变更会留存回滚快照，不会下发到其他节点。</span></div>
       </section>
@@ -241,7 +241,7 @@
 
       <section class="page hidden" data-view="logs">
         <div class="page-head"><div><h1>查询日志</h1><p class="lead">检索本机 DNS 查询的客户端、域名、记录类型和响应码</p></div><div class="head-right"><button class="btn" onclick="loadServerState()">刷新</button><button class="btn" onclick="exportQueryLogs()">导出当前列表</button></div></div>
-        <div class="section"><div class="section-head"><h2>最近请求</h2><div class="toolbar"><span class="section-meta">最多 200 条</span><input class="filter" id="logFilter" placeholder="搜索域名或客户端 IP" aria-label="搜索查询日志"></div></div><div class="section-body table-wrap content-table"><table><thead><tr><th>时间</th><th>客户端</th><th>查询名称</th><th>类型</th><th>响应</th><th>线路</th><th>耗时</th></tr></thead><tbody id="logTable"></tbody></table></div></div>
+        <div class="section"><div class="section-head"><h2>最近请求</h2><div class="toolbar"><span class="section-meta">最多 200 条</span><input class="filter" id="logFilter" placeholder="搜索域名或客户端 IP" aria-label="搜索查询日志"></div></div><div class="section-body table-wrap content-table"><table><thead><tr><th>时间</th><th>客户端</th><th>查询名称</th><th>类型</th><th>响应</th><th>命中线路</th><th>耗时</th><th>处理动作</th></tr></thead><tbody id="logTable"></tbody></table></div></div>
         <div class="demo-strip"><strong>日志说明</strong><span>本机 API 模式显示真实本机请求；直接打开静态页面时显示样例数据，最多保留最近 2000 条。</span></div>
       </section>
 
@@ -262,7 +262,7 @@
           <div class="field"><label for="pDomain">域名后缀</label><input id="pDomain" name="domain" required placeholder="learn.example.edu.cn"></div>
           <div class="field"><label for="pNetwork">客户端网段（IPv4 / IPv6）</label><input id="pNetwork" name="network" required placeholder="10.20.0.0/16 或 fd00::/64"></div>
           <div class="field"><label for="pLine">出口线路</label><select id="pLine" name="line"><option>教育网</option><option>中国电信</option><option>中国联通</option><option>中国移动</option><option>备用线路</option><option>内网</option></select></div>
-          <div class="field"><label for="pAction">解析动作</label><select id="pAction" name="action_type"><option value="answer">返回固定 A 记录</option><option value="forward">转发到上游组</option></select></div>
+          <div class="field"><label for="pAction">解析动作</label><select id="pAction" name="action_type"><option value="answer">返回固定 A 记录</option><option value="forward">转发到上游组</option><option value="block_nxdomain">拦截并返回 NXDOMAIN</option><option value="block_refused">拦截并返回 REFUSED</option></select></div>
           <div class="field"><label id="targetLabel" for="pTarget">A 记录返回地址（IPv4）</label><input id="pTarget" name="target" required placeholder="10.20.8.15"></div>
           <datalist id="upstreamOptions"></datalist>
           <div class="field"><label for="pPriority">策略优先级</label><input id="pPriority" name="priority" type="number" min="0" max="10000" value="100" required><span class="section-meta">数值越大越优先</span></div>
@@ -387,7 +387,7 @@
     const titles = { overview: '运行总览', policies: '解析策略', upstreams: '上游组', zones: '权威域名', nodes: '节点集群', logs: '查询日志', audit: '变更记录' };
     const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const shortLogTime = value => { const text = String(value); return text.includes('T') ? text.split('T').pop().slice(0, 8) : text.slice(0, 8); };
-    const targetLabel = policy => policy.action_type === 'forward' ? `上游组 ${policy.target}` : `A ${policy.target}`;
+    const targetLabel = policy => policy.action_type === 'forward' ? `上游组 ${policy.target}` : policy.action_type.startsWith('block_') ? `拦截 ${policy.target}` : `A ${policy.target}`;
     function filteredQueryLogs() {
       const filter = (document.getElementById('logFilter')?.value || '').trim().toLowerCase();
       return state.logs.filter(row => row.join(' ').toLowerCase().includes(filter));
@@ -410,7 +410,7 @@
       if (!window.apiConnected) { toast('请连接本机 API 后导出真实查询日志'); return; }
       const rows = filteredQueryLogs();
       if (!rows.length) { toast('当前没有可导出的查询记录'); return; }
-      exportCsv(`dns-query-logs-${new Date().toISOString().slice(0, 10)}.csv`, ['时间','客户端 IP','查询名称','类型','响应码','命中线路','耗时'], rows);
+        exportCsv(`dns-query-logs-${new Date().toISOString().slice(0, 10)}.csv`, ['时间','客户端 IP','查询名称','类型','响应码','命中线路','耗时','处理动作'], rows);
       toast(`已导出 ${rows.length} 条查询记录`);
     }
     function exportAuditEvents() {
@@ -446,7 +446,7 @@
       document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? 'API 未连接' : running ? '运行中' : '已停止';
       document.getElementById('overviewDnsTransports').textContent = window.apiConnected && runtime.transports?.length ? runtime.transports.map(value => value.toUpperCase()).join(' / ') : '—';
       document.getElementById('overviewQueryCount').textContent = window.apiConnected ? Number(runtime.query_count || 0).toLocaleString('zh-CN') : '—';
-      document.getElementById('overviewLogs').innerHTML = state.logs.length ? state.logs.slice(0, 5).map(row => `<tr><td>${esc(shortLogTime(row[0]))}</td><td class="name">${esc(row[2])}<span class="sub">${esc(row[1])}</span></td><td>${esc(row[3])}<span class="sub">${esc(row[4])} · ${esc(row[5])}</span></td><td>${esc(row[6])}</td></tr>`).join('') : '<tr><td colspan="4" class="empty">暂无查询记录</td></tr>';
+      document.getElementById('overviewLogs').innerHTML = state.logs.length ? state.logs.slice(0, 5).map(row => `<tr><td>${esc(shortLogTime(row[0]))}</td><td class="name">${esc(row[2])}<span class="sub">${esc(row[1])}</span></td><td>${esc(row[3])}<span class="sub">${esc(row[4])} · ${esc(row[5])} · ${esc(row[7])}</span></td><td>${esc(row[6])}</td></tr>`).join('') : '<tr><td colspan="4" class="empty">暂无查询记录</td></tr>';
       document.getElementById('overviewDataLabel').textContent = window.apiConnected ? '本机实时数据' : 'API 未连接';
       document.getElementById('overviewDataNote').textContent = window.apiConnected ? 'QPS 根据本机 DNS 进程计数计算；请求列表来自本机查询日志。' : '当前无法读取 DNS 运行状态，下面的策略和日志仅用于界面预览。';
       document.getElementById('overviewPolicies').innerHTML = state.policies.slice(0, 3).map(p => `<div class="policy-row"><div class="policy-title">${esc(p.name)}</div><div class="policy-match">${esc(p.domain)}<span class="sub">${esc(p.match)}</span></div><div class="policy-target">${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></div><span class="tag">${esc(p.status)}</span></div>`).join('');
@@ -467,7 +467,7 @@
       }).join('') : '<tr><td colspan="6" class="empty">暂无权威区域；连接本机 API 后可创建区域</td></tr>';
       if (runtime?.endpoint) document.getElementById('dnsEndpointNote').textContent = `本机 DNS 入口 ${runtime.endpoint}（UDP/TCP）；默认上游组需由你配置。`;
       const logs = filteredQueryLogs();
-      document.getElementById('logTable').innerHTML = logs.length ? logs.map(row => `<tr>${row.map((cell, i) => `<td class="${i === 2 ? 'name' : ''}">${esc(cell)}</td>`).join('')}</tr>`).join('') : '<tr><td colspan="7" class="empty">没有匹配的日志</td></tr>';
+        document.getElementById('logTable').innerHTML = logs.length ? logs.map(row => `<tr>${row.map((cell, i) => `<td class="${i === 2 ? 'name' : ''}">${esc(cell)}</td>`).join('')}</tr>`).join('') : '<tr><td colspan="8" class="empty">没有匹配的日志</td></tr>';
       const eventsMarkup = state.events.map(e => `<li>${esc(e.text)}<span class="event-time">${esc(e.time)}</span></li>`).join('');
       document.getElementById('auditEvents').innerHTML = eventsMarkup;
       document.getElementById('pendingCount').textContent = state.pending.length;
@@ -475,9 +475,14 @@
       document.getElementById('rollbackButton').title = state.revisions.length ? `${state.revisions[0].kind} · ${state.revisions[0].created_at}` : '尚无可回滚快照';
     }
     function syncActionFields() {
-      const forwarding = document.getElementById('pAction').value === 'forward';
-      document.getElementById('targetLabel').textContent = forwarding ? '上游组名称' : 'A 记录返回地址（IPv4）';
-      document.getElementById('pTarget').placeholder = forwarding ? 'campus-upstream' : '10.20.8.15';
+      const action = document.getElementById('pAction').value;
+      const forwarding = action === 'forward';
+      const blocking = action.startsWith('block_');
+      const target = document.getElementById('pTarget');
+      document.getElementById('targetLabel').textContent = forwarding ? '上游组名称' : blocking ? '拦截响应码' : 'A 记录返回地址（IPv4）';
+      target.placeholder = forwarding ? 'campus-upstream' : '10.20.8.15';
+      target.readOnly = blocking;
+      if (blocking) target.value = action === 'block_nxdomain' ? 'NXDOMAIN' : 'REFUSED';
       if (forwarding) document.getElementById('pTarget').setAttribute('list', 'upstreamOptions');
       else document.getElementById('pTarget').removeAttribute('list');
     }
@@ -716,7 +721,7 @@
       const previewPolicies = [...state.policies, ...state.pending.map(p => ({...p, status:'待发布'}))].map((p, index) => ({
         id:p.id || `local-${index + 1}`, name:p.name,
         match:{domain:p.domain, domain_mode:p.domain.startsWith('*.') ? 'suffix' : 'exact', client_cidr:p.network || p.match},
-        decision:p.action_type === 'forward' ? {type:'forward_group',group:p.target} : {type:'return_a',address:p.target},
+        decision:p.action_type === 'forward' ? {type:'forward_group',group:p.target} : p.action_type === 'answer' ? {type:'return_a',address:p.target} : {type:p.action_type},
         egress_line:p.line, priority:Number(p.priority || 100), ttl_seconds:Number(p.ttl_seconds || String(p.ttl).replace('s','')), status:p.status
       }));
       window.previewViews = {json:JSON.stringify({schema_version:'dns-policy/v1',generated_at:new Date().toISOString(),policies:previewPolicies}, null, 2), dnsdist:'启动本机 API 后，才能生成 dnsdist 规则片段。', lab:'启动本机 API 后，才能生成本机 PoC 完整配置。'};
