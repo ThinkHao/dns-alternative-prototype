@@ -239,9 +239,9 @@
       </section>
 
       <section class="page hidden" data-view="nodes">
-        <div class="page-head"><div><h1>节点集群</h1><p class="lead">管理、递归与权威服务分角色部署</p></div><div class="head-right"><button class="btn" onclick="toast('已刷新样例状态')">刷新状态</button><button class="btn btn-primary" onclick="toast('原型阶段：节点注册流程待接入')">＋ 注册节点</button></div></div>
-        <div class="section"><div class="section-head"><h2>节点清单</h2><span class="section-meta">模拟集群 · 6 个节点</span></div><div class="section-body table-wrap content-table"><table><thead><tr><th>节点名称</th><th>角色</th><th>地址</th><th>版本</th><th>CPU</th><th>内存</th><th>状态</th></tr></thead><tbody id="nodeTable"></tbody></table></div></div>
-        <div class="demo-strip"><strong>运行原则</strong><span>管理面短时不可用时，解析节点继续使用最近一次校验通过的配置。</span></div>
+        <div class="page-head"><div><h1>节点集群</h1><p class="lead">当前版本仅提供单机 DNS 服务</p></div></div>
+        <div class="section"><div class="section-head"><h2>多节点管理</h2><span class="section-meta">尚未实现</span></div><div class="section-body"><div class="empty">当前版本未实现节点注册、心跳监控、配置分发或集群状态同步。本页面不展示模拟节点数据。</div></div></div>
+        <div class="demo-strip"><strong>部署边界</strong><span>每个实例独立读取本机 SQLite 配置。启用多个实例不会自动组成集群，也不会互相同步配置或提供高可用。</span></div>
       </section>
 
       <section class="page hidden" data-view="logs">
@@ -411,14 +411,6 @@
       ],
       upstreams: [],
       zones: [],
-      nodes: [
-        { name: 'control-01', role: '管理节点', ip: '10.10.1.11', qps: '—', cpu: '12%', mem: '38%', state: '在线' },
-        { name: 'recursor-01', role: '递归节点', ip: '10.10.2.21', qps: '46,218', cpu: '31%', mem: '52%', state: '在线' },
-        { name: 'recursor-02', role: '递归节点', ip: '10.10.2.22', qps: '43,905', cpu: '28%', mem: '49%', state: '在线' },
-        { name: 'recursor-03', role: '递归节点', ip: '10.10.2.23', qps: '45,812', cpu: '30%', mem: '51%', state: '在线' },
-        { name: 'auth-01', role: '权威节点', ip: '10.10.3.31', qps: '25,804', cpu: '18%', mem: '42%', state: '在线' },
-        { name: 'auth-02', role: '权威节点', ip: '10.10.3.32', qps: '21,681', cpu: '16%', mem: '39%', state: '在线' }
-      ],
       logs: [
         ['11:03:18.442','10.20.5.18','learn.example.edu.cn','A','NOERROR','中国联通','1.8 ms'],
         ['11:03:18.391','10.30.8.62','library.example.edu.cn','AAAA','NOERROR','内网','1.2 ms'],
@@ -515,7 +507,6 @@
       if (page === 'logs' && window.apiConnected) void loadQueryLogs(true);
     }
     function render() {
-      document.getElementById('nodeTable').innerHTML = state.nodes.map(n => `<tr><td class="name">${esc(n.name)}</td><td>${esc(n.role)}</td><td>${esc(n.ip)}</td><td>原型 0.1</td><td>${esc(n.cpu)}</td><td>${esc(n.mem)}</td><td><span class="status">${esc(n.state)}</span></td></tr>`).join('');
       const runtime = state.dns_runtime || {};
       const running = Boolean(runtime.running);
       const enabledPolicies = state.policies.filter(policy => policy.status === '启用').length;

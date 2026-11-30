@@ -220,6 +220,9 @@ def _verify_legacy_migration() -> None:
 def main() -> None:
     _verify_legacy_migration()
     server.init_db()
+    console_html = (APP_DIR / "index.html").read_text(encoding="utf-8")
+    assert "未实现节点注册、心跳监控、配置分发或集群状态同步" in console_html
+    assert "recursor-01" not in console_html and "nodeTable" not in console_html
     try:
         DnsRuntime(server.DB_PATH, port=0, recursion_allow_cidrs=("not-a-cidr",))
     except ValueError as error:
@@ -1009,6 +1012,7 @@ def main() -> None:
             "management_api_optional_password_auth": True,
             "management_api_session_logout_and_secure_cookie": True,
             "management_api_origin_and_remote_host_controls": True,
+            "cluster_page_discloses_single_node_scope": True,
             "recursion_acl_refuses_public_clients": True,
             "recursion_acl_preserves_public_authoritative_answers": True,
             "doh_get_post_and_forwarded_client_acl": True,
