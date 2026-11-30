@@ -1439,9 +1439,10 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlsplit(self.path).path
         zone_match = re.fullmatch(r"/api/zones/(\d+)/transfer-acl", path)
         transfer_settings_match = re.fullmatch(r"/api/zones/(\d+)/transfer-settings", path)
+        zone_settings_match = re.fullmatch(r"/api/zones/(\d+)", path)
         zone_record_match = re.fullmatch(r"/api/zones/(\d+)/records/(\d+)", path)
         policy_match = re.fullmatch(r"/api/policies/(\d+)", path)
-        if not zone_match and not transfer_settings_match and not zone_record_match and not policy_match:
+        if not zone_match and not transfer_settings_match and not zone_settings_match and not zone_record_match and not policy_match:
             return self.send_json(404, {"error": "接口不存在。"})
         try:
             payload = self.read_json()
@@ -1449,6 +1450,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.update_zone_transfer_acl(int(zone_match.group(1)), payload)
             if transfer_settings_match:
                 return self.update_zone_transfer_settings(int(transfer_settings_match.group(1)), payload)
+            if zone_settings_match:
+                return self.update_zone_settings(int(zone_settings_match.group(1)), payload)
             if zone_record_match:
                 return self.update_zone_record(int(zone_record_match.group(1)), int(zone_record_match.group(2)), payload)
             if policy_match:
@@ -1540,6 +1543,39 @@ class Handler(SimpleHTTPRequestHandler):
             insert_zone(db, zone, serial, stamp)
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"创建权威区域「{zone['name']}」", "管理员", stamp))
         return self.send_json(201, {"state": read_state()})
+
+    def update_zone_settings(self, zone_id: int, payload: dict) -> None:
+        if not isinstance(payload, dict):
+            raise ValueError("区域 SOA 设置必须是 JSON 对象。")
+        stamp = now_text()
+        with connect() as db:
+            zone = db.execute("SELECT * FROM zones WHERE id=?", (zone_id,)).fetchone()
+            if zone is None:
+                return self.send_json(404, {"error": "权威区域不存在。"})
+            mname = normalize_dns_hostname(payload.get("mname", zone["mname"]))
+            rname = normalize_dns_hostname(payload.get("rname", zone["rname"]))
+            raw_default_ttl = payload.get("default_ttl", zone["default_ttl"])
+            if isinstance(raw_default_ttl, bool):
+                raise ValueError("SOA 默认 TTL 必须是 1 至 86400 秒的整数。")
+            try:
+                default_ttl = int(raw_default_ttl)
+            except (TypeError, ValueError):
+                raise ValueError("SOA 默认 TTL 必须是 1 至 86400 秒的整数。")
+            if default_ttl < 1 or default_ttl > 86400:
+                raise ValueError("SOA 默认 TTL 必须是 1 至 86400 秒的整数。")
+            if (mname, rname, default_ttl) == (zone["mname"], zone["rname"], zone["default_ttl"]):
+                return self.send_json(200, {"state": read_state()})
+            save_revision(db, f"修改区域 {zone['name']} SOA 设置前", stamp)
+            # Zone history stores record sets only; force old IXFR requests to use a safe full AXFR.
+            db.execute("DELETE FROM zone_history WHERE zone_id=?", (zone_id,))
+            serial = (zone["serial"] + 1) % 4294967296
+            db.execute(
+                "UPDATE zones SET mname=?,rname=?,default_ttl=?,serial=?,updated_at=? WHERE id=?",
+                (mname, rname, default_ttl, serial, stamp, zone_id),
+            )
+            record_zone_snapshot(db, zone_id)
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"区域「{zone['name']}」SOA 设置已更新，serial={serial}", "管理员", stamp))
+        return self.send_json(200, {"state": read_state()})
 
     def update_zone_transfer_acl(self, zone_id: int, payload: dict) -> None:
         if not isinstance(payload, dict):

@@ -735,9 +735,25 @@ def main() -> None:
         fallback_rrsets = [rrset for message in fallback_ixfr for rrset in message.answer]
         assert len([rrset for rrset in fallback_rrsets if rrset.rdtype == dns.rdatatype.SOA]) == 2
         assert any(rrset.rdtype == dns.rdatatype.TXT and rrset.name.to_text() == "transfer-0.hosted.example.test." for rrset in fallback_rrsets)
+        status, soa_settings = _api(base, f"/api/zones/{zone_id}", {"mname": "ns2.hosted.example.test.", "rname": "dns-ops.hosted.example.test.", "default_ttl": 600}, method="PUT")
+        assert status == 200
+        updated_soa_zone = next(item for item in soa_settings["state"]["zones"] if item["id"] == zone_id)
+        assert updated_soa_zone["mname"] == "ns2.hosted.example.test." and updated_soa_zone["rname"] == "dns-ops.hosted.example.test."
+        assert updated_soa_zone["default_ttl"] == 600 and updated_soa_zone["serial"] == ixfr_delete_serial + 1
+        status, unchanged_soa = _api(base, f"/api/zones/{zone_id}", {"mname": "ns2.hosted.example.test.", "rname": "dns-ops.hosted.example.test.", "default_ttl": 600}, method="PUT")
+        assert status == 200 and next(item for item in unchanged_soa["state"]["zones"] if item["id"] == zone_id)["serial"] == updated_soa_zone["serial"]
+        status, _ = _api(base, f"/api/zones/{zone_id}", {"mname": "ns2.hosted.example.test.", "rname": "dns-ops.hosted.example.test.", "default_ttl": 0}, method="PUT")
+        assert status == 400
+        soa_after_update = dns.query.udp(dns.message.make_query("hosted.example.test", "SOA"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert soa_after_update.answer[0].ttl == 600 and soa_after_update.answer[0][0].serial == updated_soa_zone["serial"]
+        assert soa_after_update.answer[0][0].mname.to_text() == "ns2.hosted.example.test." and soa_after_update.answer[0][0].rname.to_text() == "dns-ops.hosted.example.test."
+        metadata_fallback = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=ixfr_delete_serial, keyring=transfer_keyring, keyname=transfer_key_name))
+        metadata_fallback_rrsets = [rrset for message in metadata_fallback for rrset in message.answer]
+        assert [rrset[0].serial for rrset in metadata_fallback_rrsets if rrset.rdtype == dns.rdatatype.SOA] == [updated_soa_zone["serial"], updated_soa_zone["serial"]]
         status, exported_config = _api(base, "/api/config/export")
         exported_zone = next(item for item in exported_config["zones"] if item["name"] == "hosted.example.test")
         assert status == 200 and exported_zone["transfer_allow_cidrs"] == "127.0.0.1/32"
+        assert exported_zone["mname"] == "ns2.hosted.example.test." and exported_zone["rname"] == "dns-ops.hosted.example.test." and exported_zone["default_ttl"] == 600
         assert exported_zone["transfer_tsig_key_name"] == transfer_key_name and exported_zone["transfer_tsig_secret"] == transfer_key_secret
         conflicting_config = json.loads(json.dumps(exported_config))
         conflicting_zone = next(item for item in conflicting_config["zones"] if item["name"] == "import.example.test")
@@ -749,6 +765,7 @@ def main() -> None:
         assert status == 200
         restored_zone = next(item for item in imported_config["state"]["zones"] if item["name"] == "hosted.example.test")
         assert restored_zone["transfer_tsig_configured"] and "transfer_tsig_secret" not in restored_zone
+        assert restored_zone["mname"] == "ns2.hosted.example.test." and restored_zone["rname"] == "dns-ops.hosted.example.test." and restored_zone["default_ttl"] == 600
         up_to_date_ixfr = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=restored_zone["serial"], keyring=transfer_keyring, keyname=transfer_key_name))
         assert len(up_to_date_ixfr) == 1 and len(up_to_date_ixfr[0].answer) == 1
         assert up_to_date_ixfr[0].answer[0][0].rdtype == dns.rdatatype.SOA and up_to_date_ixfr[0].answer[0][0].serial == restored_zone["serial"]
@@ -1019,6 +1036,7 @@ def main() -> None:
             "ipv4_mapped_v6_cidr_matching": True,
             "ipv6_upstream_forward": True,
             "authoritative_zone_a_aaaa_soa": True,
+            "authoritative_zone_soa_settings_edit": True,
             "authoritative_zone_record_edit_and_serial": True,
             "authoritative_dname_redirection_and_yxdomain": True,
             "authoritative_zone_axfr_acl": True,

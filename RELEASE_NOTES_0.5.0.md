@@ -6,6 +6,7 @@
 - 权威区域内的子域 NS 委派返回 referral，并附加区内名称服务器地址作为 glue。
 - 权威区域支持 DNAME 子树重定向，返回 DNAME 与合成 CNAME；拒绝 DNAME 下级数据及与委派冲突的配置。
 - 控制台可直接编辑权威记录；变更自动备份区域快照并递增 SOA serial，无内容变化的重复保存不递增 serial。
+- 可编辑权威区域 SOA 的 MNAME、RNAME 和默认/负缓存 TTL；实际变更递增 serial，并在旧 IXFR 历史缺失时回退完整 AXFR。
 - 权威区域支持通配符记录合成、精确记录优先，以及空非终端 NODATA 响应。
 - 上游转发支持 DNS-over-TLS，默认端口 853，并验证证书链与主机名。
 - 上游组支持 DNS-over-HTTPS，可配置完整 HTTPS 端点 URL、可选 bootstrap IP，并验证证书链和端点主机名。

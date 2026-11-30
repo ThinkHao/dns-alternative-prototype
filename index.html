@@ -309,15 +309,17 @@
 
   <dialog id="zoneModal">
     <form id="zoneForm">
-      <div class="modal-head"><div><h3>新建权威区域</h3><p>创建后会生成 SOA 和区域顶点 NS 记录</p></div><button class="close" type="button" onclick="document.getElementById('zoneModal').close()" aria-label="关闭">×</button></div>
+      <div class="modal-head"><div><h3 id="zoneModalTitle">新建权威区域</h3><p>创建后会生成 SOA 和区域顶点 NS 记录</p></div><button class="close" type="button" onclick="document.getElementById('zoneModal').close()" aria-label="关闭">×</button></div>
       <div class="modal-body">
+        <input id="zoneId" name="zone_id" type="hidden">
         <div class="form-grid">
           <div class="field full"><label for="zoneName">区域名称</label><input id="zoneName" name="name" required maxlength="253" placeholder="example.test"></div>
           <div class="field"><label for="zoneMname">SOA 主名称服务器</label><input id="zoneMname" name="mname" placeholder="ns1.example.test."></div>
           <div class="field"><label for="zoneRname">SOA 负责人名称</label><input id="zoneRname" name="rname" placeholder="hostmaster.example.test."></div>
+          <div class="field"><label for="zoneDefaultTtl">SOA 默认/负缓存 TTL（秒）</label><input id="zoneDefaultTtl" name="default_ttl" type="number" min="1" max="86400" value="300" required></div>
         </div>
         <div class="form-error" id="zoneError" role="alert"></div>
-        <div class="modal-foot"><button class="btn" type="button" onclick="document.getElementById('zoneModal').close()">取消</button><button class="btn btn-primary" type="submit">创建区域</button></div>
+        <div class="modal-foot"><button class="btn" type="button" onclick="document.getElementById('zoneModal').close()">取消</button><button class="btn btn-primary" id="zoneSubmitButton" type="submit">创建区域</button></div>
       </div>
     </form>
   </dialog>
@@ -543,7 +545,7 @@
       document.getElementById('zoneTotal').textContent = `· ${zones.length} 个`;
       document.getElementById('zoneTable').innerHTML = zones.length ? zones.map(zone => {
         const records = (zone.records || []).map(record => `<tr><td>${esc(record.owner_label)}</td><td>${esc(record.type)}</td><td class="name">${esc(record.value)}</td><td>${esc(record.ttl)}s</td><td><button class="row-action" onclick="openRecordModal(${zone.id}, ${record.id})">编辑</button> <button class="row-action" onclick="deleteZoneRecord(${zone.id}, ${record.id})">删除</button></td></tr>`).join('');
-        return `<tr><td class="name">${esc(zone.name)}<span class="sub">SOA ${esc(zone.mname)}</span></td><td>${esc(zone.record_count)}</td><td>${esc(zone.serial)}</td><td><span class="status ${zone.status === '启用' ? '' : 'warn'}">${esc(zone.status)}</span></td><td>${esc(shortLogTime(zone.updated_at))}</td><td>${window.apiConnected ? `<button class="row-action" onclick="exportZone(${zone.id})">导出</button> <button class="row-action" onclick="openRecordModal(${zone.id})">添加记录</button> <button class="row-action" onclick="editZoneTransferAcl(${zone.id})">传送设置</button> <button class="row-action" onclick="zoneAction(${zone.id}, '${zone.status === '启用' ? 'disable' : 'enable'}')">${zone.status === '启用' ? '停用' : '启用'}</button> <button class="row-action" onclick="zoneAction(${zone.id}, 'delete')">删除区域</button>` : ''}</td></tr><tr><td colspan="6"><details data-zone="${zone.id}" ${expandedZones.has(String(zone.id)) ? 'open' : ''}><summary>查看记录（${zone.record_count}）</summary><table><thead><tr><th>名称</th><th>类型</th><th>记录值</th><th>TTL</th><th></th></tr></thead><tbody>${records}</tbody></table></details></td></tr>`;
+        return `<tr><td class="name">${esc(zone.name)}<span class="sub">SOA ${esc(zone.mname)}</span></td><td>${esc(zone.record_count)}</td><td>${esc(zone.serial)}</td><td><span class="status ${zone.status === '启用' ? '' : 'warn'}">${esc(zone.status)}</span></td><td>${esc(shortLogTime(zone.updated_at))}</td><td>${window.apiConnected ? `<button class="row-action" onclick="exportZone(${zone.id})">导出</button> <button class="row-action" onclick="openZoneModal(${zone.id})">SOA 设置</button> <button class="row-action" onclick="openRecordModal(${zone.id})">添加记录</button> <button class="row-action" onclick="editZoneTransferAcl(${zone.id})">传送设置</button> <button class="row-action" onclick="zoneAction(${zone.id}, '${zone.status === '启用' ? 'disable' : 'enable'}')">${zone.status === '启用' ? '停用' : '启用'}</button> <button class="row-action" onclick="zoneAction(${zone.id}, 'delete')">删除区域</button>` : ''}</td></tr><tr><td colspan="6"><details data-zone="${zone.id}" ${expandedZones.has(String(zone.id)) ? 'open' : ''}><summary>查看记录（${zone.record_count}）</summary><table><thead><tr><th>名称</th><th>类型</th><th>记录值</th><th>TTL</th><th></th></tr></thead><tbody>${records}</tbody></table></details></td></tr>`;
       }).join('') : '<tr><td colspan="6" class="empty">暂无权威区域；连接本机 API 后可创建区域</td></tr>';
       if (runtime?.endpoint) document.getElementById('dnsEndpointNote').textContent = `本机 DNS 入口 ${runtime.endpoint}（UDP/TCP）；默认上游组需由你配置。`;
       const logs = filteredQueryLogs();
@@ -796,9 +798,21 @@
         toast('上游组已删除');
       } catch (error) { toast(error.message); }
     }
-    function openZoneModal() {
+    function openZoneModal(zoneId = null) {
+      const zone = zoneId === null ? null : state.zones.find(item => item.id === zoneId);
+      if (zoneId !== null && !zone) return;
       document.getElementById('zoneForm').reset();
       document.getElementById('zoneError').textContent = '';
+      document.getElementById('zoneId').value = zone ? zone.id : '';
+      document.getElementById('zoneModalTitle').textContent = zone ? '编辑区域 SOA 设置' : '新建权威区域';
+      document.getElementById('zoneSubmitButton').textContent = zone ? '保存 SOA 设置' : '创建区域';
+      document.getElementById('zoneName').readOnly = Boolean(zone);
+      if (zone) {
+        document.getElementById('zoneName').value = zone.name;
+        document.getElementById('zoneMname').value = zone.mname;
+        document.getElementById('zoneRname').value = zone.rname;
+        document.getElementById('zoneDefaultTtl').value = zone.default_ttl;
+      }
       document.getElementById('zoneModal').showModal();
     }
     function openZoneImportModal() {
@@ -1018,12 +1032,15 @@
       if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后创建区域。'; return; }
       try {
         const form = new FormData(event.currentTarget);
-        const response = await fetch('/api/zones', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name:String(form.get('name')).trim(),mname:String(form.get('mname')).trim(),rname:String(form.get('rname')).trim()})});
+        const zoneId = String(form.get('zone_id') || '').trim();
+        const payload = {mname:String(form.get('mname')).trim(),rname:String(form.get('rname')).trim(),default_ttl:Number(form.get('default_ttl'))};
+        if (!zoneId) payload.name = String(form.get('name')).trim();
+        const response = await fetch(zoneId ? `/api/zones/${zoneId}` : '/api/zones', {method:zoneId ? 'PUT' : 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || '区域创建失败');
         applyServerState(result.state);
         document.getElementById('zoneModal').close();
-        toast('权威区域已创建；请添加业务记录并确认 NS 委派');
+        toast(zoneId ? '区域 SOA 设置已更新，serial 已递增' : '权威区域已创建；请添加业务记录并确认 NS 委派');
       } catch (saveError) { error.textContent = saveError.message; }
     });
     document.getElementById('zoneTransferForm').addEventListener('submit', async event => {
