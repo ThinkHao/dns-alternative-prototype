@@ -586,12 +586,28 @@ class DnsRuntime:
                     response.answer.append(dns.rrset.from_text(origin, zone["default_ttl"], "IN", "SOA", soa))
                 else:
                     owner_records = records_by_owner.get(owner, [])
-                    if qtype == "ANY":
-                        selected = owner_records
-                    else:
-                        selected = [record for record in owner_records if record["type"] == qtype]
-                        if not selected and qtype != "CNAME":
-                            selected = [record for record in owner_records if record["type"] == "CNAME"]
+                    existing_names = {origin}
+                    for record_owner in records_by_owner:
+                        current = record_owner.rstrip(".")
+                        while current == zone["name"] or current.endswith("." + zone["name"]):
+                            existing_names.add(current + ".")
+                            if current == zone["name"]:
+                                break
+                            current = current.split(".", 1)[1]
+                    owner_exists = owner in existing_names
+                    selected = self._select_zone_records(owner_records, qtype)
+                    if not selected and not owner_exists:
+                        labels = bare_owner.split(".")
+                        for index in range(1, len(labels)):
+                            ancestor = ".".join(labels[index:]) + "."
+                            if ancestor not in existing_names:
+                                continue
+                            if index == 1:
+                                wildcard_records = records_by_owner.get("*." + ancestor, [])
+                                if wildcard_records:
+                                    owner_exists = True
+                                    selected = self._select_zone_records(wildcard_records, qtype)
+                            break
                     if selected:
                         grouped: dict[tuple[str, int], list[str]] = {}
                         for record in selected:
@@ -599,7 +615,6 @@ class DnsRuntime:
                         for (record_type, ttl), values in grouped.items():
                             response.answer.append(dns.rrset.from_text(owner, ttl, "IN", record_type, *values))
                     else:
-                        owner_exists = owner == origin or bool(owner_records)
                         if not owner_exists:
                             response.set_rcode(dns.rcode.NXDOMAIN)
                             rcode = dns.rcode.NXDOMAIN
@@ -614,6 +629,15 @@ class DnsRuntime:
         for record in records:
             grouped.setdefault(record["ttl"], []).append(record["value"])
         return grouped
+
+    @staticmethod
+    def _select_zone_records(records: list[dict], qtype: str) -> list[dict]:
+        if qtype == "ANY":
+            return records
+        selected = [record for record in records if record["type"] == qtype]
+        if not selected and qtype != "CNAME":
+            return [record for record in records if record["type"] == "CNAME"]
+        return selected
 
     def _get_group(self, name: str | None = None) -> dict | None:
         with self._connect() as db:

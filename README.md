@@ -7,7 +7,7 @@
 - 按客户端 IPv4/IPv6 CIDR、域名精确匹配或通配后缀、优先级匹配策略。
 - 策略可选按周一至周日和服务器本地时间窗口生效，包含起始时刻、不包含结束时刻，并支持跨午夜；关闭时间条件时全天生效。时间窗口由本机 Python DNS 运行时执行，dnsdist 预览会提示并排除这类策略，避免被误当作全天规则。
 - 策略动作支持固定 A/AAAA、2–16 个 IPv4 地址的 A 多地址轮询、上游转发及域名拦截；轮询策略可选 TCP 或 HTTP GET 健康检查（5–300 秒），故障地址会从答复中摘除，全部故障时回退到下一条匹配策略或默认上游。启动或变更后首次探测完成前，未知目标暂按可用处理。TCP 检查连接端口；HTTP 检查只接受 2xx 状态，不验证 HTTPS、响应内容或业务语义；dnsdist 预览片段不执行此健康检查。拦截可返回 NXDOMAIN 或 REFUSED，拦截决策会写入查询日志；拦截规则由管理员维护，未接入在线威胁情报订阅。
-- 管理单机权威区域和 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；子域 NS 委派返回非权威 referral，并附带区内名称服务器的 A/AAAA glue；支持 BIND 区域文件导入/导出、TCP AXFR 和基于最近 16 个 serial 快照的 IXFR 增量；区域传送默认拒绝，可按区域同时校验来源 CIDR 与 TSIG HMAC-SHA256。请求 serial 超出保留历史时回退为完整 AXFR。自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
+- 管理单机权威区域和 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；支持 DNS 通配符合成和空非终端 NODATA；子域 NS 委派返回非权威 referral，并附带区内名称服务器的 A/AAAA glue；支持 BIND 区域文件导入/导出、TCP AXFR 和基于最近 16 个 serial 快照的 IXFR 增量；区域传送默认拒绝，可按区域同时校验来源 CIDR 与 TSIG HMAC-SHA256。请求 serial 超出保留历史时回退为完整 AXFR。自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。
 - 保存上游组前可从控制台并行测试每个端点，以 `example.com. A` 检查 DNS 响应、RCODE 与延迟；测试不会保存配置。DoH/DoT 测试沿用实际转发时的证书校验，查询结果只反映该测试时刻和探测域名。

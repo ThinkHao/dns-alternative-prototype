@@ -626,6 +626,10 @@ def main() -> None:
         assert status == 201
         status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": "ns1.child", "type": "A", "value": "192.0.2.53", "ttl": 180})
         assert status == 201
+        status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": "*.wild", "type": "A", "value": "198.51.100.99", "ttl": 90})
+        assert status == 201
+        status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": "one.wild", "type": "A", "value": "198.51.100.100", "ttl": 90})
+        assert status == 201
         status, zone_override = _api(base, "/api/policies", {"name": "权威区域客户端覆盖验证", "domain": "www.hosted.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "198.51.100.80", "priority": 700, "ttl": 60})
         assert status == 201
         status, _ = _api(base, f"/api/policies/{zone_override['policy']['id']}/enable", {})
@@ -642,6 +646,11 @@ def main() -> None:
         authority_svcb = dns.query.udp(dns.message.make_query("_svc.hosted.example.test", "SVCB"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_soa = dns.query.udp(dns.message.make_query("hosted.example.test", "SOA"), "127.0.0.1", port=runtime.port, timeout=2)
         child_referral = dns.query.udp(dns.message.make_query("www.child.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        wildcard_answer = dns.query.udp(dns.message.make_query("foo.wild.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        wildcard_nodata = dns.query.udp(dns.message.make_query("foo.wild.hosted.example.test", "AAAA"), "127.0.0.1", port=runtime.port, timeout=2)
+        wildcard_exact = dns.query.udp(dns.message.make_query("one.wild.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        wildcard_empty = dns.query.udp(dns.message.make_query("wild.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        wildcard_deep_miss = dns.query.udp(dns.message.make_query("foo.bar.wild.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         nxdomain = dns.query.udp(dns.message.make_query("missing.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         nodata = dns.query.udp(dns.message.make_query("www.hosted.example.test", "MX"), "127.0.0.1", port=runtime.port, timeout=2)
         assert authority_a.answer[0][0].address == "198.51.100.80" and not (authority_a.flags & dns.flags.AA)
@@ -656,7 +665,7 @@ def main() -> None:
         assert authority_srv.answer[0][0].target.to_text() == "sip.hosted.example.test."
         assert all(answer.answer and answer.flags & dns.flags.AA for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb))
         assert {answer.answer[0].rdtype for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb)} == {dns.rdatatype.CAA, dns.rdatatype.PTR, dns.rdatatype.SRV, dns.rdatatype.HTTPS, dns.rdatatype.SVCB}
-        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 10
+        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 12
         assert authority_soa.answer[0][0].mname.to_text() == "ns1.hosted.example.test."
         assert child_referral.rcode() == dns.rcode.NOERROR and not (child_referral.flags & dns.flags.AA) and not child_referral.answer
         assert delegation_ns.rcode() == dns.rcode.NOERROR and not (delegation_ns.flags & dns.flags.AA) and not delegation_ns.answer
@@ -664,6 +673,11 @@ def main() -> None:
         assert next(iter(child_referral.authority[0])).target.to_text() == "ns1.child.hosted.example.test.", child_referral.to_text()
         assert child_referral.additional[0].rdtype == dns.rdatatype.A
         assert child_referral.additional[0][0].address == "192.0.2.53"
+        assert wildcard_answer.answer[0][0].address == "198.51.100.99" and wildcard_answer.answer[0].name.to_text() == "foo.wild.hosted.example.test."
+        assert wildcard_nodata.rcode() == dns.rcode.NOERROR and not wildcard_nodata.answer and wildcard_nodata.authority[0].rdtype == dns.rdatatype.SOA
+        assert wildcard_exact.answer[0][0].address == "198.51.100.100"
+        assert wildcard_empty.rcode() == dns.rcode.NOERROR and not wildcard_empty.answer and wildcard_empty.authority[0].rdtype == dns.rdatatype.SOA
+        assert wildcard_deep_miss.rcode() == dns.rcode.NXDOMAIN
         large_txt_value = " ".join('"' + ("x" * 250) + '"' for _ in range(16))
         for index in range(20):
             status, added_record = _api(base, f"/api/zones/{zone_id}/records", {"owner": f"transfer-{index}", "type": "TXT", "value": large_txt_value, "ttl": 60})
@@ -973,6 +987,8 @@ def main() -> None:
             "authoritative_zone_a_aaaa_soa": True,
             "authoritative_zone_axfr_acl": True,
             "authoritative_zone_tsig_multiframe_axfr_ixfr": True,
+            "authoritative_subzone_referrals_and_glue": True,
+            "authoritative_wildcard_and_empty_nonterminal": True,
             "authoritative_cname_and_negative_answers": True,
             "authoritative_caa_ptr_srv_svcb_https": True,
             "client_policy_overrides_zone_data": True,
@@ -996,6 +1012,7 @@ def main() -> None:
             "recursion_acl_refuses_public_clients": True,
             "recursion_acl_preserves_public_authoritative_answers": True,
             "doh_get_post_and_forwarded_client_acl": True,
+            "upstream_connectivity_test_is_authenticated_and_read_only": True,
             "upstream_dns_over_tls_uses_verified_hostname": True,
             "upstream_dns_over_https_uses_verified_endpoint_and_cache": True,
             "upstream_positive_cache_serves_hits": True,

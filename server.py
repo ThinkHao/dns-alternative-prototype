@@ -831,7 +831,10 @@ def normalize_zone_record(payload: dict, zone_name: str) -> dict:
             owner_text += "." + zone_name
         labels = owner_text.split(".")
         valid_label = re.compile(r"^(?:[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?|_[a-z0-9_-]{0,62})$")
-        if len(owner_text) > 253 or any(not valid_label.fullmatch(label) for label in labels):
+        if len(owner_text) > 253 or any(
+            not (label == "*" and index == 0) and not valid_label.fullmatch(label)
+            for index, label in enumerate(labels)
+        ):
             raise ValueError("记录名称必须是有效的 DNS 名称或区域内相对名称。")
         if owner_text != zone_name and not owner_text.endswith("." + zone_name):
             raise ValueError("记录名称必须位于当前区域内。")
