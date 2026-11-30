@@ -222,19 +222,14 @@
       </section>
 
       <section class="page hidden" data-view="zones">
-        <div class="page-head"><div><h1>权威域名</h1><p class="lead">区域与记录集中管理 · 导入和发布流程待接入 DNS 引擎</p></div><div class="head-right"><button class="btn" onclick="toast('原型阶段：区域导入尚未连接')">导入区域</button><button class="btn btn-primary" onclick="toast('原型阶段：新增区域流程待接入')">＋ 新建区域</button></div></div>
-        <div class="section"><div class="section-head"><h2>区域列表</h2><span class="section-meta">示例区域 · 82 个</span></div><div class="section-body table-wrap content-table"><table><thead><tr><th>域名</th><th>类型</th><th>记录数</th><th>主节点</th><th>同步状态</th><th>最近更新</th></tr></thead><tbody>
-          <tr><td class="name">campus.example.edu.cn</td><td>主区域</td><td>148</td><td>auth-01</td><td><span class="status">已同步</span></td><td>今天 10:42</td></tr>
-          <tr><td class="name">library.example.edu.cn</td><td>主区域</td><td>62</td><td>auth-01</td><td><span class="status">已同步</span></td><td>今天 09:18</td></tr>
-          <tr><td class="name">research.example.edu.cn</td><td>次区域</td><td>93</td><td>auth-02</td><td><span class="status warn">同步延迟</span></td><td>今天 08:54</td></tr>
-          <tr><td class="name">in-addr.arpa</td><td>主区域</td><td>1,204</td><td>auth-01</td><td><span class="status">已同步</span></td><td>昨天 21:05</td></tr>
-        </tbody></table></div></div>
-        <div class="demo-strip"><strong>范围说明</strong><span>本原型展示区域目录；SOA、DNSSEC、AXFR/IXFR 等行为须在引擎选型后验证。</span></div>
+        <div class="page-head"><div><h1>权威域名</h1><p class="lead">管理本机权威区域与记录；未被客户端策略覆盖的查询由本机直接权威应答</p></div><div class="head-right"><button class="btn" onclick="openZoneImportModal()">导入 BIND 区域文件</button><button class="btn btn-primary" onclick="openZoneModal()">＋ 新建区域</button></div></div>
+        <div class="section"><div class="section-head"><h2>本机区域 <span class="section-meta" id="zoneTotal"></span></h2></div><div class="section-body table-wrap content-table"><table><thead><tr><th>域名</th><th>记录数</th><th>SOA serial</th><th>状态</th><th>最近更新</th><th></th></tr></thead><tbody id="zoneTable"></tbody></table></div></div>
+        <div class="demo-strip"><strong>当前范围</strong><span>支持 A、AAAA、CNAME、MX、NS、TXT 记录；SOA 由服务生成，记录变更自动递增 serial。未实现 DNSSEC、区域传送（AXFR/IXFR）和父区注册商委派配置。</span></div>
       </section>
 
       <section class="page hidden" data-view="upstreams">
         <div class="page-head"><div><h1>上游组</h1><p class="lead">配置 DNS 转发目标，并选择未命中策略时的默认组</p></div><div class="head-right"><button class="btn btn-primary" onclick="openUpstreamModal()">＋ 新建上游组</button></div></div>
-        <div class="section"><div class="section-head"><h2>DNS 上游清单 <span class="section-meta" id="upstreamTotal"></span></h2><span class="section-meta">最多 8 个 IPv4 地址 / 组</span></div><div class="section-body table-wrap content-table"><table><thead><tr><th>组名</th><th>服务器地址</th><th>默认回退</th><th></th></tr></thead><tbody id="upstreamTable"></tbody></table></div></div>
+        <div class="section"><div class="section-head"><h2>DNS 上游清单 <span class="section-meta" id="upstreamTotal"></span></h2><span class="section-meta">最多 8 个 IPv4/IPv6 地址 / 组</span></div><div class="section-body table-wrap content-table"><table><thead><tr><th>组名</th><th>服务器地址</th><th>默认回退</th><th></th></tr></thead><tbody id="upstreamTable"></tbody></table></div></div>
         <div class="demo-strip"><strong>当前运行时</strong><span id="dnsEndpointNote">只监听本机回环地址；没有预置公共上游，避免未经配置的外发查询。</span></div>
       </section>
 
@@ -265,7 +260,7 @@
         <div class="form-grid">
           <div class="field full"><label for="pName">策略名称</label><input id="pName" name="name" required maxlength="48" placeholder="例如：教学平台移动出口"></div>
           <div class="field"><label for="pDomain">域名后缀</label><input id="pDomain" name="domain" required placeholder="learn.example.edu.cn"></div>
-          <div class="field"><label for="pNetwork">客户端网段</label><input id="pNetwork" name="network" required placeholder="10.20.0.0/16"></div>
+          <div class="field"><label for="pNetwork">客户端网段（IPv4 / IPv6）</label><input id="pNetwork" name="network" required placeholder="10.20.0.0/16 或 fd00::/64"></div>
           <div class="field"><label for="pLine">出口线路</label><select id="pLine" name="line"><option>教育网</option><option>中国电信</option><option>中国联通</option><option>中国移动</option><option>备用线路</option><option>内网</option></select></div>
           <div class="field"><label for="pAction">解析动作</label><select id="pAction" name="action_type"><option value="answer">返回固定 A 记录</option><option value="forward">转发到上游组</option></select></div>
           <div class="field"><label id="targetLabel" for="pTarget">A 记录返回地址（IPv4）</label><input id="pTarget" name="target" required placeholder="10.20.8.15"></div>
@@ -281,15 +276,61 @@
 
   <dialog id="upstreamModal">
     <form id="upstreamForm">
-      <div class="modal-head"><div><h3 id="upstreamModalTitle">新建上游组</h3><p>仅接受 IPv4 地址，可写端口；省略端口时默认 53</p></div><button class="close" type="button" onclick="closeUpstreamModal()" aria-label="关闭">×</button></div>
+      <div class="modal-head"><div><h3 id="upstreamModalTitle">新建上游组</h3><p>接受 IPv4/IPv6 地址；IPv6 自定义端口写作 [2001:db8::53]:5353</p></div><button class="close" type="button" onclick="closeUpstreamModal()" aria-label="关闭">×</button></div>
       <div class="modal-body">
         <div class="form-grid">
           <div class="field full"><label for="uName">上游组名称</label><input id="uName" name="name" required maxlength="64" placeholder="例如：campus-upstream"></div>
-          <div class="field full"><label for="uServers">DNS 服务器（每行一个）</label><textarea id="uServers" name="servers" required placeholder="127.0.0.1:15353"></textarea></div>
+          <div class="field full"><label for="uServers">DNS 服务器（每行一个）</label><textarea id="uServers" name="servers" required placeholder="127.0.0.1:15353&#10;2001:db8::53&#10;[2001:db8::54]:5353"></textarea></div>
           <div class="field full"><label><input id="uDefault" name="is_default" type="checkbox"> 设为未命中时的默认回退组</label></div>
         </div>
         <div class="form-error" id="upstreamError" role="alert"></div>
         <div class="modal-foot"><button class="btn" type="button" onclick="closeUpstreamModal()">取消</button><button class="btn btn-primary" type="submit">保存上游组</button></div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="zoneModal">
+    <form id="zoneForm">
+      <div class="modal-head"><div><h3>新建权威区域</h3><p>创建后会生成 SOA 和区域顶点 NS 记录</p></div><button class="close" type="button" onclick="document.getElementById('zoneModal').close()" aria-label="关闭">×</button></div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <div class="field full"><label for="zoneName">区域名称</label><input id="zoneName" name="name" required maxlength="253" placeholder="example.test"></div>
+          <div class="field"><label for="zoneMname">SOA 主名称服务器</label><input id="zoneMname" name="mname" placeholder="ns1.example.test."></div>
+          <div class="field"><label for="zoneRname">SOA 负责人名称</label><input id="zoneRname" name="rname" placeholder="hostmaster.example.test."></div>
+        </div>
+        <div class="form-error" id="zoneError" role="alert"></div>
+        <div class="modal-foot"><button class="btn" type="button" onclick="document.getElementById('zoneModal').close()">取消</button><button class="btn btn-primary" type="submit">创建区域</button></div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="zoneImportModal">
+    <form id="zoneImportForm">
+      <div class="modal-head"><div><h3>导入 BIND 区域文件</h3><p>支持 A、AAAA、CNAME、MX、NS、TXT；文件需包含 SOA 和 NS</p></div><button class="close" type="button" onclick="document.getElementById('zoneImportModal').close()" aria-label="关闭">×</button></div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <div class="field full"><label for="zoneImportName">区域名称</label><input id="zoneImportName" name="name" required maxlength="253" placeholder="example.test"></div>
+          <div class="field full"><label for="zoneImportFile">区域文件</label><input id="zoneImportFile" name="file" type="file" accept=".zone,.txt,text/plain" required></div>
+        </div>
+        <div class="form-error" id="zoneImportError" role="alert"></div>
+        <div class="modal-foot"><button class="btn" type="button" onclick="document.getElementById('zoneImportModal').close()">取消</button><button class="btn btn-primary" type="submit">导入区域</button></div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="recordModal">
+    <form id="recordForm">
+      <div class="modal-head"><div><h3>添加区域记录</h3><p id="recordZoneNote">SOA 由服务生成</p></div><button class="close" type="button" onclick="document.getElementById('recordModal').close()" aria-label="关闭">×</button></div>
+      <div class="modal-body">
+        <input id="recordZoneId" type="hidden">
+        <div class="form-grid">
+          <div class="field"><label for="recordOwner">记录名称</label><input id="recordOwner" name="owner" required placeholder="@ 或 www"></div>
+          <div class="field"><label for="recordType">记录类型</label><select id="recordType" name="type"><option>A</option><option>AAAA</option><option>CNAME</option><option>MX</option><option>NS</option><option>TXT</option></select></div>
+          <div class="field full"><label for="recordValue">记录值</label><input id="recordValue" name="value" required placeholder="192.0.2.10 或 mail.example.test."></div>
+          <div class="field"><label for="recordTtl">TTL（秒）</label><input id="recordTtl" name="ttl" type="number" min="1" max="86400" value="300" required></div>
+        </div>
+        <div class="form-error" id="recordError" role="alert"></div>
+        <div class="modal-foot"><button class="btn" type="button" onclick="document.getElementById('recordModal').close()">取消</button><button class="btn btn-primary" type="submit">保存记录</button></div>
       </div>
     </form>
   </dialog>
@@ -324,6 +365,7 @@
         { name: '访客网络备用解析', match: '172.18.0.0/16', network: '172.18.0.0/16', domain: '*.external', line: '中国移动', action_type:'forward', target: 'guest-upstream', priority: 100, ttl: '180s', status: '待复核' }
       ],
       upstreams: [],
+      zones: [],
       nodes: [
         { name: 'control-01', role: '管理节点', ip: '10.10.1.11', qps: '—', cpu: '12%', mem: '38%', state: '在线' },
         { name: 'recursor-01', role: '递归节点', ip: '10.10.2.21', qps: '46,218', cpu: '31%', mem: '52%', state: '在线' },
@@ -414,8 +456,15 @@
       document.getElementById('policyTotal').textContent = `· ${filtered.length} 条`;
       document.getElementById('policyTable').innerHTML = filtered.length ? filtered.map(p => `<tr><td class="name">${esc(p.name)}</td><td>${esc(p.domain)}<span class="sub">${esc(p.match)}</span></td><td>${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></td><td>${esc(p.priority ?? 100)}</td><td>${esc(p.ttl)}</td><td><span class="status ${p.status === '启用' ? '' : 'warn'}">${esc(p.status)}</span></td><td>${window.apiConnected && p.id ? `<button class="row-action" onclick="openPolicyModal(${p.id})">编辑</button> <button class="row-action" onclick="policyAction(${p.id}, '${p.status === '启用' ? 'disable' : 'enable'}')">${p.status === '启用' ? '停用' : '启用'}</button> <button class="row-action" onclick="policyAction(${p.id}, 'delete')">删除</button>` : '<span class="section-meta">静态样例</span>'}</td></tr>`).join('') : '<tr><td colspan="7" class="empty">没有匹配的策略</td></tr>';
       document.getElementById('upstreamTotal').textContent = `· ${upstreamList.length} 组`;
-      document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(group => `<tr><td class="name">${esc(group.name)}</td><td>${group.servers.map(server => `${esc(server.address)}:${esc(server.port)}`).join('<span class="sub">、</span>')}</td><td>${group.is_default ? '<span class="status">默认</span>' : '<span class="section-meta">—</span>'}</td><td><button class="row-action" onclick="editUpstream('${esc(group.name)}')">编辑</button> <button class="row-action" onclick="deleteUpstream('${esc(group.name)}')">删除</button></td></tr>`).join('') : '<tr><td colspan="4" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
+      document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(group => `<tr><td class="name">${esc(group.name)}</td><td>${group.servers.map(server => `${server.address.includes(':') ? `[${esc(server.address)}]` : esc(server.address)}:${esc(server.port)}`).join('<span class="sub">、</span>')}</td><td>${group.is_default ? '<span class="status">默认</span>' : '<span class="section-meta">—</span>'}</td><td><button class="row-action" onclick="editUpstream('${esc(group.name)}')">编辑</button> <button class="row-action" onclick="deleteUpstream('${esc(group.name)}')">删除</button></td></tr>`).join('') : '<tr><td colspan="4" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
       document.getElementById('upstreamOptions').innerHTML = upstreamList.map(group => `<option value="${esc(group.name)}"></option>`).join('');
+      const zones = state.zones || [];
+      const expandedZones = new Set([...document.querySelectorAll('#zoneTable details[open]')].map(details => details.dataset.zone));
+      document.getElementById('zoneTotal').textContent = `· ${zones.length} 个`;
+      document.getElementById('zoneTable').innerHTML = zones.length ? zones.map(zone => {
+        const records = (zone.records || []).map(record => `<tr><td>${esc(record.owner_label)}</td><td>${esc(record.type)}</td><td class="name">${esc(record.value)}</td><td>${esc(record.ttl)}s</td><td><button class="row-action" onclick="deleteZoneRecord(${zone.id}, ${record.id})">删除</button></td></tr>`).join('');
+        return `<tr><td class="name">${esc(zone.name)}<span class="sub">SOA ${esc(zone.mname)}</span></td><td>${esc(zone.record_count)}</td><td>${esc(zone.serial)}</td><td><span class="status ${zone.status === '启用' ? '' : 'warn'}">${esc(zone.status)}</span></td><td>${esc(shortLogTime(zone.updated_at))}</td><td>${window.apiConnected ? `<button class="row-action" onclick="exportZone(${zone.id})">导出</button> <button class="row-action" onclick="openRecordModal(${zone.id})">添加记录</button> <button class="row-action" onclick="zoneAction(${zone.id}, '${zone.status === '启用' ? 'disable' : 'enable'}')">${zone.status === '启用' ? '停用' : '启用'}</button> <button class="row-action" onclick="zoneAction(${zone.id}, 'delete')">删除区域</button>` : ''}</td></tr><tr><td colspan="6"><details data-zone="${zone.id}" ${expandedZones.has(String(zone.id)) ? 'open' : ''}><summary>查看记录（${zone.record_count}）</summary><table><thead><tr><th>名称</th><th>类型</th><th>记录值</th><th>TTL</th><th></th></tr></thead><tbody>${records}</tbody></table></details></td></tr>`;
+      }).join('') : '<tr><td colspan="6" class="empty">暂无权威区域；连接本机 API 后可创建区域</td></tr>';
       if (runtime?.endpoint) document.getElementById('dnsEndpointNote').textContent = `本机 DNS 入口 ${runtime.endpoint}（UDP/TCP）；默认上游组需由你配置。`;
       const logs = filteredQueryLogs();
       document.getElementById('logTable').innerHTML = logs.length ? logs.map(row => `<tr>${row.map((cell, i) => `<td class="${i === 2 ? 'name' : ''}">${esc(cell)}</td>`).join('')}</tr>`).join('') : '<tr><td colspan="7" class="empty">没有匹配的日志</td></tr>';
@@ -463,7 +512,7 @@
       document.getElementById('uName').readOnly = Boolean(group);
       if (group) {
         document.getElementById('uName').value = group.name;
-        document.getElementById('uServers').value = group.servers.map(server => `${server.address}:${server.port}`).join('\n');
+        document.getElementById('uServers').value = group.servers.map(server => server.address.includes(':') ? (server.port === 53 ? server.address : `[${server.address}]:${server.port}`) : `${server.address}:${server.port}`).join('\n');
         document.getElementById('uDefault').checked = group.is_default;
       }
       document.getElementById('upstreamModal').showModal();
@@ -473,6 +522,7 @@
     function applyServerState(serverState) {
       state.policies = serverState.policies;
       state.upstreams = serverState.upstreams || [];
+      state.zones = serverState.zones || [];
       state.logs = serverState.logs || [];
       state.events = serverState.events || [];
       state.revisions = serverState.revisions || [];
@@ -531,6 +581,58 @@
         toast('上游组已删除');
       } catch (error) { toast(error.message); }
     }
+    function openZoneModal() {
+      document.getElementById('zoneForm').reset();
+      document.getElementById('zoneError').textContent = '';
+      document.getElementById('zoneModal').showModal();
+    }
+    function openZoneImportModal() {
+      document.getElementById('zoneImportForm').reset();
+      document.getElementById('zoneImportError').textContent = '';
+      document.getElementById('zoneImportModal').showModal();
+    }
+    function openRecordModal(zoneId) {
+      const zone = state.zones.find(item => item.id === zoneId);
+      if (!zone) return;
+      document.getElementById('recordForm').reset();
+      document.getElementById('recordZoneId').value = zoneId;
+      document.getElementById('recordZoneNote').textContent = `${zone.name} · SOA 由服务生成`;
+      document.getElementById('recordError').textContent = '';
+      document.getElementById('recordModal').showModal();
+    }
+    async function zoneAction(id, action) {
+      if (!window.apiConnected) { toast('请启动本机 API 后管理权威区域'); return; }
+      if (action === 'delete' && !window.confirm('删除该区域及其全部记录？')) return;
+      try {
+        const response = await fetch(`/api/zones/${id}/${action}`, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '区域操作失败');
+        applyServerState(result.state);
+        toast(action === 'delete' ? '区域已删除' : action === 'enable' ? '区域已启用' : '区域已停用');
+      } catch (error) { toast(error.message); }
+    }
+    async function exportZone(id) {
+      if (!window.apiConnected) { toast('请启动本机 API 后导出区域'); return; }
+      try {
+        const response = await fetch(`/api/zones/${id}/export`, {cache:'no-store'});
+        if (!response.ok) throw new Error('区域导出失败');
+        const zone = state.zones.find(item => item.id === id);
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a'); link.href = url; link.download = `${zone?.name || 'zone'}.zone`; link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+        toast('BIND 区域文件已导出');
+      } catch (error) { toast(error.message); }
+    }
+    async function deleteZoneRecord(zoneId, recordId) {
+      if (!window.apiConnected || !window.confirm('删除这条区域记录？')) return;
+      try {
+        const response = await fetch(`/api/zones/${zoneId}/records/${recordId}/delete`, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '记录删除失败');
+        applyServerState(result.state);
+        toast('区域记录已删除，SOA serial 已更新');
+      } catch (error) { toast(error.message); }
+    }
     async function exportConfig() {
       if (!window.apiConnected) { toast('请启动本机 API 后导出配置'); return; }
       try {
@@ -548,14 +650,14 @@
       input.value = '';
       if (!file || !window.apiConnected) return;
       if (file.size > 1024 * 1024) { toast('备份文件超过 1 MB'); return; }
-      if (!window.confirm('导入会替换当前策略和上游组，并自动创建回滚快照。继续？')) return;
+      if (!window.confirm('导入会替换当前策略、上游组和权威区域，并自动创建回滚快照。继续？')) return;
       try {
         const config = JSON.parse(await file.text());
         const response = await fetch('/api/config/import', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({config})});
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || '配置导入失败');
         applyServerState(result.state);
-        toast(`已导入 ${result.imported_policies} 条策略和 ${result.imported_upstreams} 个上游组`);
+        toast(`已导入 ${result.imported_policies} 条策略、${result.imported_upstreams} 个上游组和 ${result.imported_zones} 个区域`);
       } catch (error) { toast(error instanceof SyntaxError ? '备份文件不是有效 JSON' : error.message); }
     }
     async function rollbackConfig() {
@@ -640,7 +742,11 @@
       event.preventDefault();
       const form = new FormData(event.currentTarget), error = document.getElementById('upstreamError');
       if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后保存上游组。'; return; }
-      const servers = String(form.get('servers')).split(/[\s,;]+/).filter(Boolean);
+      const servers = String(form.get('servers')).split(/[\s,;]+/).filter(Boolean).map(value => {
+        const ipv6 = value.match(/^\[([^\]]+)\](?::(\d+))?$/);
+        if (ipv6) return {address:ipv6[1],port:Number(ipv6[2] || 53)};
+        return (value.match(/:/g) || []).length > 1 ? {address:value,port:53} : value;
+      });
       try {
         const response = await fetch('/api/upstreams', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name:String(form.get('name')).trim(),servers,is_default:document.getElementById('uDefault').checked})});
         const result = await response.json();
@@ -648,6 +754,49 @@
         applyServerState(result.state);
         closeUpstreamModal();
         toast('上游组已保存');
+      } catch (saveError) { error.textContent = saveError.message; }
+    });
+    document.getElementById('zoneForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      const error = document.getElementById('zoneError');
+      if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后创建区域。'; return; }
+      try {
+        const form = new FormData(event.currentTarget);
+        const response = await fetch('/api/zones', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name:String(form.get('name')).trim(),mname:String(form.get('mname')).trim(),rname:String(form.get('rname')).trim()})});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '区域创建失败');
+        applyServerState(result.state);
+        document.getElementById('zoneModal').close();
+        toast('权威区域已创建；请添加业务记录并确认 NS 委派');
+      } catch (saveError) { error.textContent = saveError.message; }
+    });
+    document.getElementById('zoneImportForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      const form = new FormData(event.currentTarget), error = document.getElementById('zoneImportError');
+      const file = form.get('file');
+      if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后导入区域。'; return; }
+      if (!file || file.size > 1024 * 1024) { error.textContent = '请选择不超过 1 MB 的区域文件。'; return; }
+      try {
+        const response = await fetch('/api/zones/import', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name:String(form.get('name')).trim(),zone_file:(await file.text()).replace(/^\uFEFF/, '')})});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '区域导入失败');
+        applyServerState(result.state);
+        document.getElementById('zoneImportModal').close();
+        toast('BIND 区域文件已导入，SOA serial 保持原值');
+      } catch (saveError) { error.textContent = saveError.message; }
+    });
+    document.getElementById('recordForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      const form = new FormData(event.currentTarget), error = document.getElementById('recordError');
+      const zoneId = Number(document.getElementById('recordZoneId').value);
+      if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后管理区域记录。'; return; }
+      try {
+        const response = await fetch(`/api/zones/${zoneId}/records`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({owner:String(form.get('owner')).trim(),type:String(form.get('type')),value:String(form.get('value')).trim(),ttl:Number(form.get('ttl'))})});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '记录保存失败');
+        applyServerState(result.state);
+        document.getElementById('recordModal').close();
+        toast('区域记录已保存，SOA serial 已递增');
       } catch (saveError) { error.textContent = saveError.message; }
     });
     document.getElementById('policyForm').addEventListener('submit', async event => {
@@ -659,12 +808,30 @@
       const ttl = Number(form.get('ttl')), priority = Number(form.get('priority'));
       const error = document.getElementById('formError');
       const isIPv4 = value => value.split('.').length === 4 && value.split('.').every(part => /^\d{1,3}$/.test(part) && Number(part) >= 0 && Number(part) <= 255);
+      const isIPv6 = value => {
+        if (!value.includes(':') || value.includes('%') || value.includes(':::')) return false;
+        if (value.includes('.')) {
+          const separator = value.lastIndexOf(':');
+          const octets = value.slice(separator + 1).split('.').map(Number);
+          if (separator < 0 || !isIPv4(value.slice(separator + 1))) return false;
+          value = `${value.slice(0, separator + 1)}${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`;
+        }
+        if ((value.startsWith(':') && !value.startsWith('::')) || (value.endsWith(':') && !value.endsWith('::'))) return false;
+        const halves = value.split('::');
+        if (halves.length > 2) return false;
+        const groups = value.split(':').filter(Boolean);
+        if (groups.some(group => !/^[0-9a-fA-F]{1,4}$/.test(group))) return false;
+        return halves.length === 2 ? groups.length < 8 : groups.length === 8;
+      };
       let asciiDomain = '';
       try { asciiDomain = new URL(`http://${domain.replace(/^\*\./, '')}`).hostname.toLowerCase(); }
       catch (_) { error.textContent = '域名格式不正确，请填写完整域名或通配后缀。'; return; }
       if (!/^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(asciiDomain)) { error.textContent = '域名格式不正确，请填写完整域名或通配后缀。'; return; }
-      const [networkAddress, prefix] = network.split('/');
-      if (!isIPv4(networkAddress) || !/^\d{1,2}$/.test(prefix || '') || Number(prefix) > 32) { error.textContent = '网段请使用有效的 IPv4 CIDR 格式，例如 10.20.0.0/16。'; return; }
+      const networkParts = network.split('/');
+      const networkAddress = networkParts[0], prefix = networkParts[1];
+      const ipv4Network = isIPv4(networkAddress), ipv6Network = isIPv6(networkAddress);
+      const prefixLimit = ipv6Network ? 128 : 32;
+      if (networkParts.length !== 2 || (!ipv4Network && !ipv6Network) || !/^\d{1,3}$/.test(prefix || '') || Number(prefix) > prefixLimit) { error.textContent = '网段请使用有效的 IPv4 或 IPv6 CIDR，例如 10.20.0.0/16 或 fd00::/64。'; return; }
       if (action_type === 'answer' && !isIPv4(target)) { error.textContent = 'A 记录返回地址请填写有效的 IPv4 地址。'; return; }
       if (action_type === 'forward' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(target)) { error.textContent = '上游组名称只能包含字母、数字、点、下划线和连字符。'; return; }
       if (!Number.isInteger(priority) || priority < 0 || priority > 10000) { error.textContent = '优先级必须为 0 至 10000 的整数。'; return; }

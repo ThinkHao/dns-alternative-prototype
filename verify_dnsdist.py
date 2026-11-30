@@ -91,6 +91,15 @@ def _artifact() -> dict:
                 "decision": {"type": "forward_group", "group": "smoke-pool"},
                 "ttl_seconds": 60,
             },
+            {
+                "id": 3,
+                "name": "engine-smoke-ipv6-cidr",
+                "status": "启用",
+                "priority": 80,
+                "match": {"client_cidr": "::1/128", "domain": "ipv6.test", "domain_mode": "exact"},
+                "decision": {"type": "return_a", "address": "192.0.2.56"},
+                "ttl_seconds": 60,
+            },
         ],
     }
 

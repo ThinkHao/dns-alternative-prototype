@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import socket
 import socketserver
 import sqlite3
 import struct
@@ -17,10 +18,14 @@ from typing import Iterator
 import dns.exception
 import dns.flags
 import dns.message
+import dns.name
 import dns.opcode
 import dns.query
+import dns.rdata
+import dns.rdataclass
 import dns.rcode
 import dns.rdatatype
+import dns.rrset
 import dns.rrset
 
 
@@ -32,12 +37,23 @@ def now_text() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-class _UDPServer(socketserver.ThreadingUDPServer):
+class _AddressFamilyMixin:
+    def __init__(self, server_address, RequestHandlerClass):
+        self.address_family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
+        super().__init__(server_address, RequestHandlerClass)
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6 and self.server_address[0] == "::":
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
+class _UDPServer(_AddressFamilyMixin, socketserver.ThreadingUDPServer):
     daemon_threads = True
     allow_reuse_address = False
 
 
-class _TCPServer(socketserver.ThreadingTCPServer):
+class _TCPServer(_AddressFamilyMixin, socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = False
 
@@ -107,11 +123,12 @@ class DnsRuntime:
             thread.join(timeout=2)
 
     def info(self) -> dict:
+        display_host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
         return {
             "running": len(self.threads) == 2 and all(thread.is_alive() for thread in self.threads),
             "host": self.host,
             "port": self.port,
-            "endpoint": f"{self.host}:{self.port}",
+            "endpoint": f"{display_host}:{self.port}",
             "transports": ["udp", "tcp"],
             "query_count": self._query_count,
         }
@@ -131,9 +148,12 @@ class DnsRuntime:
 
     def _matching_policies(self, client_ip: str, qname: str, qtype: str) -> list[dict]:
         try:
-            client = ipaddress.IPv4Address(client_ip)
+            client = ipaddress.ip_address(client_ip.split("%", 1)[0])
         except ipaddress.AddressValueError:
             return []
+        client_addresses = [client]
+        if isinstance(client, ipaddress.IPv6Address) and client.ipv4_mapped:
+            client_addresses.append(client.ipv4_mapped)
         qname = qname.rstrip(".").encode("idna").decode("ascii").lower()
         candidates = []
         with self._connect() as db:
@@ -143,7 +163,7 @@ class DnsRuntime:
                 network = ipaddress.ip_network(row["network"], strict=False)
             except ValueError:
                 continue
-            if not isinstance(network, ipaddress.IPv4Network) or client not in network:
+            if not any(address.version == network.version and address in network for address in client_addresses):
                 continue
             domain = row["domain"].rstrip(".").lower()
             suffix_policy = domain.startswith("*.")
@@ -156,6 +176,56 @@ class DnsRuntime:
             candidates.append({**dict(row), "prefix": network.prefixlen, "exact": not suffix_policy, "domain_length": len(root)})
         candidates.sort(key=lambda row: (-row["priority"], -row["prefix"], -int(row["exact"]), -row["domain_length"], row["id"]))
         return candidates
+
+    def _matching_zone(self, qname: str) -> dict | None:
+        normalized = qname.rstrip(".").lower()
+        with self._connect() as db:
+            zones = [dict(row) for row in db.execute("SELECT * FROM zones WHERE status='启用'")]
+            matches = [zone for zone in zones if normalized == zone["name"] or normalized.endswith("." + zone["name"])]
+            if not matches:
+                return None
+            zone = max(matches, key=lambda item: len(item["name"].split(".")))
+            zone["records"] = [dict(row) for row in db.execute("SELECT * FROM zone_records WHERE zone_id=?", (zone["id"],))]
+        return zone
+
+    def _authoritative_answer(self, query: dns.message.Message, qname: str, qtype: str, client_ip: str, started: float) -> bytes | None:
+        zone = self._matching_zone(qname)
+        if zone is None:
+            return None
+        response = dns.message.make_response(query, recursion_available=False)
+        response.flags |= dns.flags.AA
+        owner = qname.rstrip(".").lower() + "."
+        origin = zone["name"] + "."
+        rcode = dns.rcode.NOERROR
+        if query.question[0].rdclass != dns.rdataclass.IN:
+            response.set_rcode(dns.rcode.REFUSED)
+            rcode = dns.rcode.REFUSED
+        elif qtype == "SOA" and owner == origin:
+            soa = f"{zone['mname']} {zone['rname']} {zone['serial']} 3600 600 1209600 {zone['default_ttl']}"
+            response.answer.append(dns.rrset.from_text(origin, zone["default_ttl"], "IN", "SOA", soa))
+        else:
+            owner_records = [record for record in zone["records"] if record["owner"].lower() == owner]
+            if qtype == "ANY":
+                selected = owner_records
+            else:
+                selected = [record for record in owner_records if record["type"] == qtype]
+                if not selected and qtype != "CNAME":
+                    selected = [record for record in owner_records if record["type"] == "CNAME"]
+            if selected:
+                grouped: dict[tuple[str, int], list[str]] = {}
+                for record in selected:
+                    grouped.setdefault((record["type"], record["ttl"]), []).append(record["value"])
+                for (record_type, ttl), values in grouped.items():
+                    response.answer.append(dns.rrset.from_text(owner, ttl, "IN", record_type, *values))
+            else:
+                owner_exists = owner == origin or bool(owner_records)
+                if not owner_exists:
+                    response.set_rcode(dns.rcode.NXDOMAIN)
+                    rcode = dns.rcode.NXDOMAIN
+                soa = f"{zone['mname']} {zone['rname']} {zone['serial']} 3600 600 1209600 {zone['default_ttl']}"
+                response.authority.append(dns.rrset.from_text(origin, zone["default_ttl"], "IN", "SOA", soa))
+        self._log(client_ip, qname, qtype, "权威响应", zone["name"], dns.rcode.to_text(rcode), (time.monotonic() - started) * 1000)
+        return response.to_wire()
 
     def _get_group(self, name: str | None = None) -> dict | None:
         with self._connect() as db:
@@ -205,6 +275,10 @@ class DnsRuntime:
             qname = question.name.to_text().rstrip(".")
             qtype = dns.rdatatype.to_text(question.rdtype)
             policy = next(iter(self._matching_policies(client_ip, qname, qtype)), None)
+            if policy is None:
+                authoritative = self._authoritative_answer(query, qname, qtype, client_ip, started)
+                if authoritative is not None:
+                    return authoritative
             if policy and policy["action_type"] == "answer":
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
                 response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "A", policy["target"]))

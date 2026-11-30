@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import socketserver
 import struct
 import sys
@@ -35,6 +36,12 @@ class _MockUDPHandler(socketserver.BaseRequestHandler):
 
 
 class _UDPServer(socketserver.ThreadingUDPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+class _IPv6UDPServer(socketserver.ThreadingUDPServer):
+    address_family = socket.AF_INET6
     daemon_threads = True
     allow_reuse_address = False
 
@@ -88,9 +95,14 @@ def main() -> None:
     mock_udp = _UDPServer(("127.0.0.1", 0), _MockUDPHandler)
     mock_port = mock_udp.server_address[1]
     threading.Thread(target=mock_udp.serve_forever, daemon=True).start()
+    mock_ipv6 = _IPv6UDPServer(("::1", 0), _MockUDPHandler)
+    mock_ipv6_port = mock_ipv6.server_address[1]
+    threading.Thread(target=mock_ipv6.serve_forever, daemon=True).start()
 
     runtime = DnsRuntime(server.DB_PATH, port=0, timeout=1)
     runtime.start()
+    ipv6_runtime = None
+    dualstack_runtime = None
     server.RUNTIME = runtime
     http = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     server.PORT = int(http.server_address[1])
@@ -110,11 +122,105 @@ def main() -> None:
 
         status, _ = _api(base, "/api/upstreams", {"name": "lab-upstream", "servers": [{"address": "127.0.0.1", "port": mock_port}], "is_default": True})
         assert status == 201
+        status, _ = _api(base, "/api/upstreams", {"name": "ipv6-upstream", "servers": [f"[::1]:{mock_ipv6_port}"]})
+        assert status == 201
 
         status, created = _api(base, "/api/policies", {"name": "固定回答验证", "domain": "fixed.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.42", "priority": 500, "ttl": 45})
         assert status == 201
         fixed_id = created["policy"]["id"]
         status, _ = _api(base, f"/api/policies/{fixed_id}/enable", {})
+        assert status == 200
+        assert runtime._matching_policies("::ffff:127.0.0.1", "fixed.example.test", "A")[0]["id"] == fixed_id
+        status, mapped_policy = _api(base, "/api/policies", {"name": "映射地址匹配验证", "domain": "mapped.example.test", "network": "::ffff:7f00:1/128", "line": "内网", "action_type": "answer", "target": "198.51.100.47", "priority": 520, "ttl": 30})
+        assert status == 201 and mapped_policy["policy"]["network"] == "::ffff:127.0.0.1/128"
+        mapped_id = mapped_policy["policy"]["id"]
+        status, _ = _api(base, f"/api/policies/{mapped_id}/enable", {})
+        assert status == 200
+        assert runtime._matching_policies("::ffff:127.0.0.1", "mapped.example.test", "A")[0]["id"] == mapped_id
+
+        status, created = _api(base, "/api/policies", {"name": "IPv6 客户端验证", "domain": "v6.example.test", "network": "::1/128", "line": "内网", "action_type": "answer", "target": "198.51.100.46", "priority": 550, "ttl": 35})
+        assert status == 201 and created["policy"]["network"] == "::1/128"
+        ipv6_policy_id = created["policy"]["id"]
+        status, _ = _api(base, f"/api/policies/{ipv6_policy_id}/enable", {})
+        assert status == 200
+        ipv6_runtime = DnsRuntime(server.DB_PATH, host="::1", port=0, timeout=1)
+        ipv6_runtime.start()
+        dualstack_runtime = DnsRuntime(server.DB_PATH, host="::", port=0, timeout=1)
+        dualstack_runtime.start()
+        ipv6_answer_udp = dns.query.udp(dns.message.make_query("v6.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
+        ipv6_answer_tcp = dns.query.tcp(dns.message.make_query("v6.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
+        dualstack_answer = dns.query.udp(dns.message.make_query("fixed.example.test", "A"), "127.0.0.1", port=dualstack_runtime.port, timeout=2)
+        assert ipv6_answer_udp.answer[0][0].address == "198.51.100.46"
+        assert ipv6_answer_tcp.answer[0][0].address == "198.51.100.46"
+        assert dualstack_answer.answer[0][0].address == "192.0.2.42"
+        assert ipv6_runtime.info()["endpoint"].startswith("[::1]:")
+        status, created = _api(base, "/api/policies", {"name": "IPv6 上游转发验证", "domain": "v6route.example.test", "network": "::1/128", "line": "内网", "action_type": "forward", "target": "ipv6-upstream", "priority": 450, "ttl": 30})
+        assert status == 201
+        ipv6_forward_id = created["policy"]["id"]
+        status, _ = _api(base, f"/api/policies/{ipv6_forward_id}/enable", {})
+        assert status == 200
+        ipv6_forward_udp = dns.query.udp(dns.message.make_query("v6route.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
+        ipv6_forward_tcp = dns.query.tcp(dns.message.make_query("v6route.example.test", "AAAA"), "::1", port=ipv6_runtime.port, timeout=2)
+        assert ipv6_forward_udp.answer[0][0].address == "203.0.113.8"
+        assert ipv6_forward_tcp.answer[0][0].address == "2001:db8::8"
+
+        status, created_zone = _api(base, "/api/zones", {"name": "hosted.example.test", "mname": "ns1.hosted.example.test.", "rname": "dns-admin.hosted.example.test."})
+        assert status == 201
+        zone = next(item for item in created_zone["state"]["zones"] if item["name"] == "hosted.example.test")
+        zone_id, initial_serial = zone["id"], zone["serial"]
+        assert zone["mname"] == "ns1.hosted.example.test." and zone["rname"] == "dns-admin.hosted.example.test."
+        assert any(record["owner_label"] == "@" and record["type"] == "NS" for record in zone["records"])
+        apex_ns = next(record for record in zone["records"] if record["owner_label"] == "@" and record["type"] == "NS")
+        assert apex_ns["value"] == zone["mname"]
+        status, _ = _api(base, f"/api/zones/{zone_id}/records/{apex_ns['id']}/delete", {})
+        assert status == 400
+        bind_zone = "$ORIGIN import.example.test.\n$TTL 60\n@ IN SOA ns1.import.example.test. hostmaster.import.example.test. 42 3600 600 1209600 30\n@ IN NS ns1.import.example.test.\nns1 IN A 192.0.2.53\nwww IN A 192.0.2.54\n"
+        status, imported_zone = _api(base, "/api/zones/import", {"name": "import.example.test", "zone_file": bind_zone})
+        assert status == 201
+        imported_zone_state = next(item for item in imported_zone["state"]["zones"] if item["name"] == "import.example.test")
+        imported_zone_id = imported_zone_state["id"]
+        assert imported_zone_state["serial"] == 42 and imported_zone_state["mname"] == "ns1.import.example.test."
+        imported_answer = dns.query.udp(dns.message.make_query("www.import.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert imported_answer.answer[0][0].address == "192.0.2.54" and imported_answer.flags & dns.flags.AA
+        with urllib.request.urlopen(base + f"/api/zones/{imported_zone_id}/export", timeout=3) as response:
+            exported_zone_text = response.read().decode("utf-8")
+            assert response.status == 200 and response.headers.get_content_type() == "text/plain"
+        roundtrip_zone = server.normalize_zone_file("import.example.test", exported_zone_text)
+        assert roundtrip_zone["serial"] == 42 and any(record["owner"] == "www.import.example.test." and record["value"] == "192.0.2.54" for record in roundtrip_zone["records"])
+        status, added_record = _api(base, f"/api/zones/{zone_id}/records", {"owner": "www", "type": "A", "value": "192.0.2.80", "ttl": 120})
+        assert status == 201
+        zone = next(item for item in added_record["state"]["zones"] if item["id"] == zone_id)
+        assert zone["serial"] == initial_serial + 1
+        status, added_aaaa = _api(base, f"/api/zones/{zone_id}/records", {"owner": "www", "type": "AAAA", "value": "2001:db8::80", "ttl": 120})
+        assert status == 201
+        status, added_alias = _api(base, f"/api/zones/{zone_id}/records", {"owner": "alias", "type": "CNAME", "value": "www", "ttl": 90})
+        assert status == 201
+        status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": "alias", "type": "A", "value": "192.0.2.81", "ttl": 120})
+        assert status == 400
+        status, zone_override = _api(base, "/api/policies", {"name": "权威区域客户端覆盖验证", "domain": "www.hosted.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "198.51.100.80", "priority": 700, "ttl": 60})
+        assert status == 201
+        status, _ = _api(base, f"/api/policies/{zone_override['policy']['id']}/enable", {})
+        assert status == 200
+        authority_a = dns.query.udp(dns.message.make_query("www.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        authority_a_v6 = dns.query.udp(dns.message.make_query("www.hosted.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
+        authority_aaaa = dns.query.tcp(dns.message.make_query("www.hosted.example.test", "AAAA"), "127.0.0.1", port=runtime.port, timeout=2)
+        authority_cname = dns.query.udp(dns.message.make_query("alias.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        authority_soa = dns.query.udp(dns.message.make_query("hosted.example.test", "SOA"), "127.0.0.1", port=runtime.port, timeout=2)
+        nxdomain = dns.query.udp(dns.message.make_query("missing.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        nodata = dns.query.udp(dns.message.make_query("www.hosted.example.test", "MX"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert authority_a.answer[0][0].address == "198.51.100.80" and not (authority_a.flags & dns.flags.AA)
+        assert authority_a_v6.answer[0][0].address == "192.0.2.80" and authority_a_v6.flags & dns.flags.AA
+        assert authority_aaaa.answer[0][0].address == "2001:db8::80" and authority_aaaa.flags & dns.flags.AA
+        assert authority_cname.answer[0][0].rdtype == dns.rdatatype.CNAME and authority_cname.flags & dns.flags.AA
+        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 3
+        assert authority_soa.answer[0][0].mname.to_text() == "ns1.hosted.example.test."
+        assert nxdomain.rcode() == dns.rcode.NXDOMAIN and nxdomain.flags & dns.flags.AA and nxdomain.authority[0].rdtype == dns.rdatatype.SOA
+        assert nodata.rcode() == dns.rcode.NOERROR and not nodata.answer and nodata.authority[0].rdtype == dns.rdatatype.SOA
+        status, disabled_zone = _api(base, f"/api/zones/{zone_id}/disable", {})
+        assert status == 200
+        disabled_zone_answer = dns.query.udp(dns.message.make_query("alias.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert disabled_zone_answer.answer[0][0].address == "203.0.113.8" and not (disabled_zone_answer.flags & dns.flags.AA)
+        status, _ = _api(base, f"/api/zones/{zone_id}/enable", {})
         assert status == 200
 
         edited = {"name": "固定回答验证", "domain": "fixed.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.43", "priority": 500, "ttl": 45}
@@ -164,9 +270,19 @@ def main() -> None:
         assert pending_fallback.answer[0][0].address == "203.0.113.8"
 
         status, backup = _api(base, "/api/config/export")
-        assert status == 200 and backup["schema_version"] == "dns-local-config/v1"
+        assert status == 200 and backup["schema_version"] == "dns-local-config/v1" and len(backup["zones"]) == 2
         status, imported = _api(base, "/api/config/import", {"config": backup})
-        assert status == 200 and imported["imported_policies"] == len(backup["policies"])
+        assert status == 200 and imported["imported_policies"] == len(backup["policies"]) and imported["imported_zones"] == 2
+        restored_zone_answer = dns.query.udp(dns.message.make_query("www.hosted.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
+        assert restored_zone_answer.answer[0][0].address == "192.0.2.80" and restored_zone_answer.flags & dns.flags.AA
+        restored_import_answer = dns.query.udp(dns.message.make_query("www.import.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert restored_import_answer.answer[0][0].address == "192.0.2.54" and restored_import_answer.flags & dns.flags.AA
+        restored_zone = next(item for item in imported["state"]["zones"] if item["id"] == zone_id)
+        aaaa_record = next(record for record in restored_zone["records"] if record["owner_label"] == "www" and record["type"] == "AAAA")
+        status, deleted_record = _api(base, f"/api/zones/{zone_id}/records/{aaaa_record['id']}/delete", {})
+        assert status == 200 and next(item for item in deleted_record["state"]["zones"] if item["id"] == zone_id)["serial"] == restored_zone["serial"] + 1
+        deleted_aaaa = dns.query.udp(dns.message.make_query("www.hosted.example.test", "AAAA"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert deleted_aaaa.rcode() == dns.rcode.NOERROR and not deleted_aaaa.answer and deleted_aaaa.flags & dns.flags.AA
         status, _ = _api(base, "/api/config/import", {"config": {"schema_version": "unknown", "policies": [], "upstream_groups": []}})
         assert status == 400
 
@@ -187,10 +303,27 @@ def main() -> None:
 
         status, preview = _api(base, "/api/preview", {})
         assert status == 200 and preview["dnsdist_lab_preview"]["complete_config"]
+        status, deleted_zone = _api(base, f"/api/zones/{zone_id}/delete", {})
+        assert status == 200 and len(deleted_zone["state"]["zones"]) == 1
+        status, deleted_imported_zone = _api(base, f"/api/zones/{imported_zone_id}/delete", {})
+        assert status == 200 and deleted_imported_zone["state"]["zones"] == []
+        no_longer_authoritative = dns.query.udp(dns.message.make_query("alias.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert no_longer_authoritative.answer[0][0].address == "203.0.113.8" and not (no_longer_authoritative.flags & dns.flags.AA)
         print(json.dumps({
             "result": "PASS",
             "runtime": f"127.0.0.1:{listen_port} UDP/TCP",
             "fixed_a_udp_tcp": True,
+            "ipv6_client_policy_udp_tcp": True,
+            "dualstack_listener_ipv4_mapped_policy": True,
+            "ipv4_mapped_v6_cidr_matching": True,
+            "ipv6_upstream_forward": True,
+            "authoritative_zone_a_aaaa_soa": True,
+            "authoritative_cname_and_negative_answers": True,
+            "client_policy_overrides_zone_data": True,
+            "authoritative_zone_enable_disable": True,
+            "authoritative_zone_backup_restore": True,
+            "authoritative_zone_record_delete_serial": True,
+            "authoritative_zone_delete_falls_back": True,
             "suffix_forward": True,
             "suffix_root_uses_default": True,
             "default_forward_tcp": True,
@@ -209,10 +342,16 @@ def main() -> None:
     finally:
         http.shutdown()
         http.server_close()
+        if ipv6_runtime:
+            ipv6_runtime.stop()
+        if dualstack_runtime:
+            dualstack_runtime.stop()
         runtime.stop()
         server.RUNTIME = None
         mock_udp.shutdown()
         mock_udp.server_close()
+        mock_ipv6.shutdown()
+        mock_ipv6.server_close()
         TEMP.cleanup()
 
 

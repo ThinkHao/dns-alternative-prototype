@@ -16,6 +16,13 @@ from pathlib import Path
 from typing import Iterator
 from urllib.parse import urlsplit
 
+import dns.exception
+import dns.name
+import dns.rdata
+import dns.rdataclass
+import dns.rdatatype
+import dns.zone
+
 from dnsdist_compiler import compile_fragment, compile_lab_config
 
 
@@ -37,6 +44,11 @@ RUNTIME = None
 
 def now_text() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def dns_endpoint() -> str:
+    host = f"[{DNS_HOST}]" if ":" in DNS_HOST and not DNS_HOST.startswith("[") else DNS_HOST
+    return f"{host}:{DNS_PORT}"
 
 
 @contextmanager
@@ -90,6 +102,26 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS zones (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                serial INTEGER NOT NULL,
+                mname TEXT NOT NULL DEFAULT '',
+                rname TEXT NOT NULL DEFAULT '',
+                default_ttl INTEGER NOT NULL DEFAULT 300,
+                status TEXT NOT NULL DEFAULT '启用',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS zone_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                zone_id INTEGER NOT NULL,
+                owner TEXT NOT NULL,
+                type TEXT NOT NULL,
+                value TEXT NOT NULL,
+                ttl INTEGER NOT NULL,
+                UNIQUE(zone_id, owner, type, value)
+            );
             CREATE TABLE IF NOT EXISTS query_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 client_ip TEXT NOT NULL,
@@ -125,6 +157,14 @@ def init_db() -> None:
             )
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_default_upstream ON upstream_groups(is_default) WHERE is_default=1")
         db.execute("CREATE INDEX IF NOT EXISTS query_logs_created_at ON query_logs(id DESC)")
+        db.execute("CREATE INDEX IF NOT EXISTS zone_records_owner ON zone_records(zone_id, owner, type)")
+        zone_columns = {row[1] for row in db.execute("PRAGMA table_info(zones)")}
+        if "mname" not in zone_columns:
+            db.execute("ALTER TABLE zones ADD COLUMN mname TEXT NOT NULL DEFAULT ''")
+        if "rname" not in zone_columns:
+            db.execute("ALTER TABLE zones ADD COLUMN rname TEXT NOT NULL DEFAULT ''")
+        db.execute("UPDATE zones SET mname='ns1.' || name || '.' WHERE mname=''")
+        db.execute("UPDATE zones SET rname='hostmaster.' || name || '.' WHERE rname=''")
 
 
 def capture_config(db: sqlite3.Connection) -> dict:
@@ -138,7 +178,21 @@ def capture_config(db: sqlite3.Connection) -> dict:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         })
-    return {"schema_version": "dns-local-config/v1", "policies": policies, "upstream_groups": upstreams}
+    zones = []
+    for row in db.execute("SELECT * FROM zones ORDER BY name"):
+        zones.append({
+            "id": row["id"],
+            "name": row["name"],
+            "serial": row["serial"],
+            "mname": row["mname"],
+            "rname": row["rname"],
+            "default_ttl": row["default_ttl"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "records": [dict(record) for record in db.execute("SELECT id,owner,type,value,ttl FROM zone_records WHERE zone_id=? ORDER BY owner,type,value", (row["id"],))],
+        })
+    return {"schema_version": "dns-local-config/v1", "policies": policies, "upstream_groups": upstreams, "zones": zones}
 
 
 def save_revision(db: sqlite3.Connection, kind: str, stamp: str) -> None:
@@ -155,10 +209,13 @@ def normalize_config(payload: dict) -> dict:
         raise ValueError("配置版本不受支持；需要 dns-local-config/v1。")
     raw_policies = payload.get("policies")
     raw_upstreams = payload.get("upstream_groups")
+    raw_zones = payload.get("zones", [])
     if not isinstance(raw_policies, list) or len(raw_policies) > 5000:
         raise ValueError("策略清单格式不正确或超过 5000 条。")
     if not isinstance(raw_upstreams, list) or len(raw_upstreams) > 256:
         raise ValueError("上游组清单格式不正确或超过 256 组。")
+    if not isinstance(raw_zones, list) or len(raw_zones) > 1000:
+        raise ValueError("权威区域清单格式不正确或超过 1000 个区域。")
     policies = []
     policy_names = set()
     policy_ids = set()
@@ -208,10 +265,37 @@ def normalize_config(payload: dict) -> dict:
     for policy in policies:
         if policy["action_type"] == "forward" and policy["target"] not in upstream_names:
             raise ValueError(f"策略「{policy['name']}」引用的上游组不存在。")
-    return {"schema_version": "dns-local-config/v1", "policies": policies, "upstream_groups": upstreams}
+    zones = []
+    zone_names = set()
+    zone_ids = set()
+    zone_record_ids = set()
+    record_total = 0
+    for item in raw_zones:
+        if not isinstance(item, dict):
+            raise ValueError("权威区域配置项必须是 JSON 对象。")
+        zone = normalize_zone(item)
+        if zone["name"] in zone_names:
+            raise ValueError("配置中存在重复的权威区域名称。")
+        zone_names.add(zone["name"])
+        if zone["id"] is not None:
+            if zone["id"] in zone_ids:
+                raise ValueError("权威区域 ID 必须唯一。")
+            zone_ids.add(zone["id"])
+        for record in zone["records"]:
+            if record["id"] is not None:
+                if record["id"] in zone_record_ids:
+                    raise ValueError("权威记录 ID 必须唯一。")
+                zone_record_ids.add(record["id"])
+        record_total += len(zone["records"])
+        zones.append(zone)
+    if record_total > 10000:
+        raise ValueError("权威记录总数超过 10000 条。")
+    return {"schema_version": "dns-local-config/v1", "policies": policies, "upstream_groups": upstreams, "zones": zones}
 
 
 def restore_config(db: sqlite3.Connection, config: dict) -> None:
+    db.execute("DELETE FROM zone_records")
+    db.execute("DELETE FROM zones")
     db.execute("DELETE FROM policies")
     db.execute("DELETE FROM upstream_groups")
     for group in config["upstream_groups"]:
@@ -225,6 +309,18 @@ def restore_config(db: sqlite3.Connection, config: dict) -> None:
             db.execute("INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", values)
         else:
             db.execute("INSERT INTO policies(id,name,domain,network,line,priority,action_type,target,ttl,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (policy["id"], *values))
+    for zone in config["zones"]:
+        values = (zone["name"], zone["serial"], zone["mname"], zone["rname"], zone["default_ttl"], zone["status"], zone["created_at"], zone["updated_at"])
+        if zone["id"] is None:
+            cursor = db.execute("INSERT INTO zones(name,serial,mname,rname,default_ttl,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)", values)
+        else:
+            cursor = db.execute("INSERT INTO zones(id,name,serial,mname,rname,default_ttl,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)", (zone["id"], *values))
+        for record in zone["records"]:
+            record_values = (cursor.lastrowid, record["owner"], record["type"], record["value"], record["ttl"])
+            if record["id"] is None:
+                db.execute("INSERT INTO zone_records(zone_id,owner,type,value,ttl) VALUES(?,?,?,?,?)", record_values)
+            else:
+                db.execute("INSERT INTO zone_records(id,zone_id,owner,type,value,ttl) VALUES(?,?,?,?,?,?)", (record["id"], *record_values))
 
 
 def policy_dict(row: sqlite3.Row) -> dict:
@@ -242,6 +338,21 @@ def policy_dict(row: sqlite3.Row) -> dict:
         "ttl_seconds": row["ttl"],
         "status": row["status"],
         "created_at": row["created_at"],
+    }
+
+
+def zone_dict(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    records = []
+    for record in db.execute("SELECT * FROM zone_records WHERE zone_id=? ORDER BY owner,type,value", (row["id"],)):
+        owner = record["owner"].rstrip(".")
+        owner_label = "@" if owner == row["name"] else owner[:-(len(row["name"]) + 1)].rstrip(".")
+        records.append({**dict(record), "owner_label": owner_label})
+    return {
+        "id": row["id"], "name": row["name"], "serial": row["serial"],
+        "mname": row["mname"], "rname": row["rname"],
+        "default_ttl": row["default_ttl"], "status": row["status"],
+        "created_at": row["created_at"], "updated_at": row["updated_at"],
+        "record_count": len(records), "records": records,
     }
 
 
@@ -267,12 +378,13 @@ def read_state() -> dict:
             {"name": row["name"], "servers": json.loads(row["servers_json"]), "is_default": bool(row["is_default"])}
             for row in db.execute("SELECT * FROM upstream_groups ORDER BY is_default DESC, name")
         ]
+        zones = [zone_dict(db, row) for row in db.execute("SELECT * FROM zones ORDER BY name")]
         logs = [
             [row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms']
             for row in db.execute("SELECT * FROM query_logs ORDER BY id DESC LIMIT 200")
         ]
-    dns_runtime = RUNTIME.info() if RUNTIME else {"running": False, "host": DNS_HOST, "port": DNS_PORT, "endpoint": f"{DNS_HOST}:{DNS_PORT}", "transports": [], "query_count": 0}
-    return {"policies": policies, "upstreams": upstreams, "logs": logs, "events": events, "revision": revision, "revisions": revisions, "version": VERSION, "mode": "local-mvp", "dns_runtime": dns_runtime}
+    dns_runtime = RUNTIME.info() if RUNTIME else {"running": False, "host": DNS_HOST, "port": DNS_PORT, "endpoint": dns_endpoint(), "transports": [], "query_count": 0}
+    return {"policies": policies, "upstreams": upstreams, "zones": zones, "logs": logs, "events": events, "revision": revision, "revisions": revisions, "version": VERSION, "mode": "local-mvp", "dns_runtime": dns_runtime}
 
 
 def normalize_upstream(payload: dict) -> dict:
@@ -281,15 +393,29 @@ def normalize_upstream(payload: dict) -> dict:
         raise ValueError("上游组名称只能包含字母、数字、点、下划线和连字符。")
     raw_servers = payload.get("servers")
     if not isinstance(raw_servers, list) or not 1 <= len(raw_servers) <= 8:
-        raise ValueError("每个上游组需要配置 1 至 8 个 IPv4 DNS 服务器。")
+        raise ValueError("每个上游组需要配置 1 至 8 个 IPv4 或 IPv6 DNS 服务器。")
     servers = []
     for raw in raw_servers:
         if isinstance(raw, str):
-            host, separator, port_text = raw.strip().partition(":")
-            try:
-                port = int(port_text) if separator else 53
-            except ValueError:
-                raise ValueError("上游 DNS 端口必须是整数。")
+            server_text = raw.strip()
+            if server_text.startswith("["):
+                match = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", server_text)
+                if not match:
+                    raise ValueError("IPv6 上游地址请使用 [2001:db8::53]:5353 格式。")
+                host, port_text = match.groups()
+                port = int(port_text) if port_text else 53
+            else:
+                try:
+                    host = str(ipaddress.ip_address(server_text))
+                    port = 53
+                except ValueError:
+                    if server_text.count(":") != 1:
+                        raise ValueError("上游 DNS 地址必须是 IPv4/IPv6 地址；IPv6 自定义端口请用方括号。")
+                    host, _, port_text = server_text.partition(":")
+                    try:
+                        port = int(port_text)
+                    except ValueError:
+                        raise ValueError("上游 DNS 端口必须是整数。")
         elif isinstance(raw, dict):
             host = str(raw.get("address", "")).strip()
             try:
@@ -298,10 +424,12 @@ def normalize_upstream(payload: dict) -> dict:
                 raise ValueError("上游 DNS 端口必须是整数。")
         else:
             raise ValueError("上游 DNS 服务器格式不正确。")
+        if "%" in host:
+            raise ValueError("上游 DNS 地址不能包含接口作用域标识。")
         try:
-            host = str(ipaddress.IPv4Address(host))
+            host = str(ipaddress.ip_address(host))
         except ValueError:
-            raise ValueError("上游 DNS 地址必须是 IPv4 地址。")
+            raise ValueError("上游 DNS 地址必须是有效的 IPv4 或 IPv6 地址。")
         if port < 1 or port > 65535:
             raise ValueError("上游 DNS 端口必须为 1 至 65535。")
         server = {"address": host, "port": port}
@@ -347,9 +475,7 @@ def normalize_policy(payload: dict) -> dict:
     try:
         parsed_network = ipaddress.ip_network(network, strict=False)
     except ValueError:
-        raise ValueError("网段请使用有效的 IPv4 CIDR 格式。")
-    if not isinstance(parsed_network, ipaddress.IPv4Network):
-        raise ValueError("当前原型的客户端网段仅接受 IPv4 CIDR。")
+        raise ValueError("网段请使用有效的 IPv4 或 IPv6 CIDR 格式。")
     network = str(parsed_network)
     if action_type == "answer":
         try:
@@ -368,6 +494,218 @@ def normalize_policy(payload: dict) -> dict:
     if ttl < 1 or ttl > 86400:
         raise ValueError("TTL 必须为 1 至 86400 秒。")
     return {"name": name, "domain": domain, "network": network, "line": line, "priority": priority, "action_type": action_type, "target": target, "ttl": ttl}
+
+
+def normalize_zone_name(value: str) -> str:
+    raw = str(value).strip().rstrip(".")
+    if not raw or len(raw) > 253:
+        raise ValueError("区域名称不能为空，且最多 253 个字符。")
+    try:
+        name = raw.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        raise ValueError("区域名称格式不正确。")
+    labels = name.split(".")
+    if len(name) > 253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+        raise ValueError("区域名称必须由有效的 DNS 域名标签组成。")
+    return name
+
+
+def normalize_dns_hostname(value: str) -> str:
+    raw = str(value).strip().rstrip(".")
+    try:
+        name = raw.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        raise ValueError("SOA 主名称服务器或负责人名称格式不正确。")
+    labels = name.split(".")
+    if not name or len(name) > 253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+        raise ValueError("SOA 主名称服务器和负责人必须填写有效的绝对 DNS 名称。")
+    return name + "."
+
+
+def normalize_zone_record(payload: dict, zone_name: str) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError("权威记录必须是 JSON 对象。")
+    raw_owner = str(payload.get("owner", "@")).strip()
+    if not raw_owner or raw_owner == "@":
+        owner = zone_name
+    else:
+        absolute = raw_owner.endswith(".")
+        owner_text = raw_owner.rstrip(".")
+        try:
+            owner_text = owner_text.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            raise ValueError("记录名称格式不正确。")
+        if not absolute and owner_text != zone_name and not owner_text.endswith("." + zone_name):
+            owner_text += "." + zone_name
+        labels = owner_text.split(".")
+        valid_label = re.compile(r"^(?:[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?|_[a-z0-9_-]{0,62})$")
+        if len(owner_text) > 253 or any(not valid_label.fullmatch(label) for label in labels):
+            raise ValueError("记录名称必须是有效的 DNS 名称或区域内相对名称。")
+        if owner_text != zone_name and not owner_text.endswith("." + zone_name):
+            raise ValueError("记录名称必须位于当前区域内。")
+        owner = owner_text
+
+    record_type = str(payload.get("type", "")).strip().upper()
+    if record_type not in {"A", "AAAA", "CNAME", "MX", "NS", "TXT"}:
+        raise ValueError("当前支持 A、AAAA、CNAME、MX、NS 和 TXT 记录。")
+    value = str(payload.get("value", "")).strip()
+    try:
+        ttl = int(payload.get("ttl", 300))
+    except (TypeError, ValueError):
+        raise ValueError("记录 TTL 必须是整数。")
+    if not value or len(value) > 4096:
+        raise ValueError("记录值不能为空，且最多 4096 个字符。")
+    if ttl < 1 or ttl > 86400:
+        raise ValueError("记录 TTL 必须为 1 至 86400 秒。")
+    try:
+        rdata = dns.rdata.from_text(
+            dns.rdataclass.IN,
+            dns.rdatatype.from_text(record_type),
+            value,
+            origin=dns.name.from_text(zone_name + "."),
+        )
+        value = rdata.to_text(origin=dns.name.root, relativize=False)
+    except (dns.exception.DNSException, ValueError, TypeError):
+        raise ValueError(f"{record_type} 记录值格式不正确。")
+    return {"owner": owner + ".", "type": record_type, "value": value, "ttl": ttl}
+
+
+def normalize_zone(payload: dict) -> dict:
+    name = normalize_zone_name(payload.get("name", ""))
+    raw_zone_id = payload.get("id")
+    if isinstance(raw_zone_id, bool):
+        raise ValueError("区域 ID 必须是正整数。")
+    try:
+        zone_id = int(raw_zone_id) if raw_zone_id is not None else None
+    except (TypeError, ValueError):
+        raise ValueError("区域 ID 必须是正整数。")
+    if zone_id is not None and zone_id < 1:
+        raise ValueError("区域 ID 必须是正整数。")
+    mname = normalize_dns_hostname(payload.get("mname") or f"ns1.{name}.")
+    rname = normalize_dns_hostname(payload.get("rname") or f"hostmaster.{name}.")
+    raw_records = payload.get("records", [])
+    if not isinstance(raw_records, list) or len(raw_records) > 5000:
+        raise ValueError(f"区域「{name}」记录清单格式不正确或超过 5000 条。")
+    try:
+        serial = int(payload.get("serial", 1))
+        default_ttl = int(payload.get("default_ttl", 300))
+    except (TypeError, ValueError):
+        raise ValueError(f"区域「{name}」的 SOA serial 或默认 TTL 无效。")
+    if serial < 0 or serial > 4294967295 or default_ttl < 1 or default_ttl > 86400:
+        raise ValueError(f"区域「{name}」的 SOA serial 或默认 TTL 超出范围。")
+    status = str(payload.get("status", "启用"))
+    if status not in {"启用", "停用"}:
+        raise ValueError(f"区域「{name}」的状态不受支持。")
+
+    records = []
+    owners: dict[str, set[str]] = {}
+    identities = set()
+    for item in raw_records:
+        if not isinstance(item, dict):
+            raise ValueError(f"区域「{name}」的记录必须是 JSON 对象。")
+        record = normalize_zone_record(item, name)
+        raw_record_id = item.get("id")
+        if isinstance(raw_record_id, bool):
+            raise ValueError("权威记录 ID 必须是正整数。")
+        try:
+            record_id = int(raw_record_id) if raw_record_id is not None else None
+        except (TypeError, ValueError):
+            raise ValueError("权威记录 ID 必须是正整数。")
+        if record_id is not None and record_id < 1:
+            raise ValueError("权威记录 ID 必须是正整数。")
+        record["id"] = record_id
+        owner_types = owners.setdefault(record["owner"], set())
+        if (record["type"] == "CNAME" and (owner_types or record["owner"] == name + ".")) or "CNAME" in owner_types:
+            raise ValueError(f"区域「{name}」的 CNAME 记录不能与其他记录共存，也不能放在区域顶点。")
+        identity = (record["owner"], record["type"], record["value"])
+        if identity in identities:
+            raise ValueError(f"区域「{name}」存在重复记录。")
+        identities.add(identity)
+        owner_types.add(record["type"])
+        records.append(record)
+    apex = name + "."
+    if "NS" not in owners.get(apex, set()):
+        records.append({"owner": apex, "type": "NS", "value": mname, "ttl": default_ttl})
+    return {
+        "id": zone_id,
+        "name": name,
+        "serial": serial,
+        "mname": mname,
+        "rname": rname,
+        "default_ttl": default_ttl,
+        "status": status,
+        "created_at": str(payload.get("created_at") or now_text())[:64],
+        "updated_at": str(payload.get("updated_at") or now_text())[:64],
+        "records": records,
+    }
+
+
+def normalize_zone_file(zone_name: str, text: str) -> dict:
+    name = normalize_zone_name(zone_name)
+    if not text.strip() or len(text.encode("utf-8")) > 1_048_576:
+        raise ValueError("区域文件不能为空，且最多 1 MB。")
+    origin = dns.name.from_text(name + ".")
+    try:
+        parsed = dns.zone.from_text(text.lstrip("\ufeff"), origin=origin, relativize=False, check_origin=True)
+    except dns.exception.DNSException:
+        raise ValueError("区域文件无法解析，或缺少有效的 SOA/NS 区域顶点记录。")
+    if parsed.origin != origin:
+        raise ValueError("区域文件的 $ORIGIN 与填写的区域名称不一致。")
+    soa_rrset = parsed.get_rdataset(origin, dns.rdatatype.SOA)
+    if soa_rrset is None or len(soa_rrset) != 1:
+        raise ValueError("区域文件必须包含一条区域顶点 SOA 记录。")
+    soa = next(iter(soa_rrset))
+    records = []
+    supported = {"A", "AAAA", "CNAME", "MX", "NS", "TXT"}
+    for owner, rdataset in parsed.iterate_rdatasets():
+        if rdataset.rdtype == dns.rdatatype.SOA:
+            continue
+        record_type = dns.rdatatype.to_text(rdataset.rdtype)
+        if record_type not in supported:
+            raise ValueError(f"区域文件包含当前不支持的 {record_type} 记录。")
+        for rdata in rdataset:
+            records.append({
+                "owner": owner.to_text(),
+                "type": record_type,
+                "value": rdata.to_text(origin=dns.name.root, relativize=False),
+                "ttl": rdataset.ttl,
+            })
+    return normalize_zone({
+        "name": name,
+        "serial": soa.serial,
+        "mname": soa.mname.to_text(),
+        "rname": soa.rname.to_text(),
+        "default_ttl": soa.minimum,
+        "records": records,
+    })
+
+
+def insert_zone(db: sqlite3.Connection, zone: dict, serial: int, stamp: str) -> int:
+    cursor = db.execute(
+        "INSERT INTO zones(name,serial,mname,rname,default_ttl,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+        (zone["name"], serial, zone["mname"], zone["rname"], zone["default_ttl"], zone["status"], stamp, stamp),
+    )
+    for record in zone["records"]:
+        db.execute(
+            "INSERT INTO zone_records(zone_id,owner,type,value,ttl) VALUES(?,?,?,?,?)",
+            (cursor.lastrowid, record["owner"], record["type"], record["value"], record["ttl"]),
+        )
+    return int(cursor.lastrowid)
+
+
+def zone_file_text(db: sqlite3.Connection, zone: sqlite3.Row) -> str:
+    lines = [
+        f"$ORIGIN {zone['name']}.",
+        f"$TTL {zone['default_ttl']}",
+        f"@ {zone['default_ttl']} IN SOA {zone['mname']} {zone['rname']} (",
+        f"  {zone['serial']} 3600 600 1209600 {zone['default_ttl']}",
+        ")",
+    ]
+    for record in db.execute("SELECT * FROM zone_records WHERE zone_id=? ORDER BY owner,type,value", (zone["id"],)):
+        owner = record["owner"].rstrip(".")
+        owner_label = "@" if owner == zone["name"] else owner[:-(len(zone["name"]) + 1)].rstrip(".")
+        lines.append(f"{owner_label} {record['ttl']} IN {record['type']} {record['value']}")
+    return "\n".join(lines) + "\n"
 
 
 def build_artifact() -> dict:
@@ -436,12 +774,27 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/api/state":
             return self.send_json(200, read_state())
+        match = re.fullmatch(r"/api/zones/(\d+)/export", path)
+        if match:
+            with connect() as db:
+                zone = db.execute("SELECT * FROM zones WHERE id=?", (int(match.group(1)),)).fetchone()
+                if zone is None:
+                    return self.send_json(404, {"error": "权威区域不存在。"})
+                body = zone_file_text(db, zone).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{zone["name"]}.zone"')
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/api/config/export":
             with connect() as db:
                 config = capture_config(db)
             return self.send_json(200, {**config, "exported_at": now_text(), "application_version": VERSION})
         if path == "/api/health":
-            runtime = RUNTIME.info() if RUNTIME else {"running": False, "endpoint": f"{DNS_HOST}:{DNS_PORT}"}
+            runtime = RUNTIME.info() if RUNTIME else {"running": False, "endpoint": dns_endpoint()}
             ok = bool(RUNTIME and runtime.get("running"))
             return self.send_json(200 if ok else 503, {"ok": ok, "version": VERSION, "mode": "local-mvp", "dns_runtime": runtime, "dnsdist_connected": False, "production_nodes_connected": False})
         return super().do_GET()
@@ -451,9 +804,14 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(403, {"error": "仅允许本机访问。"})
         path = urlsplit(self.path).path
         try:
-            payload = self.read_json(max_bytes=1_048_576 if path == "/api/config/import" else 16_384)
+            max_bytes = 2_097_152 if path == "/api/zones/import" else 1_048_576 if path == "/api/config/import" else 16_384
+            payload = self.read_json(max_bytes=max_bytes)
             if path == "/api/policies":
                 return self.create_policy(payload)
+            if path == "/api/zones/import":
+                return self.import_zone_file(payload)
+            if path == "/api/zones":
+                return self.create_zone(payload)
             if path == "/api/upstreams":
                 return self.save_upstream(payload)
             if path == "/api/preview":
@@ -467,6 +825,15 @@ class Handler(SimpleHTTPRequestHandler):
             match = re.fullmatch(r"/api/policies/(\d+)/(enable|disable|delete)", path)
             if match:
                 return self.policy_action(int(match.group(1)), match.group(2))
+            match = re.fullmatch(r"/api/zones/(\d+)/records/(\d+)/delete", path)
+            if match:
+                return self.delete_zone_record(int(match.group(1)), int(match.group(2)))
+            match = re.fullmatch(r"/api/zones/(\d+)/records", path)
+            if match:
+                return self.create_zone_record(int(match.group(1)), payload)
+            match = re.fullmatch(r"/api/zones/(\d+)/(enable|disable|delete)", path)
+            if match:
+                return self.zone_action(int(match.group(1)), match.group(2))
             match = re.fullmatch(r"/api/upstreams/([A-Za-z0-9_.-]+)/delete", path)
             if match:
                 return self.delete_upstream(match.group(1))
@@ -474,7 +841,7 @@ class Handler(SimpleHTTPRequestHandler):
         except ValueError as exc:
             return self.send_json(400, {"error": str(exc)})
         except sqlite3.IntegrityError:
-            return self.send_json(409, {"error": "策略名称已存在。"})
+            return self.send_json(409, {"error": "策略、区域或记录名称已存在。"})
 
     def do_PUT(self):
         if not self.host_allowed():
@@ -559,6 +926,96 @@ class Handler(SimpleHTTPRequestHandler):
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f'删除上游组「{name}」', "管理员", stamp))
         return self.send_json(200, {"state": read_state()})
 
+    def create_zone(self, payload: dict) -> None:
+        zone = normalize_zone(payload)
+        stamp = now_text()
+        serial = int(datetime.now(timezone.utc).strftime("%Y%m%d")) * 100 + 1
+        with connect() as db:
+            if db.execute("SELECT COUNT(*) FROM zones").fetchone()[0] >= 1000:
+                raise ValueError("权威区域数量已达到 1000 个上限。")
+            save_revision(db, f"新增区域 {zone['name']} 前", stamp)
+            insert_zone(db, zone, serial, stamp)
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"创建权威区域「{zone['name']}」", "管理员", stamp))
+        return self.send_json(201, {"state": read_state()})
+
+    def import_zone_file(self, payload: dict) -> None:
+        zone = normalize_zone_file(str(payload.get("name", "")), str(payload.get("zone_file", "")))
+        stamp = now_text()
+        with connect() as db:
+            if db.execute("SELECT COUNT(*) FROM zones").fetchone()[0] >= 1000:
+                raise ValueError("权威区域数量已达到 1000 个上限。")
+            if db.execute("SELECT COUNT(*) FROM zone_records").fetchone()[0] + len(zone["records"]) > 10000:
+                raise ValueError("权威记录总数将超过 10000 条上限。")
+            save_revision(db, f"导入区域 {zone['name']} 前", stamp)
+            insert_zone(db, zone, zone["serial"], stamp)
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"从 BIND 区域文件导入「{zone['name']}」，共 {len(zone['records'])} 条记录", "管理员", stamp))
+        return self.send_json(201, {"state": read_state()})
+
+    def create_zone_record(self, zone_id: int, payload: dict) -> None:
+        stamp = now_text()
+        with connect() as db:
+            zone = db.execute("SELECT * FROM zones WHERE id=?", (zone_id,)).fetchone()
+            if zone is None:
+                return self.send_json(404, {"error": "权威区域不存在。"})
+            if db.execute("SELECT COUNT(*) FROM zone_records WHERE zone_id=?", (zone_id,)).fetchone()[0] >= 5000:
+                raise ValueError("单个区域最多允许 5000 条记录。")
+            if db.execute("SELECT COUNT(*) FROM zone_records").fetchone()[0] >= 10000:
+                raise ValueError("权威记录总数已达到 10000 条上限。")
+            record = normalize_zone_record(payload, zone["name"])
+            existing_types = {row[0] for row in db.execute("SELECT type FROM zone_records WHERE zone_id=? AND owner=?", (zone_id, record["owner"]))}
+            if record["type"] == "CNAME" and (existing_types or record["owner"] == zone["name"] + "."):
+                raise ValueError("CNAME 记录不能与其他记录共存，也不能放在区域顶点。")
+            if "CNAME" in existing_types:
+                raise ValueError("CNAME 记录不能与其他记录共存。")
+            save_revision(db, f"新增区域记录 {zone['name']} 前", stamp)
+            db.execute(
+                "INSERT INTO zone_records(zone_id,owner,type,value,ttl) VALUES(?,?,?,?,?)",
+                (zone_id, record["owner"], record["type"], record["value"], record["ttl"]),
+            )
+            serial = (zone["serial"] + 1) % 4294967296
+            db.execute("UPDATE zones SET serial=?,updated_at=? WHERE id=?", (serial, stamp, zone_id))
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"区域「{zone['name']}」新增 {record['owner']} {record['type']} 记录，SOA serial={serial}", "管理员", stamp))
+        return self.send_json(201, {"state": read_state()})
+
+    def delete_zone_record(self, zone_id: int, record_id: int) -> None:
+        stamp = now_text()
+        with connect() as db:
+            zone = db.execute("SELECT * FROM zones WHERE id=?", (zone_id,)).fetchone()
+            record = db.execute("SELECT * FROM zone_records WHERE id=? AND zone_id=?", (record_id, zone_id)).fetchone()
+            if zone is None or record is None:
+                return self.send_json(404, {"error": "区域或记录不存在。"})
+            if record["type"] == "NS" and record["owner"] == zone["name"] + ".":
+                count = db.execute("SELECT COUNT(*) FROM zone_records WHERE zone_id=? AND owner=? AND type='NS'", (zone_id, record["owner"])).fetchone()[0]
+                if count <= 1:
+                    raise ValueError("区域顶点至少保留一条 NS 记录。")
+            save_revision(db, f"删除区域记录 {zone['name']} 前", stamp)
+            db.execute("DELETE FROM zone_records WHERE id=?", (record_id,))
+            serial = (zone["serial"] + 1) % 4294967296
+            db.execute("UPDATE zones SET serial=?,updated_at=? WHERE id=?", (serial, stamp, zone_id))
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"区域「{zone['name']}」删除 {record['owner']} {record['type']} 记录，SOA serial={serial}", "管理员", stamp))
+        return self.send_json(200, {"state": read_state()})
+
+    def zone_action(self, zone_id: int, action: str) -> None:
+        stamp = now_text()
+        with connect() as db:
+            zone = db.execute("SELECT * FROM zones WHERE id=?", (zone_id,)).fetchone()
+            if zone is None:
+                return self.send_json(404, {"error": "权威区域不存在。"})
+            if action == "delete":
+                save_revision(db, f"删除区域 {zone['name']} 前", stamp)
+                db.execute("DELETE FROM zone_records WHERE zone_id=?", (zone_id,))
+                db.execute("DELETE FROM zones WHERE id=?", (zone_id,))
+                message = f"删除权威区域「{zone['name']}」"
+            else:
+                status = "启用" if action == "enable" else "停用"
+                if zone["status"] == status:
+                    return self.send_json(200, {"state": read_state()})
+                save_revision(db, f"{status}区域 {zone['name']} 前", stamp)
+                db.execute("UPDATE zones SET status=?,updated_at=? WHERE id=?", (status, stamp, zone_id))
+                message = f"将区域「{zone['name']}」设为{status}"
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (message, "管理员", stamp))
+        return self.send_json(200, {"state": read_state()})
+
     def policy_action(self, policy_id: int, action: str) -> None:
         stamp = now_text()
         with connect() as db:
@@ -634,7 +1091,7 @@ class Handler(SimpleHTTPRequestHandler):
             save_revision(db, "导入配置前", stamp)
             restore_config(db, config)
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"导入配置：{len(config['policies'])} 条策略、{len(config['upstream_groups'])} 个上游组", "管理员", stamp))
-        return self.send_json(200, {"state": read_state(), "imported_policies": len(config["policies"]), "imported_upstreams": len(config["upstream_groups"])})
+        return self.send_json(200, {"state": read_state(), "imported_policies": len(config["policies"]), "imported_upstreams": len(config["upstream_groups"]), "imported_zones": len(config["zones"])})
 
 
 def _handle_sigterm(_signum, _frame) -> None:
@@ -654,7 +1111,7 @@ def main() -> None:
         raise
     signal.signal(signal.SIGTERM, _handle_sigterm)
     print(f"域衡 DNS MVP 控制台：http://127.0.0.1:{PORT}")
-    print(f"DNS 查询入口：{DNS_HOST}:{DNS_PORT}（UDP/TCP）")
+    print(f"DNS 查询入口：{dns_endpoint()}（UDP/TCP）")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

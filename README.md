@@ -1,11 +1,12 @@
 # 域衡 DNS 替代品
 
-当前版本：**0.4.3**。这是一个可独立部署的单机 DNS 转发与策略服务，包含本机管理控制台、SQLite 配置库、UDP/TCP DNS 运行时、策略校验/应用、配置备份恢复和容器发布工件。
+当前开发版本：**0.5.0（尚未发布）**；最新公开版本为 **v0.4.3**。这是一个可独立部署的单机 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP DNS 运行时、配置备份恢复和容器发布工件。
 
 ## 功能范围
 
-- 按客户端 IPv4 CIDR、域名精确匹配或通配后缀、优先级匹配策略。
-- 固定 A 应答，或转发到可配置的 IPv4 DNS 上游组；支持默认回退组与多上游故障重试。
+- 按客户端 IPv4/IPv6 CIDR、域名精确匹配或通配后缀、优先级匹配策略。
+- 管理单机权威区域和 A、AAAA、CNAME、MX、NS、TXT 记录；支持 BIND 区域文件导入/导出，自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
+- 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
 - DNS 使用 UDP/TCP；日志保留最近 2000 条，界面显示最近 200 条。
 - 查询日志与变更记录可以导出为 UTF-8 CSV，范围分别为当前筛选后的最近 200 条和最近 50 条。
 - 运行总览显示本机 DNS 状态、策略/上游组数量、最近请求和当前 QPS；QPS 按浏览器 5 秒轮询本机进程计数估算，进程重启后计数归零。
@@ -16,7 +17,7 @@
 - API/控制台仅绑定宿主机回环地址；DNS 也默认只监听本机高位端口。
 - GitHub Actions 覆盖 Windows、macOS、Linux 和 dnsdist/Recursor 集成验证；版本 tag 构建 amd64/arm64 GHCR 镜像并创建 GitHub Release。
 
-本版本是**单机递归转发 DNS 替代品**。权威区托管、DNSSEC、IPv6 客户端策略、DoT/DoH、多节点配置下发、用户认证和外部审计未实现。界面中的节点集群和权威区目录仍为静态样例，不能作为设备运行状态依据。
+本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略和 IPv6 上游已接入本机 DNS 查询链路。DNSSEC、DoT/DoH、AXFR/IXFR、多节点配置下发、用户认证、外部审计和父区注册商委派管理未实现；节点集群页仍为静态样例，不能作为设备运行状态依据。
 
 ## Docker Compose 部署
 
@@ -33,9 +34,12 @@ cp .env.example .env
 ```dotenv
 DNS_ALT_VERSION=v0.4.3
 DNS_ALT_API_PORT=8765
+DNS_ALT_DNS_HOST=0.0.0.0
 DNS_ALT_BIND_ADDRESS=0.0.0.0
 DNS_ALT_HOST_DNS_PORT=53
 ```
+
+原生运行可将 `DNS_ALT_DNS_HOST` 设为 `::` 并监听 IPv6。Linux Docker 部署可叠加 `compose.ipv6.yml` 启用 Compose 网络的 IPv6，再把 `.env` 中的 `DNS_ALT_DNS_HOST` 和 `DNS_ALT_BIND_ADDRESS` 设为 `::`。Docker 主机必须支持 IPv6；启用后应验证客户端来源地址能被容器保留，否则 IPv6 CIDR 策略无法按预期命中。[Docker Compose IPv6 网络配置](https://docs.docker.com/reference/compose-file/networks/#enable_ipv6)
 
 拉取并启动发布镜像：
 
@@ -43,9 +47,11 @@ DNS_ALT_HOST_DNS_PORT=53
 docker compose --env-file .env -f compose.release.yml up -d
 ```
 
+需要双栈容器网络时，将启动命令中的 Compose 文件增加 `-f compose.ipv6.yml`。Docker Engine 的 IPv6 网络能力和主机 IPv6 路由仍需由部署环境提供。
+
 此时管理页面仍只在部署主机访问：`http://127.0.0.1:8765`。API 未实现登录认证，保持回环绑定；不要改成局域网或公网可访问。DNS 监听 `0.0.0.0:53` 后，需在主机防火墙限制允许的客户端网段。若只是本机试用，可保留示例的 `127.0.0.1:15300`。
 
-首次使用请在“上游组”配置 DNS 服务器，并设为默认回退组；空配置没有默认上游时，未命中的查询会返回 `SERVFAIL`。然后新增策略，预览并应用待发布策略。固定 A 策略经编辑或启停后立即影响本机 DNS。
+首次使用请在“上游组”配置 DNS 服务器，并设为默认回退组；空配置没有默认上游时，未命中的递归查询会返回 `SERVFAIL`。权威区域需添加业务记录，并在域名注册商处配置 NS 委派和所需 glue；启用区域后，未命中客户端策略的区域查询由本机直接权威应答。客户端策略优先于权威区数据，可用于按来源网段覆盖解析结果。然后新增策略，预览并应用待发布策略。区域和固定 A 策略的变更会立即影响本机 DNS。
 
 健康状态：
 
@@ -150,16 +156,21 @@ sh ./run.sh
 - `GET /api/config/export`、`POST /api/config/import`：导出/导入 `dns-local-config/v1` 配置。
 - `POST /api/policies`、`PUT /api/policies/{id}`：新增或编辑策略。
 - `POST /api/policies/{id}/enable|disable|delete`：启停或删除策略。
+- `POST /api/zones`：创建权威区域，可选提供 SOA 主名称服务器和负责人名称。
+- `POST /api/zones/import`：导入包含 SOA/NS 的 BIND 区域文件（最大 1 MB）；仅接受当前支持的六类记录。
+- `GET /api/zones/{id}/export`：导出 BIND 区域文件。
+- `POST /api/zones/{id}/records`：新增 A、AAAA、CNAME、MX、NS 或 TXT 记录；`POST /api/zones/{id}/records/{record_id}/delete` 删除记录。
+- `POST /api/zones/{id}/enable|disable|delete`：启停或删除权威区域。
 - `POST /api/upstreams`、`POST /api/upstreams/{name}/delete`：维护上游组。
 - `POST /api/preview`：结构校验、JSON 与 dnsdist 配置预览。
 - `POST /api/apply`：校验并把待发布策略应用到本机 DNS。
 - `POST /api/rollback`：恢复指定快照，提交 `{ "revision_id": 1 }`。
 
-**边界：** `/api/apply` 仅更新本机 SQLite 运行配置；不会向其他服务器或 dnsdist 进程下发配置。管理接口无认证，Docker Compose 对宿主机仅映射到 `127.0.0.1`。
+**边界：** `/api/apply` 仅更新本机策略；不会向其他服务器或 dnsdist 进程下发配置。权威记录由本机 DNS 进程读取。管理接口无认证，Docker Compose 对宿主机仅映射到 `127.0.0.1`。
 
 ## 验证和发布
 
-本机端到端检查（会启动临时 loopback DNS 和 mock 上游，不访问公网 DNS）：
+本机端到端检查（会启动临时 IPv4/IPv6 loopback DNS 和 mock 上游，不访问公网 DNS）：
 
 ```sh
 python -m pip install -r requirements.txt

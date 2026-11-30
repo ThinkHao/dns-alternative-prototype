@@ -34,8 +34,6 @@ def compile_fragment(artifact: dict) -> dict:
             network = ipaddress.ip_network(cidr, strict=False)
         except ValueError:
             raise ValueError(f"策略「{policy.get('name', '')}」的客户端网段无效。")
-        if not isinstance(network, ipaddress.IPv4Network):
-            raise ValueError(f"策略「{policy.get('name', '')}」的客户端网段目前仅支持 IPv4。")
         if not domain or domain_mode not in {"exact", "suffix"}:
             raise ValueError(f"策略「{policy.get('name', '')}」的域名匹配条件无效。")
         try:
