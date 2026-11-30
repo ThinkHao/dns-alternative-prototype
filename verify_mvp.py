@@ -450,6 +450,14 @@ def main() -> None:
         assert any(row[2] == "balance.example.test" and row[7] == "A 轮询" for row in logs)
         assert any(row[2] == "denied.example.test" and row[4] == "REFUSED" and row[7] == "策略拦截" for row in logs)
 
+        with urllib.request.urlopen(base + "/metrics", timeout=3) as response:
+            metrics = response.read().decode("utf-8")
+            assert response.headers.get_content_type() == "text/plain" and "version=0.0.4" in response.headers.get("Content-Type", "")
+        assert "dns_alternative_dns_up 1" in metrics
+        assert f"dns_alternative_dns_queries_total {runtime.info()['query_count']}" in metrics
+        assert 'dns_alternative_pool_targets{state="healthy"}' in metrics
+        assert "example.test" not in metrics
+
         status, preview = _api(base, "/api/preview", {})
         assert status == 200 and preview["dnsdist_lab_preview"]["complete_config"]
         status, deleted_zone = _api(base, f"/api/zones/{zone_id}/delete", {})
@@ -483,6 +491,7 @@ def main() -> None:
             "tcp_health_all_failed_falls_back_to_upstream": True,
             "http_health_check_uses_get_path_and_2xx_status": True,
             "http_non_2xx_marks_target_unhealthy": True,
+            "prometheus_metrics_endpoint": True,
             "policy_domain_block_nxdomain_refused": True,
             "aaaa_falls_back": True,
             "policy_toggle_updates_runtime": True,

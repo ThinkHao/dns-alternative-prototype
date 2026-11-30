@@ -404,6 +404,44 @@ def read_state() -> dict:
     return {"policies": policies, "upstreams": upstreams, "zones": zones, "logs": logs, "events": events, "revision": revision, "revisions": revisions, "version": VERSION, "mode": "local-mvp", "dns_runtime": dns_runtime}
 
 
+def prometheus_metrics() -> str:
+    with connect() as db:
+        policy_counts = {row["status"]: row["count"] for row in db.execute("SELECT status,COUNT(*) AS count FROM policies GROUP BY status")}
+        zone_counts = {row["status"]: row["count"] for row in db.execute("SELECT status,COUNT(*) AS count FROM zones GROUP BY status")}
+        upstream_count = db.execute("SELECT COUNT(*) FROM upstream_groups").fetchone()[0]
+    runtime = RUNTIME.info() if RUNTIME else {"running": False, "query_count": 0, "target_health": {}}
+    health = {"healthy": 0, "unhealthy": 0, "unknown": 0}
+    for policy in runtime.get("target_health", {}).values():
+        for state in health:
+            health[state] += len(policy.get(state, []))
+    lines = [
+        "# HELP dns_alternative_dns_up Whether the DNS runtime is running.",
+        "# TYPE dns_alternative_dns_up gauge",
+        f'dns_alternative_dns_up {int(bool(runtime.get("running")))}',
+        "# HELP dns_alternative_dns_queries_total DNS queries handled since process start.",
+        "# TYPE dns_alternative_dns_queries_total counter",
+        f'dns_alternative_dns_queries_total {int(runtime.get("query_count", 0))}',
+        "# HELP dns_alternative_policy_count Policies by lifecycle status.",
+        "# TYPE dns_alternative_policy_count gauge",
+    ]
+    for status, label in (("启用", "enabled"), ("待发布", "pending"), ("停用", "disabled"), ("待复核", "review")):
+        lines.append(f'dns_alternative_policy_count{{status="{label}"}} {policy_counts.get(status, 0)}')
+    lines.extend([
+        "# HELP dns_alternative_authoritative_zone_count Authoritative zones by lifecycle status.",
+        "# TYPE dns_alternative_authoritative_zone_count gauge",
+        f'dns_alternative_authoritative_zone_count{{status="enabled"}} {zone_counts.get("启用", 0)}',
+        f'dns_alternative_authoritative_zone_count{{status="disabled"}} {zone_counts.get("停用", 0)}',
+        "# HELP dns_alternative_upstream_group_count Configured upstream groups.",
+        "# TYPE dns_alternative_upstream_group_count gauge",
+        f"dns_alternative_upstream_group_count {upstream_count}",
+        "# HELP dns_alternative_pool_targets Monitored A pool targets by health state.",
+        "# TYPE dns_alternative_pool_targets gauge",
+    ])
+    for status, count in health.items():
+        lines.append(f'dns_alternative_pool_targets{{state="{status}"}} {count}')
+    return "\n".join(lines) + "\n"
+
+
 def normalize_upstream(payload: dict) -> dict:
     name = str(payload.get("name", "")).strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name):
@@ -839,6 +877,15 @@ class Handler(SimpleHTTPRequestHandler):
         if not self.host_allowed():
             return self.send_json(403, {"error": "仅允许本机访问。"})
         path = urlsplit(self.path).path
+        if path == "/metrics":
+            body = prometheus_metrics().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/api/state":
             return self.send_json(200, read_state())
         match = re.fullmatch(r"/api/zones/(\d+)/export", path)

@@ -11,6 +11,7 @@
 - DNS 使用 UDP/TCP；日志保留最近 2000 条，界面显示最近 200 条。
 - 查询日志显示处理动作，并与变更记录一起导出为 UTF-8 CSV，范围分别为当前筛选后的最近 200 条和最近 50 条。
 - 运行总览显示本机 DNS 状态、策略/上游组数量、最近请求和当前 QPS；QPS 按浏览器 5 秒轮询本机进程计数估算，进程重启后计数归零。
+- 提供 `/metrics` Prometheus 文本接口，导出 DNS 运行状态、进程启动以来查询数、策略/权威区域/上游组数量和目标健康状态；不包含域名、客户端地址等高敏感或高基数标签。
 - 容器收到 SIGTERM 时会正常关闭 API 与 DNS 服务，便于安全停止和升级。
 - 策略支持新增、编辑、启停、删除和待发布策略校验后应用到本机 DNS。
 - 策略/上游组变更前自动保存配置快照，可回滚；控制台可导入/导出 JSON 配置备份。
@@ -154,6 +155,7 @@ sh ./run.sh
 
 - `GET /api/state`：策略、上游、日志、审计和最近快照。
 - `GET /api/health`：API 与 DNS 运行时状态；DNS 未启动时返回 HTTP 503。
+- `GET /metrics`：Prometheus 0.0.4 文本格式的低基数运行指标。
 - `GET /api/config/export`、`POST /api/config/import`：导出/导入 `dns-local-config/v1` 配置。
 - `POST /api/policies`、`PUT /api/policies/{id}`：新增或编辑策略。
 - `POST /api/policies/{id}/enable|disable|delete`：启停或删除策略。
