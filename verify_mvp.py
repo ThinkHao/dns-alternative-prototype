@@ -103,6 +103,21 @@ def _api(base: str, path: str, payload: dict | None = None, method: str | None =
         return error.code, json.loads(error.read().decode("utf-8"))
 
 
+def _socket_read_exactly(connection: socket.socket, length: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < length:
+        chunk = connection.recv(length - len(chunks))
+        if not chunk:
+            raise AssertionError("DNS TCP connection closed before the full response arrived")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+def _socket_read_dns_message(connection: socket.socket) -> dns.message.Message:
+    length = struct.unpack("!H", _socket_read_exactly(connection, 2))[0]
+    return dns.message.from_wire(_socket_read_exactly(connection, length))
+
+
 def _auth_api(opener, base: str, path: str, payload: dict | None = None, method: str | None = None, headers: dict | None = None) -> tuple[int, dict, dict]:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request_headers = {"Content-Type": "application/json"} if data else {}
@@ -589,6 +604,15 @@ def main() -> None:
         assert apex.answer[0][0].address == "203.0.113.8"
         assert default_tcp.answer[0][0].address == "203.0.113.8"
         assert aaaa.answer[0][0].address == "2001:db8::8"
+        persistent_queries = [dns.message.make_query("tcp-one.route.example.test", "A"), dns.message.make_query("tcp-two.route.example.test", "AAAA")]
+        persistent_wires = [query.to_wire() for query in persistent_queries]
+        persistent_payload = b"".join(struct.pack("!H", len(wire)) + wire for wire in persistent_wires)
+        with socket.create_connection(("127.0.0.1", listen_port), timeout=2) as persistent_connection:
+            persistent_connection.sendall(persistent_payload)
+            persistent_answers = [_socket_read_dns_message(persistent_connection) for _ in persistent_queries]
+        assert persistent_answers[0].answer[0][0].address == "203.0.113.8"
+        assert persistent_answers[1].answer[0][0].address == "2001:db8::8"
+        assert [answer.id for answer in persistent_answers] == [query.id for query in persistent_queries]
 
         status, _ = _api(base, "/api/policies", {"name": "无效 A 轮询验证", "domain": "bad-pool.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer_pool", "target": "192.0.2.101,192.0.2.101", "priority": 700, "ttl": 30})
         assert status == 400
@@ -778,6 +802,7 @@ def main() -> None:
             "suffix_forward": True,
             "suffix_root_uses_default": True,
             "default_forward_tcp": True,
+            "tcp_persistent_connection_two_queries": True,
             "policy_a_multi_address_round_robin": True,
             "tcp_health_check_removes_failed_pool_targets": True,
             "tcp_health_all_failed_falls_back_to_upstream": True,

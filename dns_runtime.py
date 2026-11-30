@@ -80,17 +80,39 @@ class _UDPHandler(socketserver.BaseRequestHandler):
 
 
 class _TCPHandler(socketserver.StreamRequestHandler):
+    timeout = 30
+
+    def setup(self):
+        self.request.settimeout(self.timeout)
+        super().setup()
+
     def handle(self):
-        prefix = self.rfile.read(2)
-        if len(prefix) != 2:
-            return
-        length = struct.unpack("!H", prefix)[0]
-        wire = self.rfile.read(length)
-        if len(wire) != length:
-            return
-        response = self.server.runtime.answer(wire, self.client_address[0])
-        if response:
-            self.wfile.write(struct.pack("!H", len(response)) + response)
+        while True:
+            prefix = self._read_exactly(2)
+            if prefix is None:
+                return
+            length = struct.unpack("!H", prefix)[0]
+            if length < 12:
+                return
+            wire = self._read_exactly(length)
+            if wire is None:
+                return
+            response = self.server.runtime.answer(wire, self.client_address[0])
+            if response:
+                self.wfile.write(struct.pack("!H", len(response)) + response)
+                self.wfile.flush()
+
+    def _read_exactly(self, length: int) -> bytes | None:
+        chunks = bytearray()
+        while len(chunks) < length:
+            try:
+                chunk = self.rfile.read(length - len(chunks))
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            chunks.extend(chunk)
+        return bytes(chunks)
 
 
 class DnsRuntime:
@@ -105,12 +127,12 @@ class DnsRuntime:
             raise ValueError(f"DNS 递归允许网段无效：{exc}") from exc
         last_error = None
         for _ in range(30 if port == 0 else 1):
-            udp_server = _UDPServer((host, port), _UDPHandler)
-            chosen_port = int(udp_server.server_address[1])
+            tcp_server = _TCPServer((host, port), _TCPHandler)
+            chosen_port = int(tcp_server.server_address[1])
             try:
-                tcp_server = _TCPServer((host, chosen_port), _TCPHandler)
+                udp_server = _UDPServer((host, chosen_port), _UDPHandler)
             except OSError as exc:
-                udp_server.server_close()
+                tcp_server.server_close()
                 last_error = exc
                 continue
             self.udp_server = udp_server
