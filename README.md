@@ -181,7 +181,7 @@ sh ./run.sh
 - `GET /api/zones/{id}/export`：导出 BIND 区域文件。
 - `PUT /api/zones/{id}/transfer-settings`：配置 AXFR/IXFR 来源 CIDR 与 TSIG HMAC-SHA256 key；两项授权同时满足才允许传送。更换 key 时提供 Base64 密钥；密钥留空保留原值，清空 key 名可删除。
 - `PUT /api/zones/{id}/transfer-acl`：兼容旧接口，只配置来源 CIDR；留空时拒绝所有区域传送。若该区域启用 TSIG，旧接口不会更改 TSIG 设置。
-- `POST /api/zones/{id}/records`：新增 A、AAAA、CNAME、MX、NS 或 TXT 记录；`POST /api/zones/{id}/records/{record_id}/delete` 删除记录。
+- `POST /api/zones/{id}/records`：新增权威记录；`PUT /api/zones/{id}/records/{record_id}` 编辑记录；`POST /api/zones/{id}/records/{record_id}/delete` 删除记录。新增和编辑均校验区域内名称、记录值和类型冲突；内容变更会备份区域快照并递增 SOA serial，相同内容的重复保存不会递增 serial。
 - `POST /api/zones/{id}/enable|disable|delete`：启停或删除权威区域。
 - `POST /api/upstreams`、`POST /api/upstreams/{name}/delete`：维护上游组。
 - `POST /api/upstreams/test`：不保存配置，使用 `example.com. A` 并行验证上游组中的所有端点，返回可达状态、RCODE 和延迟。

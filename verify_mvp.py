@@ -610,8 +610,17 @@ def main() -> None:
         assert status == 201
         zone = next(item for item in added_record["state"]["zones"] if item["id"] == zone_id)
         assert zone["serial"] == initial_serial + 1
+        www_a_record = next(record for record in zone["records"] if record["owner_label"] == "www" and record["type"] == "A")
+        status, edited_record = _api(base, f"/api/zones/{zone_id}/records/{www_a_record['id']}", {"owner": "www", "type": "A", "value": "192.0.2.81", "ttl": 180}, method="PUT")
+        assert status == 200
+        edited_zone = next(item for item in edited_record["state"]["zones"] if item["id"] == zone_id)
+        assert edited_zone["serial"] == initial_serial + 2
+        status, unchanged_record = _api(base, f"/api/zones/{zone_id}/records/{www_a_record['id']}", {"owner": "www", "type": "A", "value": "192.0.2.81", "ttl": 180}, method="PUT")
+        assert status == 200 and next(item for item in unchanged_record["state"]["zones"] if item["id"] == zone_id)["serial"] == initial_serial + 2
         status, added_aaaa = _api(base, f"/api/zones/{zone_id}/records", {"owner": "www", "type": "AAAA", "value": "2001:db8::80", "ttl": 120})
         assert status == 201
+        status, _ = _api(base, f"/api/zones/{zone_id}/records/{www_a_record['id']}", {"owner": "www", "type": "CNAME", "value": "alias-target", "ttl": 180}, method="PUT")
+        assert status == 400
         status, added_alias = _api(base, f"/api/zones/{zone_id}/records", {"owner": "alias", "type": "CNAME", "value": "www", "ttl": 90})
         assert status == 201
         status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": "alias", "type": "A", "value": "192.0.2.81", "ttl": 120})
@@ -667,8 +676,8 @@ def main() -> None:
         public_zone_wire = runtime.answer(dns.message.make_query("www.hosted.example.test", "A").to_wire(), "203.0.113.25")
         public_zone_answer = dns.message.from_wire(public_zone_wire)
         assert public_zone_answer.rcode() == dns.rcode.NOERROR and public_zone_answer.flags & dns.flags.AA
-        assert public_zone_answer.answer[0][0].address == "192.0.2.80"
-        assert authority_a_v6.answer[0][0].address == "192.0.2.80" and authority_a_v6.flags & dns.flags.AA
+        assert public_zone_answer.answer[0][0].address == "192.0.2.81"
+        assert authority_a_v6.answer[0][0].address == "192.0.2.81" and authority_a_v6.flags & dns.flags.AA
         assert authority_aaaa.answer[0][0].address == "2001:db8::80" and authority_aaaa.flags & dns.flags.AA
         assert authority_cname.answer[0][0].rdtype == dns.rdatatype.CNAME and authority_cname.flags & dns.flags.AA
         assert authority_cname.answer[0][0].target.to_text() == "www.hosted.example.test."
@@ -680,7 +689,7 @@ def main() -> None:
         assert authority_srv.answer[0][0].target.to_text() == "sip.hosted.example.test."
         assert all(answer.answer and answer.flags & dns.flags.AA for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb))
         assert {answer.answer[0].rdtype for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb)} == {dns.rdatatype.CAA, dns.rdatatype.PTR, dns.rdatatype.SRV, dns.rdatatype.HTTPS, dns.rdatatype.SVCB}
-        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 13
+        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 14
         assert authority_soa.answer[0][0].mname.to_text() == "ns1.hosted.example.test."
         assert child_referral.rcode() == dns.rcode.NOERROR and not (child_referral.flags & dns.flags.AA) and not child_referral.answer
         assert delegation_ns.rcode() == dns.rcode.NOERROR and not (delegation_ns.flags & dns.flags.AA) and not delegation_ns.answer
@@ -927,7 +936,7 @@ def main() -> None:
         imported_doh_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-doh")
         assert imported_doh_group["transport"] == "doh" and imported_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1"
         restored_zone_answer = dns.query.udp(dns.message.make_query("www.hosted.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
-        assert restored_zone_answer.answer[0][0].address == "192.0.2.80" and restored_zone_answer.flags & dns.flags.AA
+        assert restored_zone_answer.answer[0][0].address == "192.0.2.81" and restored_zone_answer.flags & dns.flags.AA
         restored_import_answer = dns.query.udp(dns.message.make_query("www.import.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         assert restored_import_answer.answer[0][0].address == "192.0.2.54" and restored_import_answer.flags & dns.flags.AA
         restored_zone = next(item for item in imported["state"]["zones"] if item["id"] == zone_id)
@@ -1010,6 +1019,7 @@ def main() -> None:
             "ipv4_mapped_v6_cidr_matching": True,
             "ipv6_upstream_forward": True,
             "authoritative_zone_a_aaaa_soa": True,
+            "authoritative_zone_record_edit_and_serial": True,
             "authoritative_dname_redirection_and_yxdomain": True,
             "authoritative_zone_axfr_acl": True,
             "authoritative_zone_tsig_multiframe_axfr_ixfr": True,

@@ -1439,8 +1439,9 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlsplit(self.path).path
         zone_match = re.fullmatch(r"/api/zones/(\d+)/transfer-acl", path)
         transfer_settings_match = re.fullmatch(r"/api/zones/(\d+)/transfer-settings", path)
+        zone_record_match = re.fullmatch(r"/api/zones/(\d+)/records/(\d+)", path)
         policy_match = re.fullmatch(r"/api/policies/(\d+)", path)
-        if not zone_match and not transfer_settings_match and not policy_match:
+        if not zone_match and not transfer_settings_match and not zone_record_match and not policy_match:
             return self.send_json(404, {"error": "接口不存在。"})
         try:
             payload = self.read_json()
@@ -1448,13 +1449,15 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.update_zone_transfer_acl(int(zone_match.group(1)), payload)
             if transfer_settings_match:
                 return self.update_zone_transfer_settings(int(transfer_settings_match.group(1)), payload)
+            if zone_record_match:
+                return self.update_zone_record(int(zone_record_match.group(1)), int(zone_record_match.group(2)), payload)
             if policy_match:
                 return self.update_policy(int(policy_match.group(1)), payload)
             return self.send_json(404, {"error": "接口不存在。"})
         except ValueError as exc:
             return self.send_json(400, {"error": str(exc)})
         except sqlite3.IntegrityError:
-            return self.send_json(409, {"error": "策略名称已存在。"})
+            return self.send_json(409, {"error": "策略或区域记录已存在。"})
 
     def create_policy(self, payload: dict) -> None:
         policy = normalize_policy(payload)
@@ -1629,6 +1632,39 @@ class Handler(SimpleHTTPRequestHandler):
             record_zone_snapshot(db, zone_id)
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"区域「{zone['name']}」新增 {record['owner']} {record['type']} 记录，SOA serial={serial}", "管理员", stamp))
         return self.send_json(201, {"state": read_state()})
+
+    def update_zone_record(self, zone_id: int, record_id: int, payload: dict) -> None:
+        stamp = now_text()
+        with connect() as db:
+            zone = db.execute("SELECT * FROM zones WHERE id=?", (zone_id,)).fetchone()
+            current = db.execute("SELECT * FROM zone_records WHERE id=? AND zone_id=?", (record_id, zone_id)).fetchone()
+            if zone is None or current is None:
+                return self.send_json(404, {"error": "区域或记录不存在。"})
+            record = normalize_zone_record(payload, zone["name"])
+            existing_records = [
+                dict(row) for row in db.execute("SELECT id,owner,type,value,ttl FROM zone_records WHERE zone_id=?", (zone_id,))
+                if row["id"] != record_id
+            ]
+            validate_zone_record_set(zone["name"], existing_records + [record])
+            if current["owner"] == zone["name"] + "." and current["type"] == "NS" and (
+                record["owner"] != zone["name"] + "." or record["type"] != "NS"
+            ):
+                remaining_apex_ns = any(item["owner"] == zone["name"] + "." and item["type"] == "NS" for item in existing_records)
+                if not remaining_apex_ns:
+                    raise ValueError("区域顶点至少保留一条 NS 记录。")
+            if all(current[key] == record[key] for key in ("owner", "type", "value", "ttl")):
+                return self.send_json(200, {"state": read_state()})
+            save_revision(db, f"修改区域记录 {zone['name']} 前", stamp)
+            record_zone_snapshot(db, zone_id)
+            db.execute(
+                "UPDATE zone_records SET owner=?,type=?,value=?,ttl=? WHERE id=? AND zone_id=?",
+                (record["owner"], record["type"], record["value"], record["ttl"], record_id, zone_id),
+            )
+            serial = (zone["serial"] + 1) % 4294967296
+            db.execute("UPDATE zones SET serial=?,updated_at=? WHERE id=?", (serial, stamp, zone_id))
+            record_zone_snapshot(db, zone_id)
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"区域「{zone['name']}」修改 {record['owner']} {record['type']} 记录，SOA serial={serial}", "管理员", stamp))
+        return self.send_json(200, {"state": read_state()})
 
     def delete_zone_record(self, zone_id: int, record_id: int) -> None:
         stamp = now_text()

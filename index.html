@@ -355,9 +355,10 @@
 
   <dialog id="recordModal">
     <form id="recordForm">
-      <div class="modal-head"><div><h3>添加区域记录</h3><p id="recordZoneNote">SOA 由服务生成</p></div><button class="close" type="button" onclick="document.getElementById('recordModal').close()" aria-label="关闭">×</button></div>
+      <div class="modal-head"><div><h3 id="recordModalTitle">添加区域记录</h3><p id="recordZoneNote">SOA 由服务生成</p></div><button class="close" type="button" onclick="document.getElementById('recordModal').close()" aria-label="关闭">×</button></div>
       <div class="modal-body">
         <input id="recordZoneId" type="hidden">
+        <input id="recordId" name="record_id" type="hidden">
         <div class="form-grid">
           <div class="field"><label for="recordOwner">记录名称</label><input id="recordOwner" name="owner" required placeholder="@ 或 www"></div>
           <div class="field"><label for="recordType">记录类型</label><select id="recordType" name="type"><option>A</option><option>AAAA</option><option>CAA</option><option>CNAME</option><option>DNAME</option><option>HTTPS</option><option>MX</option><option>NS</option><option>PTR</option><option>SRV</option><option>SVCB</option><option>TXT</option></select></div>
@@ -541,7 +542,7 @@
       const expandedZones = new Set([...document.querySelectorAll('#zoneTable details[open]')].map(details => details.dataset.zone));
       document.getElementById('zoneTotal').textContent = `· ${zones.length} 个`;
       document.getElementById('zoneTable').innerHTML = zones.length ? zones.map(zone => {
-        const records = (zone.records || []).map(record => `<tr><td>${esc(record.owner_label)}</td><td>${esc(record.type)}</td><td class="name">${esc(record.value)}</td><td>${esc(record.ttl)}s</td><td><button class="row-action" onclick="deleteZoneRecord(${zone.id}, ${record.id})">删除</button></td></tr>`).join('');
+        const records = (zone.records || []).map(record => `<tr><td>${esc(record.owner_label)}</td><td>${esc(record.type)}</td><td class="name">${esc(record.value)}</td><td>${esc(record.ttl)}s</td><td><button class="row-action" onclick="openRecordModal(${zone.id}, ${record.id})">编辑</button> <button class="row-action" onclick="deleteZoneRecord(${zone.id}, ${record.id})">删除</button></td></tr>`).join('');
         return `<tr><td class="name">${esc(zone.name)}<span class="sub">SOA ${esc(zone.mname)}</span></td><td>${esc(zone.record_count)}</td><td>${esc(zone.serial)}</td><td><span class="status ${zone.status === '启用' ? '' : 'warn'}">${esc(zone.status)}</span></td><td>${esc(shortLogTime(zone.updated_at))}</td><td>${window.apiConnected ? `<button class="row-action" onclick="exportZone(${zone.id})">导出</button> <button class="row-action" onclick="openRecordModal(${zone.id})">添加记录</button> <button class="row-action" onclick="editZoneTransferAcl(${zone.id})">传送设置</button> <button class="row-action" onclick="zoneAction(${zone.id}, '${zone.status === '启用' ? 'disable' : 'enable'}')">${zone.status === '启用' ? '停用' : '启用'}</button> <button class="row-action" onclick="zoneAction(${zone.id}, 'delete')">删除区域</button>` : ''}</td></tr><tr><td colspan="6"><details data-zone="${zone.id}" ${expandedZones.has(String(zone.id)) ? 'open' : ''}><summary>查看记录（${zone.record_count}）</summary><table><thead><tr><th>名称</th><th>类型</th><th>记录值</th><th>TTL</th><th></th></tr></thead><tbody>${records}</tbody></table></details></td></tr>`;
       }).join('') : '<tr><td colspan="6" class="empty">暂无权威区域；连接本机 API 后可创建区域</td></tr>';
       if (runtime?.endpoint) document.getElementById('dnsEndpointNote').textContent = `本机 DNS 入口 ${runtime.endpoint}（UDP/TCP）；默认上游组需由你配置。`;
@@ -805,13 +806,23 @@
       document.getElementById('zoneImportError').textContent = '';
       document.getElementById('zoneImportModal').showModal();
     }
-    function openRecordModal(zoneId) {
+    function openRecordModal(zoneId, recordId = null) {
       const zone = state.zones.find(item => item.id === zoneId);
       if (!zone) return;
+      const record = recordId === null ? null : (zone.records || []).find(item => item.id === recordId);
+      if (recordId !== null && !record) return;
       document.getElementById('recordForm').reset();
       document.getElementById('recordZoneId').value = zoneId;
+      document.getElementById('recordId').value = record ? record.id : '';
+      document.getElementById('recordModalTitle').textContent = record ? '编辑区域记录' : '添加区域记录';
       document.getElementById('recordZoneNote').textContent = `${zone.name} · SOA 由服务生成`;
       document.getElementById('recordError').textContent = '';
+      if (record) {
+        document.getElementById('recordOwner').value = record.owner_label;
+        document.getElementById('recordType').value = record.type;
+        document.getElementById('recordValue').value = record.value;
+        document.getElementById('recordTtl').value = record.ttl;
+      }
       syncRecordValueHelp();
       document.getElementById('recordModal').showModal();
     }
@@ -1056,14 +1067,15 @@
       event.preventDefault();
       const form = new FormData(event.currentTarget), error = document.getElementById('recordError');
       const zoneId = Number(document.getElementById('recordZoneId').value);
+      const recordId = String(form.get('record_id') || '').trim();
       if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后管理区域记录。'; return; }
       try {
-        const response = await fetch(`/api/zones/${zoneId}/records`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({owner:String(form.get('owner')).trim(),type:String(form.get('type')),value:String(form.get('value')).trim(),ttl:Number(form.get('ttl'))})});
+        const response = await fetch(`/api/zones/${zoneId}/records${recordId ? `/${recordId}` : ''}`, {method:recordId ? 'PUT' : 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({owner:String(form.get('owner')).trim(),type:String(form.get('type')),value:String(form.get('value')).trim(),ttl:Number(form.get('ttl'))})});
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || '记录保存失败');
         applyServerState(result.state);
         document.getElementById('recordModal').close();
-        toast('区域记录已保存，SOA serial 已递增');
+        toast(recordId ? '区域记录已更新，SOA serial 已递增' : '区域记录已保存，SOA serial 已递增');
       } catch (saveError) { error.textContent = saveError.message; }
     });
     document.getElementById('policyForm').addEventListener('submit', async event => {
