@@ -100,6 +100,22 @@ def compile_fragment(artifact: dict) -> dict:
             selectors.append("QTypeRule(DNSQType.A)")
             lua_addresses = "{" + ", ".join(lua_string(address) for address in addresses) + "}"
             action = f"SpoofAction({lua_addresses}, {{ttl={ttl}}})"
+        elif action_type == "return_aaaa_pool":
+            raw_addresses = decision.get("addresses", [])
+            if not isinstance(raw_addresses, list) or len(raw_addresses) < 2 or len(raw_addresses) > 16:
+                raise ValueError(f"策略「{policy.get('name', '')}」的 AAAA 轮询地址数量无效。")
+            try:
+                addresses = [ipaddress.IPv6Address(address) for address in raw_addresses]
+            except (ValueError, TypeError):
+                raise ValueError(f"策略「{policy.get('name', '')}」包含无效的 AAAA 轮询地址。")
+            if any(address.scope_id is not None for address in addresses):
+                raise ValueError(f"策略「{policy.get('name', '')}」的 AAAA 轮询地址不能使用带接口范围的 IPv6 地址。")
+            normalized_addresses = [str(address) for address in addresses]
+            if len(set(normalized_addresses)) != len(normalized_addresses):
+                raise ValueError(f"策略「{policy.get('name', '')}」的 AAAA 轮询地址不能重复。")
+            selectors.append("QTypeRule(DNSQType.AAAA)")
+            lua_addresses = "{" + ", ".join(lua_string(address) for address in normalized_addresses) + "}"
+            action = f"SpoofAction({lua_addresses}, {{ttl={ttl}}})"
         elif action_type == "block_nxdomain":
             action = "RCodeAction(DNSRCode.NXDOMAIN)"
         elif action_type == "block_refused":
@@ -134,12 +150,12 @@ def compile_fragment(artifact: dict) -> dict:
         "当前输出仅为规则片段，未通过目标 dnsdist 版本的配置语法检查，不可直接加载。",
         "上游组必须先在完整 dnsdist 配置中定义并绑定后端服务器。",
         "egress_line 当前只保留为策略元数据；本片段不会配置物理出口或路由。",
-        "固定 A、固定 AAAA 和多地址 A 轮询动作分别只匹配各自地址类型；其他类型继续走后续默认规则。",
+        "固定 A、固定 AAAA 与多地址轮询动作分别只匹配各自地址类型；其他类型继续走后续默认规则。",
     ]
     if skipped:
         warnings.append("已排除未启用/待复核策略：" + "、".join(skipped))
     if health_checked_pools:
-        warnings.append("A 轮询健康检查仅由本机 Python DNS 运行时执行；生成的 dnsdist 规则片段不会检测或摘除故障目标。")
+        warnings.append("A/AAAA 轮询健康检查仅由本机 Python DNS 运行时执行；生成的 dnsdist 规则片段不会检测或摘除故障目标。")
     if scheduled_policies:
         warnings.append("dnsdist 规则片段不支持时间调度，以下策略已排除；它们仅由本机 Python DNS 运行时执行：" + "、".join(scheduled_policies))
     return {

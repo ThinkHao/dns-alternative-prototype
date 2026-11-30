@@ -65,6 +65,10 @@ class _HealthTCPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = False
 
 
+class _HealthTCP6Server(_HealthTCPServer):
+    address_family = socket.AF_INET6
+
+
 class _HealthHTTPHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(503 if self.path == "/fail" else 200)
@@ -274,6 +278,7 @@ def main() -> None:
     ipv6_runtime = None
     dualstack_runtime = None
     health_tcp = None
+    health_tcp6 = None
     health_http = None
     server.RUNTIME = runtime
     http = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -853,6 +858,19 @@ def main() -> None:
         assert set(balanced_addresses) == {"192.0.2.101", "192.0.2.102"} and next_balanced_addresses == list(reversed(balanced_addresses)), f"A 轮询顺序异常：{balanced_addresses} -> {next_balanced_addresses}"
         balance_aaaa = dns.query.udp(dns.message.make_query("balance.example.test", "AAAA"), "127.0.0.1", port=listen_port, timeout=2)
         assert balance_aaaa.answer[0][0].address == "2001:db8::8"
+        status, _ = _api(base, "/api/policies", {"name": "混合地址轮询校验", "domain": "mixed-pool.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer_pool", "target": "192.0.2.103,2001:db8::103", "priority": 700, "ttl": 30})
+        assert status == 400
+        status, aaaa_pool = _api(base, "/api/policies", {"name": "AAAA 多地址轮询验证", "domain": "balance-v6.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer_pool", "target": "2001:0db8::101, 2001:db8:0:0::102", "priority": 700, "ttl": 30})
+        assert status == 201 and aaaa_pool["policy"]["target"] == "2001:db8::101,2001:db8::102"
+        status, _ = _api(base, f"/api/policies/{aaaa_pool['policy']['id']}/enable", {})
+        assert status == 200
+        balance_v6_one = dns.query.udp(dns.message.make_query("balance-v6.example.test", "AAAA"), "127.0.0.1", port=listen_port, timeout=2)
+        balance_v6_two = dns.query.udp(dns.message.make_query("balance-v6.example.test", "AAAA"), "127.0.0.1", port=listen_port, timeout=2)
+        balanced_v6_addresses = [rdata.address for rdata in balance_v6_one.answer[0]]
+        next_balanced_v6_addresses = [rdata.address for rdata in balance_v6_two.answer[0]]
+        assert set(balanced_v6_addresses) == {"2001:db8::101", "2001:db8::102"} and next_balanced_v6_addresses == list(reversed(balanced_v6_addresses))
+        balance_v6_a = dns.query.udp(dns.message.make_query("balance-v6.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        assert balance_v6_a.answer[0][0].address == "203.0.113.8"
 
         health_tcp = _HealthTCPServer(("127.0.0.1", 0), _HealthTCPHandler)
         health_thread = threading.Thread(target=health_tcp.serve_forever, daemon=True)
@@ -870,6 +888,25 @@ def main() -> None:
         assert health_state.get("healthy") == ["127.0.0.1"] and health_state.get("unhealthy") == ["127.0.0.2"], health_state
         health_answer = dns.query.udp(dns.message.make_query("health.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         assert [record.address for record in health_answer.answer[0]] == ["127.0.0.1"]
+        health_tcp6 = _HealthTCP6Server(("::1", 0), _HealthTCPHandler)
+        health_tcp6_thread = threading.Thread(target=health_tcp6.serve_forever, daemon=True)
+        health_tcp6_thread.start()
+        status, health_pool6 = _api(base, "/api/policies", {"name": "IPv6 TCP 健康摘除验证", "domain": "health-v6.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer_pool", "target": "::1,::2", "probe_port": health_tcp6.server_address[1], "probe_interval": 5, "priority": 710, "ttl": 30})
+        assert status == 201
+        health_policy6_id = health_pool6["policy"]["id"]
+        status, _ = _api(base, f"/api/policies/{health_policy6_id}/enable", {})
+        assert status == 200
+        health_deadline = time.monotonic() + 4
+        health_state6 = runtime.info()["target_health"].get(str(health_policy6_id), {})
+        while health_deadline > time.monotonic() and len(health_state6.get("healthy", [])) + len(health_state6.get("unhealthy", [])) < 2:
+            time.sleep(0.05)
+            health_state6 = runtime.info()["target_health"].get(str(health_policy6_id), {})
+        assert health_state6.get("healthy") == ["::1"] and health_state6.get("unhealthy") == ["::2"], health_state6
+        health_answer6 = dns.query.udp(dns.message.make_query("health-v6.example.test", "AAAA"), "127.0.0.1", port=listen_port, timeout=2)
+        assert [record.address for record in health_answer6.answer[0]] == ["::1"]
+        health_tcp6.shutdown()
+        health_tcp6.server_close()
+        health_tcp6 = None
         health_tcp.shutdown()
         health_tcp.server_close()
         health_tcp = None
@@ -996,6 +1033,7 @@ def main() -> None:
         assert any(row[2] == "route.example.test" and row[5] == "默认上游" for row in logs)
         assert any(row[2] == "www.route.example.test" and row[5] == "教育网" for row in logs)
         assert any(row[2] == "balance.example.test" and row[7] == "A 轮询" for row in logs)
+        assert any(row[2] == "balance-v6.example.test" and row[7] == "AAAA 轮询" for row in logs)
         assert any(row[2] == "denied.example.test" and row[4] == "REFUSED" and row[7] == "策略拦截" for row in logs)
         with server.connect() as db:
             stamp = server.now_text()
@@ -1071,6 +1109,8 @@ def main() -> None:
             "default_forward_tcp": True,
             "tcp_persistent_connection_two_queries": True,
             "policy_a_multi_address_round_robin": True,
+            "policy_aaaa_multi_address_round_robin": True,
+            "ipv6_target_health_check": True,
             "tcp_health_check_removes_failed_pool_targets": True,
             "tcp_health_all_failed_falls_back_to_upstream": True,
             "http_health_check_uses_get_path_and_2xx_status": True,
@@ -1122,6 +1162,9 @@ def main() -> None:
         if health_tcp:
             health_tcp.shutdown()
             health_tcp.server_close()
+        if health_tcp6:
+            health_tcp6.shutdown()
+            health_tcp6.server_close()
         if health_http:
             health_http.shutdown()
             health_http.server_close()

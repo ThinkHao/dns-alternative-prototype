@@ -361,10 +361,11 @@ class DnsRuntime:
             matches = qname != root and qname.endswith("." + root) if suffix_policy else qname == root
             if not matches:
                 continue
-            if row["action_type"] in {"answer", "answer_pool"} and qtype != "A":
-                continue
-            if row["action_type"] == "answer_aaaa" and qtype != "AAAA":
-                continue
+            if row["action_type"] in {"answer", "answer_aaaa", "answer_pool"}:
+                pool_aaaa = row["action_type"] == "answer_pool" and ":" in row["target"].split(",", 1)[0]
+                expected_qtype = "AAAA" if row["action_type"] == "answer_aaaa" or pool_aaaa else "A"
+                if qtype != expected_qtype:
+                    continue
             candidates.append({**dict(row), "prefix": network.prefixlen, "exact": not suffix_policy, "domain_length": len(root)})
         candidates.sort(key=lambda row: (-row["priority"], -row["prefix"], -int(row["exact"]), -row["domain_length"], row["id"]))
         return candidates
@@ -899,8 +900,8 @@ class DnsRuntime:
                 return response.to_wire()
             if policy and policy["action_type"] == "answer_pool":
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
-                response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "A", *self._ordered_policy_addresses(policy)))
-                self._log(client_ip, qname, qtype, "A 轮询", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
+                response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", qtype, *self._ordered_policy_addresses(policy)))
+                self._log(client_ip, qname, qtype, f"{qtype} 轮询", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
                 # dnspython shuffles RRset data by default; preserve the rotated order.
                 return response.to_wire(want_shuffle=False)
 

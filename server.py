@@ -743,13 +743,18 @@ def normalize_policy(payload: dict) -> dict:
     elif action_type == "answer_pool":
         raw_addresses = [value for value in re.split(r"[,;\s]+", target) if value]
         if len(raw_addresses) < 2 or len(raw_addresses) > 16:
-            raise ValueError("A 轮询策略需要 2 至 16 个 IPv4 地址。")
+            raise ValueError("A/AAAA 轮询策略需要 2 至 16 个地址。")
         try:
-            addresses = [str(ipaddress.IPv4Address(value)) for value in raw_addresses]
-        except ValueError:
-            raise ValueError("A 轮询策略中的每个目标都必须是有效的 IPv4 地址。")
+            parsed_addresses = [ipaddress.ip_address(value) for value in raw_addresses]
+        except ValueError as exc:
+            raise ValueError("轮询策略中的每个目标都必须是有效的 IPv4 或 IPv6 地址。") from exc
+        if len({address.version for address in parsed_addresses}) != 1:
+            raise ValueError("同一轮询策略不能混用 IPv4 和 IPv6 地址。")
+        if any(isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None for address in parsed_addresses):
+            raise ValueError("AAAA 轮询地址不能使用带接口范围的 IPv6 地址。")
+        addresses = [str(address) for address in parsed_addresses]
         if len(set(addresses)) != len(addresses):
-            raise ValueError("A 轮询策略不能包含重复地址。")
+            raise ValueError("轮询策略不能包含重复地址。")
         target = ",".join(addresses)
     elif action_type == "forward":
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", target):
@@ -763,7 +768,7 @@ def normalize_policy(payload: dict) -> dict:
     if probe_port < 0 or probe_port > 65535:
         raise ValueError("TCP 健康检查端口必须为 0 至 65535；0 表示关闭。")
     if action_type != "answer_pool" and probe_port:
-        raise ValueError("TCP 健康检查仅适用于 A 多地址轮询策略。")
+        raise ValueError("TCP 健康检查仅适用于 A/AAAA 多地址轮询策略。")
     if probe_type not in {"tcp", "http"}:
         raise ValueError("健康检查类型仅支持 TCP 或 HTTP。")
     if probe_type == "http" and probe_port:
@@ -1127,7 +1132,7 @@ def build_artifact() -> dict:
                          if row["action_type"] == "answer"
                          else {"type": "return_aaaa", "address": row["target"]}
                          if row["action_type"] == "answer_aaaa"
-                         else {"type": "return_a_pool", "addresses": row["target"].split(",")}
+                         else {"type": "return_aaaa_pool" if ":" in row["target"] else "return_a_pool", "addresses": row["target"].split(",")}
                          if row["action_type"] == "answer_pool"
                          else {"type": "forward_group", "group": row["target"]}
                          if row["action_type"] == "forward"

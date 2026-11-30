@@ -12,7 +12,7 @@
 - 上游组支持 DNS-over-HTTPS，可配置完整 HTTPS 端点 URL、可选 bootstrap IP，并验证证书链和端点主机名。
 - 控制台可在保存前并行测试上游组中的每个端点，展示 DNS 响应码和耗时；诊断请求不会修改配置。
 - 客户端入口支持 `/dns-query` 上的 DNS-over-HTTPS GET/POST；HTTPS 由同机反向代理终止，递归 ACL 使用经过验证的转发客户端 IP。
-- 增加 NXDOMAIN / REFUSED 域名拦截、A 多地址轮询和可选 TCP / HTTP 健康检查。
+- 增加 NXDOMAIN / REFUSED 域名拦截、A/AAAA 多地址轮询和可选 TCP / HTTP 健康检查。
 - 解析策略支持按星期和服务器本地时间调度，包含起始时刻、不包含结束时刻，并可跨午夜；dnsdist 预览会排除这类规则。
 - 查询日志支持在最近 2000 条留存窗口内检索，并按 100 条分页浏览。
 - 增加 Prometheus `/metrics` 低基数指标。
