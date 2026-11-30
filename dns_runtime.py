@@ -40,6 +40,10 @@ DEFAULT_RECURSION_ALLOW_CIDRS = (
 )
 DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
+UPSTREAM_QUERY_ERRORS = (dns.exception.DNSException, OSError, ValueError)
+_HTTPX2 = getattr(dns.query, "httpx2", None)
+if _HTTPX2:
+    UPSTREAM_QUERY_ERRORS += (_HTTPX2.RequestError,)
 
 
 def now_text() -> str:
@@ -391,7 +395,7 @@ class DnsRuntime:
             return None
         query_wire = bytearray(query.to_wire())
         query_wire[:2] = b"\x00\x00"
-        servers = tuple((server["address"], server["port"]) for server in group["servers"])
+        servers = tuple((server["address"], server["port"], server.get("bootstrap_address", "")) for server in group["servers"])
         return group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""), servers, bytes(query_wire)
 
     @staticmethod
@@ -553,7 +557,15 @@ class DnsRuntime:
             response = None
             for server in self._ordered_servers(group):
                 try:
-                    if group.get("transport", "udp") == "tls":
+                    if group.get("transport", "udp") == "doh":
+                        response = dns.query.https(
+                            query,
+                            where=server["address"],
+                            timeout=self.timeout,
+                            verify=True,
+                            bootstrap_address=server.get("bootstrap_address"),
+                        )
+                    elif group.get("transport", "udp") == "tls":
                         response = dns.query.tls(
                             query,
                             where=server["address"],
@@ -570,7 +582,7 @@ class DnsRuntime:
                             timeout=self.timeout,
                         )
                     break
-                except (dns.exception.DNSException, OSError):
+                except UPSTREAM_QUERY_ERRORS:
                     response = None
             if response is None:
                 response = self._servfail(query)

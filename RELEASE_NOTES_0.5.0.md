@@ -4,6 +4,7 @@
 
 - 支持 IPv6 客户端策略、IPv6 上游与 IPv6 监听；提供本机权威区域和 BIND 区域文件导入/导出。
 - 上游转发支持 DNS-over-TLS，默认端口 853，并验证证书链与主机名。
+- 上游组支持 DNS-over-HTTPS，可配置完整 HTTPS 端点 URL、可选 bootstrap IP，并验证证书链和端点主机名。
 - 客户端入口支持 `/dns-query` 上的 DNS-over-HTTPS GET/POST；HTTPS 由同机反向代理终止，递归 ACL 使用经过验证的转发客户端 IP。
 - 增加 NXDOMAIN / REFUSED 域名拦截、A 多地址轮询和可选 TCP / HTTP 健康检查。
 - 增加 Prometheus `/metrics` 低基数指标。

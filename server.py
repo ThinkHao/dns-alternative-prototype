@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import dns.flags
 import dns.exception
@@ -492,9 +492,11 @@ def normalize_upstream(payload: dict) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name):
         raise ValueError("上游组名称只能包含字母、数字、点、下划线和连字符。")
     transport = str(payload.get("transport", "udp")).strip().lower()
-    if transport not in {"udp", "tls"}:
-        raise ValueError("上游传输方式只支持 UDP/TCP 回退或 DNS-over-TLS。")
+    if transport not in {"udp", "tls", "doh"}:
+        raise ValueError("上游传输方式只支持 UDP/TCP 回退、DNS-over-TLS 或 DNS-over-HTTPS。")
     tls_server_name = str(payload.get("tls_server_name", "")).strip().rstrip(".")
+    if transport == "doh" and tls_server_name:
+        raise ValueError("DoH 服务器主机名必须包含在 HTTPS 端点 URL 中。")
     if tls_server_name:
         try:
             tls_server_name = str(ipaddress.ip_address(tls_server_name))
@@ -508,10 +510,56 @@ def normalize_upstream(payload: dict) -> dict:
                 raise ValueError("TLS 证书名称必须是有效的主机名。")
     raw_servers = payload.get("servers")
     if not isinstance(raw_servers, list) or not 1 <= len(raw_servers) <= 8:
-        raise ValueError("每个上游组需要配置 1 至 8 个 IPv4 或 IPv6 DNS 服务器。")
+        raise ValueError("每个上游组需要配置 1 至 8 个 DNS 服务器或 HTTPS 端点。")
     servers = []
-    default_port = 853 if transport == "tls" else 53
+    default_port = {"udp": 53, "tls": 853, "doh": 443}[transport]
     for raw in raw_servers:
+        if transport == "doh":
+            endpoint = str(raw.get("address", "") if isinstance(raw, dict) else raw).strip()
+            bootstrap_address = str(raw.get("bootstrap_address", "")).strip() if isinstance(raw, dict) else ""
+            if any(ord(char) < 33 for char in endpoint):
+                raise ValueError("DoH 端点 URL 不能包含空白或控制字符。")
+            try:
+                parsed = urlsplit(endpoint)
+                host = parsed.hostname or ""
+                port = parsed.port if parsed.port is not None else default_port
+            except ValueError:
+                raise ValueError("DoH 端点必须是有效的 HTTPS URL。")
+            if parsed.scheme.lower() != "https" or not parsed.netloc or not host or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+                raise ValueError("DoH 端点必须是无凭据、无查询参数的 HTTPS URL。")
+            if "%" in host:
+                raise ValueError("DoH 端点主机名不能包含接口作用域标识。")
+            if isinstance(raw, dict) and raw.get("port") not in (None, "", port):
+                try:
+                    if int(raw["port"]) != port:
+                        raise ValueError("DoH 自定义端口请直接写在 HTTPS URL 中。")
+                except (TypeError, ValueError):
+                    raise ValueError("DoH 自定义端口请直接写在 HTTPS URL 中。")
+            try:
+                normalized_host = str(ipaddress.ip_address(host))
+            except ValueError:
+                try:
+                    normalized_host = host.encode("idna").decode("ascii").lower().rstrip(".")
+                except UnicodeError:
+                    raise ValueError("DoH 端点主机名格式不正确。")
+                labels = normalized_host.split(".")
+                if len(normalized_host) > 253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+                    raise ValueError("DoH 端点主机名必须是有效的主机名。")
+            if port < 1 or port > 65535:
+                raise ValueError("DoH 端点端口必须为 1 至 65535。")
+            netloc_host = f"[{normalized_host}]" if ":" in normalized_host else normalized_host
+            netloc = netloc_host if port == 443 else f"{netloc_host}:{port}"
+            server = {"address": urlunsplit(("https", netloc, parsed.path or "/dns-query", "", "")), "port": port}
+            if bootstrap_address:
+                if "%" in bootstrap_address:
+                    raise ValueError("DoH 引导地址不能包含接口作用域标识。")
+                try:
+                    server["bootstrap_address"] = str(ipaddress.ip_address(bootstrap_address))
+                except ValueError:
+                    raise ValueError("DoH 引导地址必须是有效的 IPv4 或 IPv6 地址。")
+            if server not in servers:
+                servers.append(server)
+            continue
         if isinstance(raw, str):
             server_text = raw.strip()
             if server_text.startswith("["):
