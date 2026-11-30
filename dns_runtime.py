@@ -302,7 +302,8 @@ class DnsRuntime:
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
                 response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "A", *self._ordered_policy_addresses(policy)))
                 self._log(client_ip, qname, qtype, "A 轮询", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
-                return response.to_wire()
+                # dnspython shuffles RRset data by default; preserve the rotated order.
+                return response.to_wire(want_shuffle=False)
 
             group_name = policy["target"] if policy else None
             group = self._get_group(group_name)
