@@ -34,24 +34,7 @@ class _MockUDPHandler(socketserver.BaseRequestHandler):
         sock.sendto(_mock_response(wire), self.client_address)
 
 
-class _MockTCPHandler(socketserver.StreamRequestHandler):
-    def handle(self):
-        prefix = self.rfile.read(2)
-        if len(prefix) != 2:
-            return
-        length = struct.unpack("!H", prefix)[0]
-        wire = self.rfile.read(length)
-        if len(wire) == length:
-            response = _mock_response(wire)
-            self.wfile.write(struct.pack("!H", len(response)) + response)
-
-
 class _UDPServer(socketserver.ThreadingUDPServer):
-    daemon_threads = True
-    allow_reuse_address = False
-
-
-class _TCPServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = False
 
@@ -102,25 +85,9 @@ def _verify_legacy_migration() -> None:
 def main() -> None:
     _verify_legacy_migration()
     server.init_db()
-    mock_udp = mock_tcp = None
-    for _ in range(30):
-        candidate_udp = _UDPServer(("127.0.0.1", 0), _MockUDPHandler)
-        try:
-            candidate_tcp = _TCPServer(("127.0.0.1", candidate_udp.server_address[1]), _MockTCPHandler)
-        except OSError:
-            candidate_udp.server_close()
-            continue
-        mock_udp, mock_tcp = candidate_udp, candidate_tcp
-        break
-    if mock_udp is None or mock_tcp is None:
-        raise RuntimeError("Could not reserve a shared mock DNS UDP/TCP port after 30 attempts.")
+    mock_udp = _UDPServer(("127.0.0.1", 0), _MockUDPHandler)
     mock_port = mock_udp.server_address[1]
-    mock_threads = [
-        threading.Thread(target=mock_udp.serve_forever, daemon=True),
-        threading.Thread(target=mock_tcp.serve_forever, daemon=True),
-    ]
-    for thread in mock_threads:
-        thread.start()
+    threading.Thread(target=mock_udp.serve_forever, daemon=True).start()
 
     runtime = DnsRuntime(server.DB_PATH, port=0, timeout=1)
     runtime.start()
@@ -246,8 +213,6 @@ def main() -> None:
         server.RUNTIME = None
         mock_udp.shutdown()
         mock_udp.server_close()
-        mock_tcp.shutdown()
-        mock_tcp.server_close()
         TEMP.cleanup()
 
 
