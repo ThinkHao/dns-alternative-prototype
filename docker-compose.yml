@@ -5,6 +5,8 @@ services:
     environment:
       DNS_ALT_API_HOST: 0.0.0.0
       DNS_ALT_API_PORT: 8765
+      DNS_ALT_ADMIN_PASSWORD: ${DNS_ALT_ADMIN_PASSWORD:-}
+      DNS_ALT_ALLOWED_HOSTS: ${DNS_ALT_ALLOWED_HOSTS:-}
       DNS_ALT_DNS_HOST: ${DNS_ALT_DNS_HOST:-0.0.0.0}
       DNS_ALT_DNS_PORT: 15300
       DNS_ALT_DB_PATH: /data/dns-alternative-prototype.sqlite3

@@ -4,12 +4,17 @@
 from __future__ import annotations
 
 import ipaddress
+import hmac
 import json
 import os
 import re
+import secrets
 import signal
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
+from http.cookies import CookieError, SimpleCookie
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,6 +46,23 @@ if DNS_PORT < 1024 or DNS_PORT > 65535:
 ALLOWED_LINES = {"教育网", "中国电信", "中国联通", "中国移动", "备用线路", "内网"}
 ZONE_RECORD_TYPES = {"A", "AAAA", "CAA", "CNAME", "HTTPS", "MX", "NS", "PTR", "SRV", "SVCB", "TXT"}
 RUNTIME = None
+ADMIN_PASSWORD = os.environ.get("DNS_ALT_ADMIN_PASSWORD") or None
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+ALLOWED_HOSTS = LOOPBACK_HOSTS | {
+    value.strip().lower().rstrip(".")
+    for value in os.environ.get("DNS_ALT_ALLOWED_HOSTS", "").split(",")
+    if value.strip()
+}
+REMOTE_ALLOWED_HOSTS = ALLOWED_HOSTS - LOOPBACK_HOSTS
+if ADMIN_PASSWORD and len(ADMIN_PASSWORD) < 12:
+    raise ValueError("DNS_ALT_ADMIN_PASSWORD 至少需要 12 个字符。")
+if REMOTE_ALLOWED_HOSTS and not ADMIN_PASSWORD:
+    raise ValueError("配置 DNS_ALT_ALLOWED_HOSTS 时必须同时设置 DNS_ALT_ADMIN_PASSWORD。")
+SESSION_COOKIE = "dns_alt_session"
+SESSION_TTL_SECONDS = 8 * 60 * 60
+COOKIE_SECURE = bool(REMOTE_ALLOWED_HOSTS)
+SESSIONS: dict[str, float] = {}
+SESSION_LOCK = threading.Lock()
 
 
 def now_text() -> str:
@@ -844,12 +866,14 @@ class Handler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print(f"[{self.log_date_time_string()}] {fmt % args}")
 
-    def send_json(self, code: int, payload: dict) -> None:
+    def send_json(self, code: int, payload: dict, headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -859,7 +883,84 @@ class Handler(SimpleHTTPRequestHandler):
             hostname = urlsplit(f"//{host}").hostname
         except ValueError:
             return False
-        return hostname in {"127.0.0.1", "localhost", "::1"}
+        return hostname is not None and hostname.lower().rstrip(".") in ALLOWED_HOSTS
+
+    def session_token(self) -> str | None:
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return None
+        morsel = cookie.get(SESSION_COOKIE)
+        return morsel.value if morsel else None
+
+    def authenticated(self) -> bool:
+        if not ADMIN_PASSWORD:
+            return True
+        token = self.session_token()
+        if not token:
+            return False
+        with SESSION_LOCK:
+            expires = SESSIONS.get(token)
+            if expires is None:
+                return False
+            if expires <= time.monotonic():
+                SESSIONS.pop(token, None)
+                return False
+            return True
+
+    def origin_allowed(self) -> bool:
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        try:
+            parsed = urlsplit(origin)
+            origin_host = parsed.hostname.lower().rstrip(".") if parsed.hostname else ""
+        except ValueError:
+            return False
+        if parsed.netloc.lower() != self.headers.get("Host", "").lower():
+            return False
+        if origin_host not in ALLOWED_HOSTS or parsed.scheme not in {"http", "https"}:
+            return False
+        return not COOKIE_SECURE or parsed.scheme == "https"
+
+    def require_auth(self) -> bool:
+        if not self.authenticated():
+            self.send_json(401, {"error": "需要管理员登录。"})
+            return False
+        if ADMIN_PASSWORD and not self.origin_allowed():
+            self.send_json(403, {"error": "请求来源与管理界面不一致。"})
+            return False
+        return True
+
+    def login(self) -> None:
+        if not ADMIN_PASSWORD:
+            return self.send_json(404, {"error": "管理员认证未启用。"})
+        if not self.origin_allowed():
+            return self.send_json(403, {"error": "请求来源与管理界面不一致。"})
+        payload = self.read_json(max_bytes=4096)
+        password = payload.get("password")
+        if not isinstance(password, str) or not hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+            return self.send_json(401, {"error": "管理员密码错误。"})
+        token = secrets.token_urlsafe(32)
+        with SESSION_LOCK:
+            SESSIONS[token] = time.monotonic() + SESSION_TTL_SECONDS
+        cookie = f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
+        if COOKIE_SECURE:
+            cookie += "; Secure"
+        return self.send_json(200, {"authenticated": True}, {"Set-Cookie": cookie})
+
+    def logout(self) -> None:
+        if ADMIN_PASSWORD and not self.origin_allowed():
+            return self.send_json(403, {"error": "请求来源与管理界面不一致。"})
+        token = self.session_token()
+        if token:
+            with SESSION_LOCK:
+                SESSIONS.pop(token, None)
+        cookie = f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+        if COOKIE_SECURE:
+            cookie += "; Secure"
+        return self.send_json(200, {"authenticated": False}, {"Set-Cookie": cookie})
 
     def read_json(self, max_bytes: int = 16_384) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
@@ -877,6 +978,10 @@ class Handler(SimpleHTTPRequestHandler):
         if not self.host_allowed():
             return self.send_json(403, {"error": "仅允许本机访问。"})
         path = urlsplit(self.path).path
+        if path == "/api/session":
+            return self.send_json(200, {"auth_required": bool(ADMIN_PASSWORD), "authenticated": self.authenticated()})
+        if path.startswith("/api/") and path != "/api/health" and not self.require_auth():
+            return
         if path == "/metrics":
             body = prometheus_metrics().encode("utf-8")
             self.send_response(200)
@@ -917,6 +1022,15 @@ class Handler(SimpleHTTPRequestHandler):
         if not self.host_allowed():
             return self.send_json(403, {"error": "仅允许本机访问。"})
         path = urlsplit(self.path).path
+        if path == "/api/login":
+            try:
+                return self.login()
+            except ValueError as exc:
+                return self.send_json(400, {"error": str(exc)})
+        if path == "/api/logout":
+            return self.logout()
+        if path.startswith("/api/") and not self.require_auth():
+            return
         try:
             max_bytes = 2_097_152 if path == "/api/zones/import" else 1_048_576 if path == "/api/config/import" else 16_384
             payload = self.read_json(max_bytes=max_bytes)
@@ -960,6 +1074,8 @@ class Handler(SimpleHTTPRequestHandler):
     def do_PUT(self):
         if not self.host_allowed():
             return self.send_json(403, {"error": "仅允许本机访问。"})
+        if not self.require_auth():
+            return
         match = re.fullmatch(r"/api/policies/(\d+)", urlsplit(self.path).path)
         if not match:
             return self.send_json(404, {"error": "接口不存在。"})

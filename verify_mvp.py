@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -91,6 +92,67 @@ def _api(base: str, path: str, payload: dict | None = None, method: str | None =
         return error.code, json.loads(error.read().decode("utf-8"))
 
 
+def _auth_api(opener, base: str, path: str, payload: dict | None = None, method: str | None = None, headers: dict | None = None) -> tuple[int, dict, dict]:
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request_headers = {"Content-Type": "application/json"} if data else {}
+    request_headers.update(headers or {})
+    request = urllib.request.Request(base + path, data=data, headers=request_headers, method=method or ("GET" if data is None else "POST"))
+    try:
+        with opener.open(request, timeout=3) as response:
+            return response.status, json.loads(response.read().decode("utf-8")), dict(response.headers)
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read().decode("utf-8")), dict(error.headers)
+
+
+def _verify_management_auth(base: str) -> None:
+    original_password = server.ADMIN_PASSWORD
+    original_hosts = server.ALLOWED_HOSTS
+    original_cookie_secure = server.COOKIE_SECURE
+    try:
+        server.ADMIN_PASSWORD = "mvp-auth-test-password"
+        server.ALLOWED_HOSTS = set(original_hosts)
+        server.COOKIE_SECURE = False
+        with server.SESSION_LOCK:
+            server.SESSIONS.clear()
+        cookie_jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookie_jar))
+        status, session, _ = _auth_api(opener, base, "/api/session")
+        assert status == 200 and session == {"auth_required": True, "authenticated": False}
+        assert _auth_api(opener, base, "/api/state")[0] == 401
+        assert _auth_api(opener, base, "/api/config/export")[0] == 401
+        assert _auth_api(opener, base, "/api/login", {"password": "wrong-password"})[0] == 401
+        status, _, _ = _auth_api(opener, base, "/api/login", {"password": server.ADMIN_PASSWORD}, headers={"Origin": base})
+        assert status == 200 and len(cookie_jar) == 1
+        status, session, _ = _auth_api(opener, base, "/api/session")
+        assert status == 200 and session["authenticated"]
+        assert _auth_api(opener, base, "/api/preview", {}, headers={"Origin": "https://attacker.invalid"})[0] == 403
+        assert _auth_api(opener, base, "/api/preview", {})[0] == 200
+        session_cookie = next(cookie for cookie in cookie_jar if cookie.name == server.SESSION_COOKIE)
+        with server.SESSION_LOCK:
+            server.SESSIONS[session_cookie.value] = time.monotonic() - 1
+        status, session, _ = _auth_api(opener, base, "/api/session")
+        assert status == 200 and not session["authenticated"]
+        assert _auth_api(opener, base, "/api/state")[0] == 401
+        assert _auth_api(opener, base, "/api/logout", method="POST", headers={"Origin": base})[0] == 200
+        assert _auth_api(opener, base, "/api/state")[0] == 401
+
+        server.ALLOWED_HOSTS.add("dns.example.test")
+        server.COOKIE_SECURE = True
+        remote_cookie_jar = http.cookiejar.CookieJar()
+        remote_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(remote_cookie_jar))
+        host = f"dns.example.test:{server.PORT}"
+        status, _, _ = _auth_api(remote_opener, base, "/api/login", {"password": server.ADMIN_PASSWORD}, headers={"Host": host, "Origin": f"https://{host}"})
+        assert status == 200
+        assert any(cookie.secure and cookie.expires for cookie in remote_cookie_jar)
+        assert _auth_api(remote_opener, base, "/api/session", headers={"Host": host})[0] == 200
+    finally:
+        with server.SESSION_LOCK:
+            server.SESSIONS.clear()
+        server.ADMIN_PASSWORD = original_password
+        server.ALLOWED_HOSTS = original_hosts
+        server.COOKIE_SECURE = original_cookie_secure
+
+
 def _verify_legacy_migration() -> None:
     original_path = server.DB_PATH
     server.DB_PATH = Path(TEMP.name) / "legacy.sqlite3"
@@ -146,6 +208,7 @@ def main() -> None:
         server.RUNTIME = runtime
         status, health = _api(base, "/api/health")
         assert status == 200 and health["dns_runtime"]["running"]
+        _verify_management_auth(base)
         status, initial = _api(base, "/api/state")
         assert status == 200 and initial["policies"] == [] and initial["upstreams"] == []
 
@@ -492,6 +555,9 @@ def main() -> None:
             "http_health_check_uses_get_path_and_2xx_status": True,
             "http_non_2xx_marks_target_unhealthy": True,
             "prometheus_metrics_endpoint": True,
+            "management_api_optional_password_auth": True,
+            "management_api_session_logout_and_secure_cookie": True,
+            "management_api_origin_and_remote_host_controls": True,
             "policy_domain_block_nxdomain_refused": True,
             "aaaa_falls_back": True,
             "policy_toggle_updates_runtime": True,

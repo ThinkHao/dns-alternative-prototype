@@ -174,7 +174,7 @@
     <main>
       <header class="topbar">
         <div class="crumb"><span>控制台</span><span>›</span><strong id="crumbTitle">运行总览</strong></div>
-        <div class="top-actions"><span class="runtime">本地原型 · <span id="clock"></span></span><div class="user" title="演示操作员">运</div></div>
+        <div class="top-actions"><span class="runtime">本地原型 · <span id="clock"></span></span><button id="authButton" class="btn" style="display:none" onclick="handleAuthButton()">管理员登录</button><div class="user" title="演示操作员">运</div></div>
       </header>
 
       <section class="page" data-view="overview">
@@ -348,6 +348,16 @@
       <pre class="code-preview" id="previewCode"></pre>
       <div class="modal-foot"><button class="btn" onclick="document.getElementById('previewModal').close()">关闭</button><button class="btn" type="button" onclick="downloadLabConfig()">下载本机 PoC 配置</button><button class="btn btn-primary" onclick="applyPending()">应用待发布策略</button></div>
     </div>
+  </dialog>
+  <dialog id="authModal">
+    <form onsubmit="submitAdminLogin(event)">
+      <div class="modal-head"><div><h3>管理员登录</h3><p>登录后可查看和修改 DNS 配置</p></div></div>
+      <div class="modal-body">
+        <div class="field"><label for="adminPassword">管理员密码</label><input id="adminPassword" type="password" autocomplete="current-password" required autofocus></div>
+        <div class="form-error" id="authError" role="alert"></div>
+        <div class="modal-foot"><button class="btn btn-primary" type="submit">登录</button></div>
+      </div>
+    </form>
   </dialog>
   <div class="toast" id="toast" role="status"></div>
 
@@ -576,8 +586,56 @@
       document.querySelector('.runtime').textContent = `DNS ${serverState.version || 'dev'} · ${new Date().toLocaleString('zh-CN', {hour12:false})}`;
       render();
     }
+    function syncAuthControl(session) {
+      window.authRequired = Boolean(session.auth_required);
+      window.adminAuthenticated = Boolean(session.authenticated);
+      const button = document.getElementById('authButton');
+      button.style.display = window.authRequired ? '' : 'none';
+      button.textContent = window.adminAuthenticated ? '退出登录' : '管理员登录';
+    }
+    function showAuthDialog() {
+      const modal = document.getElementById('authModal');
+      if (!modal.open) modal.showModal();
+      document.getElementById('adminPassword').focus();
+    }
+    async function handleAuthButton() {
+      if (!window.adminAuthenticated) return showAuthDialog();
+      try {
+        const response = await fetch('/api/logout', {method:'POST'});
+        if (!response.ok) throw new Error('退出登录失败');
+        await loadServerState();
+      } catch (error) { toast(error.message); }
+    }
+    async function submitAdminLogin(event) {
+      event.preventDefault();
+      const error = document.getElementById('authError');
+      const passwordInput = document.getElementById('adminPassword');
+      error.textContent = '';
+      try {
+        const response = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password:passwordInput.value})});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '登录失败');
+        passwordInput.value = '';
+        document.getElementById('authModal').close();
+        await loadServerState();
+      } catch (exception) { error.textContent = exception.message; }
+    }
     async function loadServerState() {
       try {
+        const sessionResponse = await fetch('/api/session', {cache:'no-store'});
+        if (!sessionResponse.ok) throw new Error('本机 API 不可用');
+        const session = await sessionResponse.json();
+        syncAuthControl(session);
+        if (window.authRequired && !window.adminAuthenticated) {
+          window.apiConnected = false;
+          state.dns_runtime = null;
+          state.recentQps = null;
+          document.getElementById('runtimeStatus').textContent = '需要管理员登录';
+          render();
+          showAuthDialog();
+          return;
+        }
+        if (document.getElementById('authModal').open) document.getElementById('authModal').close();
         const response = await fetch('/api/state', {cache:'no-store'});
         if (!response.ok) throw new Error('本机 API 不可用');
         applyServerState(await response.json());

@@ -12,6 +12,7 @@
 - 查询日志显示处理动作，并与变更记录一起导出为 UTF-8 CSV，范围分别为当前筛选后的最近 200 条和最近 50 条。
 - 运行总览显示本机 DNS 状态、策略/上游组数量、最近请求和当前 QPS；QPS 按浏览器 5 秒轮询本机进程计数估算，进程重启后计数归零。
 - 提供 `/metrics` Prometheus 文本接口，导出 DNS 运行状态、进程启动以来查询数、策略/权威区域/上游组数量和目标健康状态；不包含域名、客户端地址等高敏感或高基数标签。
+- 管理 API 默认仅接受回环 Host；可选设置管理员密码启用 8 小时会话。经同机 HTTPS 反向代理访问时，可将其域名加入 Host 白名单。
 - 容器收到 SIGTERM 时会正常关闭 API 与 DNS 服务，便于安全停止和升级。
 - 策略支持新增、编辑、启停、删除和待发布策略校验后应用到本机 DNS。
 - 策略/上游组变更前自动保存配置快照，可回滚；控制台可导入/导出 JSON 配置备份。
@@ -19,7 +20,7 @@
 - API/控制台仅绑定宿主机回环地址；DNS 也默认只监听本机高位端口。
 - GitHub Actions 覆盖 Windows、macOS、Linux 和 dnsdist/Recursor 集成验证；版本 tag 构建 amd64/arm64 GHCR 镜像并创建 GitHub Release。
 
-本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略和 IPv6 上游已接入本机 DNS 查询链路。DNSSEC、DoT/DoH、AXFR/IXFR、多节点配置下发、用户认证、外部审计和父区注册商委派管理未实现；节点集群页仍为静态样例，不能作为设备运行状态依据。
+本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略和 IPv6 上游已接入本机 DNS 查询链路。DNSSEC、DoT/DoH、AXFR/IXFR、多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理未实现；节点集群页仍为静态样例，不能作为设备运行状态依据。
 
 ## Docker Compose 部署
 
@@ -41,6 +42,13 @@ DNS_ALT_BIND_ADDRESS=0.0.0.0
 DNS_ALT_HOST_DNS_PORT=53
 ```
 
+远程管理时，再为 `.env` 增加以下变量，并配置同机 HTTPS 反向代理：
+
+```dotenv
+DNS_ALT_ADMIN_PASSWORD=请替换为至少 12 个字符的随机密码
+DNS_ALT_ALLOWED_HOSTS=dns-admin.example.com
+```
+
 原生运行可将 `DNS_ALT_DNS_HOST` 设为 `::` 并监听 IPv6。Linux Docker 部署可叠加 `compose.ipv6.yml` 启用 Compose 网络的 IPv6，再把 `.env` 中的 `DNS_ALT_DNS_HOST` 和 `DNS_ALT_BIND_ADDRESS` 设为 `::`。Docker 主机必须支持 IPv6；启用后应验证客户端来源地址能被容器保留，否则 IPv6 CIDR 策略无法按预期命中。[Docker Compose IPv6 网络配置](https://docs.docker.com/reference/compose-file/networks/#enable_ipv6)
 
 拉取并启动发布镜像：
@@ -51,7 +59,7 @@ docker compose --env-file .env -f compose.release.yml up -d
 
 需要双栈容器网络时，将启动命令中的 Compose 文件增加 `-f compose.ipv6.yml`。Docker Engine 的 IPv6 网络能力和主机 IPv6 路由仍需由部署环境提供。
 
-此时管理页面仍只在部署主机访问：`http://127.0.0.1:8765`。API 未实现登录认证，保持回环绑定；不要改成局域网或公网可访问。DNS 监听 `0.0.0.0:53` 后，需在主机防火墙限制允许的客户端网段。若只是本机试用，可保留示例的 `127.0.0.1:15300`。
+默认管理页面只在部署主机访问：`http://127.0.0.1:8765`，API 端口也只映射到宿主机回环地址。需要远程管理时，设置至少 12 字符的 `DNS_ALT_ADMIN_PASSWORD` 和 `DNS_ALT_ALLOWED_HOSTS`，再由部署主机上的 HTTPS 反向代理转发到 `127.0.0.1:8765`；反向代理应保留浏览器的 Host 和 Origin。添加远程 Host 白名单时，应用会为会话 Cookie 设置 Secure 标志，并要求 HTTPS 来源。不要直接把未加密的 API 端口暴露到网络。DNS 监听 `0.0.0.0:53` 后，需在主机防火墙限制允许的客户端网段。若只是本机试用，可保留示例的 `127.0.0.1:15300`，并让两个可选认证变量保持空值。
 
 首次使用请在“上游组”配置 DNS 服务器，并设为默认回退组；空配置没有默认上游时，未命中的递归查询会返回 `SERVFAIL`。权威区域需添加业务记录，并在域名注册商处配置 NS 委派和所需 glue；启用区域后，未命中客户端策略的区域查询由本机直接权威应答。客户端策略优先于权威区数据，可用于按来源网段覆盖解析结果。然后新增策略，预览并应用待发布策略。区域和固定 A 策略的变更会立即影响本机 DNS。
 
@@ -169,7 +177,7 @@ sh ./run.sh
 - `POST /api/apply`：校验并把待发布策略应用到本机 DNS。
 - `POST /api/rollback`：恢复指定快照，提交 `{ "revision_id": 1 }`。
 
-**边界：** `/api/apply` 仅更新本机策略；不会向其他服务器或 dnsdist 进程下发配置。权威记录由本机 DNS 进程读取。管理接口无认证，Docker Compose 对宿主机仅映射到 `127.0.0.1`。
+**边界：** `/api/apply` 仅更新本机策略；不会向其他服务器或 dnsdist 进程下发配置。权威记录由本机 DNS 进程读取。认证为单管理员密码和进程内 8 小时会话，不含用户管理、角色权限、SSO 或登录审计；重启服务会使会话失效。Docker Compose 管理端口默认只映射到 `127.0.0.1`。
 
 ## 验证和发布
 
