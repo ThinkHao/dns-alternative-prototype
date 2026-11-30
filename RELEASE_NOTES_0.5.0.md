@@ -4,6 +4,7 @@
 
 - 支持 IPv6 客户端策略、IPv6 上游与 IPv6 监听；提供本机权威区域和 BIND 区域文件导入/导出。
 - 上游转发支持 DNS-over-TLS，默认端口 853，并验证证书链与主机名。
+- 客户端入口支持 `/dns-query` 上的 DNS-over-HTTPS GET/POST；HTTPS 由同机反向代理终止，递归 ACL 使用经过验证的转发客户端 IP。
 - 增加 NXDOMAIN / REFUSED 域名拦截、A 多地址轮询和可选 TCP / HTTP 健康检查。
 - 增加 Prometheus `/metrics` 低基数指标。
 - 增加上游正负响应缓存：正答按 RR TTL、负答按 SOA TTL 与 SOA.MINIMUM 的较小值递减；限制为最多 4096 条，并提供缓存指标。
@@ -19,7 +20,7 @@
 
 ## 产品边界
 
-本版本面向单机递归转发与权威 DNS 替代场景。DNSSEC 验证/签名、DoH、AXFR / IXFR、多节点配置下发、用户角色 / SSO 和外部审计尚未实现；集群页仍是静态样例。
+本版本面向单机递归转发与权威 DNS 替代场景。DNSSEC 验证/签名、AXFR / IXFR、多节点配置下发、用户角色 / SSO 和外部审计尚未实现；集群页仍是静态样例。
 
 ## 验证
 

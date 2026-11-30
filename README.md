@@ -9,6 +9,7 @@
 - 管理单机权威区域和 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；支持 BIND 区域文件导入/导出，自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）或 DNS-over-TLS；TLS 默认验证系统信任链，证书主机名可配置，未配置时按上游 IP 校验。
+- 客户端可通过 `/dns-query` 使用 DNS-over-HTTPS，支持 RFC 8484 GET/POST；HTTPS 由同机反向代理终止，转发客户端地址后仍按递归 CIDR 策略检查。
 - DNS 使用 UDP/TCP；日志保留最近 2000 条，界面显示最近 200 条。
 - 上游转发缓存正、负响应：正答遵守响应 RR TTL，NXDOMAIN/NODATA 负答按 SOA TTL 与 SOA.MINIMUM 的较小值过期；负答必须包含 SOA，且不缓存 SERVFAIL 或无 SOA 依据的负答。容量最多 4096 条，缓存位于单进程内，重启后清空。
 - 递归转发按客户端 CIDR 白名单控制；默认允许回环、RFC1918 私网和 IPv6 ULA，其他来源收到 REFUSED。此限制只作用于递归上游，已配置的权威区域仍可公开应答；可通过 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄为实际客户端网段。
@@ -23,7 +24,7 @@
 - API/控制台仅绑定宿主机回环地址；DNS 也默认只监听本机高位端口。
 - GitHub Actions 覆盖 Windows、macOS、Linux 和 dnsdist/Recursor 集成验证；版本 tag 构建 amd64/arm64 GHCR 镜像并创建 GitHub Release。
 
-本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略和 IPv6 上游已接入本机 DNS 查询链路。DNSSEC、DoT/DoH、AXFR/IXFR、多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理未实现；节点集群页仍为静态样例，不能作为设备运行状态依据。
+本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT 上游和 DoH 客户端入口已接入本机 DNS 查询链路。DNSSEC、AXFR/IXFR、多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理未实现；节点集群页仍为静态样例，不能作为设备运行状态依据。
 
 ## Docker Compose 部署
 
@@ -45,7 +46,7 @@ DNS_ALT_BIND_ADDRESS=0.0.0.0
 DNS_ALT_HOST_DNS_PORT=53
 ```
 
-远程管理时，再为 `.env` 增加以下变量，并配置同机 HTTPS 反向代理：
+远程管理或发布 DoH 时，再为 `.env` 增加以下变量，并配置同机 HTTPS 反向代理：
 
 ```dotenv
 DNS_ALT_ADMIN_PASSWORD=请替换为至少 12 个字符的随机密码
@@ -62,7 +63,7 @@ docker compose --env-file .env -f compose.release.yml up -d
 
 需要双栈容器网络时，将启动命令中的 Compose 文件增加 `-f compose.ipv6.yml`。Docker Engine 的 IPv6 网络能力和主机 IPv6 路由仍需由部署环境提供。
 
-默认管理页面只在部署主机访问：`http://127.0.0.1:8765`，API 端口也只映射到宿主机回环地址。需要远程管理时，设置至少 12 字符的 `DNS_ALT_ADMIN_PASSWORD` 和 `DNS_ALT_ALLOWED_HOSTS`，再由部署主机上的 HTTPS 反向代理转发到 `127.0.0.1:8765`；反向代理应保留浏览器的 Host 和 Origin。添加远程 Host 白名单时，应用会为会话 Cookie 设置 Secure 标志，并要求 HTTPS 来源。不要直接把未加密的 API 端口暴露到网络。DNS 监听 `0.0.0.0:53` 后，建议把 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄为实际客户端网段，并在主机防火墙设置相同边界；公网权威区域数据不受递归白名单限制。若只是本机试用，可保留示例的 `127.0.0.1:15300`，并让两个可选认证变量保持空值。
+默认管理页面只在部署主机访问：`http://127.0.0.1:8765`，API 端口也只映射到宿主机回环地址。需要远程管理时，设置至少 12 字符的 `DNS_ALT_ADMIN_PASSWORD` 和 `DNS_ALT_ALLOWED_HOSTS`，再由部署主机上的 HTTPS 反向代理转发到 `127.0.0.1:8765`；反向代理应保留浏览器的 Host 和 Origin。添加远程 Host 白名单时，应用会为会话 Cookie 设置 Secure 标志，并要求 HTTPS 来源。DoH 反向代理应把 `X-Forwarded-For` 覆盖为 `$remote_addr`；应用仅在同机 loopback 代理连接时接受此头，并将该客户端 IP 纳入递归 CIDR 检查。默认递归白名单拒绝公网客户端，需按业务网段精确配置；不要直接开放为全网递归。不要直接把未加密的 API 端口暴露到网络。DNS 监听 `0.0.0.0:53` 后，也应把 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄为实际客户端网段，并在主机防火墙设置相同边界；公网权威区域数据不受递归白名单限制。若只是本机试用，可保留示例的 `127.0.0.1:15300`，并让两个可选认证变量保持空值。
 
 首次使用请在“上游组”配置 DNS 服务器，并设为默认回退组；空配置没有默认上游时，未命中的递归查询会返回 `SERVFAIL`。权威区域需添加业务记录，并在域名注册商处配置 NS 委派和所需 glue；启用区域后，未命中客户端策略的区域查询由本机直接权威应答。客户端策略优先于权威区数据，可用于按来源网段覆盖解析结果。然后新增策略，预览并应用待发布策略。区域和固定 A 策略的变更会立即影响本机 DNS。
 

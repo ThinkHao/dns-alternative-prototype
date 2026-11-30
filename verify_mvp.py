@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import os
@@ -278,6 +279,49 @@ def main() -> None:
             dns.query.tls = original_tls
         assert dot_answer.answer[0][0].address == "203.0.113.8"
         assert tls_calls == [("127.0.0.1", 853, "dns.example.test", True)]
+        doh_query = dns.message.make_query("doh.example.test", "A")
+        doh_post = urllib.request.Request(base + "/dns-query", data=doh_query.to_wire(), headers={"Content-Type": "application/dns-message"}, method="POST")
+        with urllib.request.urlopen(doh_post, timeout=3) as response:
+            doh_post_answer = dns.message.from_wire(response.read())
+            assert response.headers.get_content_type() == "application/dns-message"
+        doh_encoded = base64.urlsafe_b64encode(doh_query.to_wire()).rstrip(b"=").decode("ascii")
+        with urllib.request.urlopen(base + "/dns-query?dns=" + doh_encoded, timeout=3) as response:
+            doh_get_answer = dns.message.from_wire(response.read())
+        assert doh_post_answer.answer[0][0].address == doh_get_answer.answer[0][0].address == "203.0.113.8"
+        denied_doh_query = dns.message.make_query("outside.example.test", "A")
+        denied_doh_request = urllib.request.Request(base + "/dns-query", data=denied_doh_query.to_wire(), headers={"Content-Type": "application/dns-message", "X-Forwarded-For": "203.0.113.25"}, method="POST")
+        with urllib.request.urlopen(denied_doh_request, timeout=3) as response:
+            denied_doh_answer = dns.message.from_wire(response.read())
+        assert denied_doh_answer.rcode() == dns.rcode.REFUSED
+        original_allowed_hosts = server.ALLOWED_HOSTS
+        original_remote_hosts = server.REMOTE_ALLOWED_HOSTS
+        server.ALLOWED_HOSTS = original_allowed_hosts | {"doh.example.test"}
+        server.REMOTE_ALLOWED_HOSTS = original_remote_hosts | {"doh.example.test"}
+        no_forwarded_ip = urllib.request.Request(base + "/dns-query", data=doh_query.to_wire(), headers={"Host": "doh.example.test", "Content-Type": "application/dns-message"}, method="POST")
+        try:
+            try:
+                urllib.request.urlopen(no_forwarded_ip, timeout=3)
+            except urllib.error.HTTPError as error:
+                assert error.code == 400
+            else:
+                raise AssertionError("remote-host DoH should require a forwarded client address")
+        finally:
+            server.ALLOWED_HOSTS = original_allowed_hosts
+            server.REMOTE_ALLOWED_HOSTS = original_remote_hosts
+        invalid_forwarded = urllib.request.Request(base + "/dns-query", data=denied_doh_query.to_wire(), headers={"Content-Type": "application/dns-message", "X-Forwarded-For": "203.0.113.25, 127.0.0.1"}, method="POST")
+        try:
+            urllib.request.urlopen(invalid_forwarded, timeout=3)
+        except urllib.error.HTTPError as error:
+            assert error.code == 400
+        else:
+            raise AssertionError("DoH should reject ambiguous forwarded client addresses")
+        wrong_media = urllib.request.Request(base + "/dns-query", data=doh_query.to_wire(), headers={"Content-Type": "application/octet-stream"}, method="POST")
+        try:
+            urllib.request.urlopen(wrong_media, timeout=3)
+        except urllib.error.HTTPError as error:
+            assert error.code == 415
+        else:
+            raise AssertionError("DoH POST should reject unsupported content types")
         cache_query = dns.message.make_query("cache.example.test", "A")
         cache_first = dns.query.udp(cache_query, "127.0.0.1", port=runtime.port, timeout=2)
         time.sleep(1.1)
@@ -696,6 +740,7 @@ def main() -> None:
             "management_api_origin_and_remote_host_controls": True,
             "recursion_acl_refuses_public_clients": True,
             "recursion_acl_preserves_public_authoritative_answers": True,
+            "doh_get_post_and_forwarded_client_acl": True,
             "upstream_dns_over_tls_uses_verified_hostname": True,
             "upstream_positive_cache_serves_hits": True,
             "upstream_cache_ttl_decrements": True,

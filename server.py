@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
-import ipaddress
+import base64
+import binascii
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -19,9 +21,11 @@ from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
+import dns.flags
 import dns.exception
+import dns.message
 import dns.name
 import dns.rdata
 import dns.rdataclass
@@ -39,6 +43,7 @@ PORT = int(os.environ.get("DNS_ALT_API_PORT", "8765"))
 API_HOST = os.environ.get("DNS_ALT_API_HOST", "127.0.0.1")
 DNS_HOST = os.environ.get("DNS_ALT_DNS_HOST", "127.0.0.1")
 DNS_PORT = int(os.environ.get("DNS_ALT_DNS_PORT", "15300"))
+DNS_MAX_MESSAGE_BYTES = 65_535
 if PORT < 1 or PORT > 65535:
     raise ValueError("DNS_ALT_API_PORT 必须为 1 至 65535。")
 if DNS_PORT < 1024 or DNS_PORT > 65535:
@@ -1008,10 +1013,92 @@ class Handler(SimpleHTTPRequestHandler):
             raise ValueError("请求内容必须是 JSON 对象。")
         return body
 
+    def doh_client_ip(self) -> str | None:
+        remote = ipaddress.ip_address(self.client_address[0])
+        if remote.version == 6 and remote.ipv4_mapped:
+            remote = remote.ipv4_mapped
+        if not remote.is_loopback:
+            return str(remote)
+        forwarded = self.headers.get("X-Forwarded-For")
+        if forwarded is None:
+            try:
+                hostname = urlsplit(f"//{self.headers.get('Host', '')}").hostname
+            except ValueError:
+                hostname = None
+            if hostname and hostname.lower().rstrip(".") in REMOTE_ALLOWED_HOSTS:
+                return None
+            return str(remote)
+        if not forwarded.strip() or "," in forwarded:
+            return None
+        try:
+            return str(ipaddress.ip_address(forwarded.strip()))
+        except ValueError:
+            return None
+
+    def send_doh_response(self, wire: bytes) -> None:
+        if RUNTIME is None:
+            return self.send_json(503, {"error": "DNS 服务尚未启动。"})
+        try:
+            query = dns.message.from_wire(wire)
+        except dns.exception.DNSException:
+            return self.send_json(400, {"error": "DNS 查询报文格式不正确。"})
+        if query.flags & dns.flags.QR:
+            return self.send_json(400, {"error": "DoH 只接受 DNS 查询报文。"})
+        client_ip = self.doh_client_ip()
+        if client_ip is None:
+            return self.send_json(400, {"error": "同机反向代理必须提供单个有效的 X-Forwarded-For 客户端地址。"})
+        response = RUNTIME.answer(wire, client_ip)
+        if not response:
+            return self.send_json(400, {"error": "DNS 查询报文无法处理。"})
+        self.send_response(200)
+        self.send_header("Content-Type", "application/dns-message")
+        self.send_header("Content-Length", str(len(response)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(response)
+
+    def handle_doh_get(self, parsed) -> None:
+        try:
+            params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=8)
+        except ValueError:
+            return self.send_json(400, {"error": "DoH GET 参数格式不正确。"})
+        encoded = params.get("dns", [])
+        max_encoded_bytes = ((DNS_MAX_MESSAGE_BYTES + 2) // 3) * 4
+        if len(encoded) != 1 or not encoded[0] or len(encoded[0]) > max_encoded_bytes or not re.fullmatch(r"[A-Za-z0-9_-]+", encoded[0]):
+            return self.send_json(400, {"error": "DoH GET 需要一个有效的 base64url dns 参数。"})
+        value = encoded[0]
+        try:
+            wire = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+        except (binascii.Error, ValueError):
+            return self.send_json(400, {"error": "DoH GET 的 dns 参数不是有效的 base64url。"})
+        if not wire or len(wire) > DNS_MAX_MESSAGE_BYTES:
+            return self.send_json(400, {"error": "DoH DNS 报文长度无效。"})
+        return self.send_doh_response(wire)
+
+    def handle_doh_post(self) -> None:
+        if self.headers.get_content_type().lower() != "application/dns-message":
+            return self.send_json(415, {"error": "DoH POST 的 Content-Type 必须是 application/dns-message。"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self.send_json(400, {"error": "Content-Length 格式不正确。"})
+        if length < 1:
+            return self.send_json(400, {"error": "DoH POST 请求内容不能为空。"})
+        if length > DNS_MAX_MESSAGE_BYTES:
+            return self.send_json(413, {"error": "DNS 查询报文超过 65535 字节。"})
+        wire = self.rfile.read(length)
+        if len(wire) != length:
+            return self.send_json(400, {"error": "DoH POST 请求内容不完整。"})
+        return self.send_doh_response(wire)
+
     def do_GET(self):
         if not self.host_allowed():
             return self.send_json(403, {"error": "仅允许本机访问。"})
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        if path == "/dns-query":
+            return self.handle_doh_get(parsed)
         if path == "/api/session":
             return self.send_json(200, {"auth_required": bool(ADMIN_PASSWORD), "authenticated": self.authenticated()})
         if path.startswith("/api/") and path != "/api/health" and not self.require_auth():
@@ -1056,6 +1143,8 @@ class Handler(SimpleHTTPRequestHandler):
         if not self.host_allowed():
             return self.send_json(403, {"error": "仅允许本机访问。"})
         path = urlsplit(self.path).path
+        if path == "/dns-query":
+            return self.handle_doh_post()
         if path == "/api/login":
             try:
                 return self.login()
