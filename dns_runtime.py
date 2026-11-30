@@ -30,6 +30,9 @@ import dns.rcode
 import dns.rdatatype
 import dns.rrset
 import dns.rrset
+import dns.tsig
+import dns.tsigkeyring
+import dns.serial
 
 
 ACTIVE_STATUS = "启用"
@@ -129,7 +132,7 @@ class DnsRuntime:
         except ValueError as exc:
             raise ValueError(f"DNS 递归允许网段无效：{exc}") from exc
         last_error = None
-        for _ in range(30 if port == 0 else 1):
+        for _ in range(128 if port == 0 else 1):
             tcp_server = _TCPServer((host, port), _TCPHandler)
             chosen_port = int(tcp_server.server_address[1])
             try:
@@ -367,9 +370,37 @@ class DnsRuntime:
                 return True
         return False
 
+    def _transfer_tsig_keyring(self) -> dict:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT transfer_tsig_key_name,transfer_tsig_secret FROM zones "
+                "WHERE transfer_tsig_key_name<>'' AND transfer_tsig_secret<>''"
+            ).fetchall()
+        return dns.tsigkeyring.from_text({row[0]: row[1] for row in rows})
+
+    def _zone_snapshot(self, zone_id: int, serial: int) -> list[dict] | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT records_json FROM zone_history WHERE zone_id=? AND serial=?",
+                (zone_id, serial),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @staticmethod
+    def _transfer_rrsets(records: list[dict]) -> list[dns.rrset.RRset]:
+        grouped = {}
+        for record in records:
+            key = (record["owner"], record["type"], record["ttl"])
+            grouped.setdefault(key, []).append(record["value"])
+        return [
+            dns.rrset.from_text(owner, ttl, "IN", record_type, *values)
+            for (owner, record_type, ttl), values in grouped.items()
+        ]
+
     def authoritative_transfer(self, wire: bytes, client_ip: str) -> list[bytes] | None:
         try:
-            query = dns.message.from_wire(wire)
+            keyring = self._transfer_tsig_keyring()
+            query = dns.message.from_wire(wire, keyring=keyring or None)
         except dns.exception.DNSException:
             return None
         if query.opcode() != dns.opcode.QUERY or len(query.question) != 1:
@@ -383,7 +414,16 @@ class DnsRuntime:
         zone = self._matching_zone(qname)
         if question.rdclass != dns.rdataclass.IN or zone is None or zone["name"] != qname:
             zone = None
-        authorized = bool(zone and not query.had_tsig and self._transfer_client_allowed(client_ip, zone["transfer_allow_cidrs"]))
+        expected_key_name = zone["transfer_tsig_key_name"] if zone else ""
+        if expected_key_name:
+            tsig_authorized = bool(
+                query.had_tsig
+                and query.keyname == dns.name.from_text(expected_key_name)
+                and query.keyalgorithm == dns.tsig.default_algorithm
+            )
+        else:
+            tsig_authorized = not query.had_tsig
+        authorized = bool(zone and tsig_authorized and self._transfer_client_allowed(client_ip, zone["transfer_allow_cidrs"]))
         response = dns.message.make_response(query, recursion_available=False)
         if not authorized:
             response.set_rcode(dns.rcode.REFUSED)
@@ -391,32 +431,72 @@ class DnsRuntime:
             return [response.to_wire()]
 
         origin = zone["name"] + "."
-        soa = dns.rrset.from_text(
-            origin, zone["default_ttl"], "IN", "SOA",
-            f"{zone['mname']} {zone['rname']} {zone['serial']} 3600 600 1209600 {zone['default_ttl']}",
-        )
-        rrsets = [soa]
-        rrsets.extend(
-            dns.rrset.from_text(record["owner"], record["ttl"], "IN", record["type"], record["value"])
+        def soa_for(serial: int) -> dns.rrset.RRset:
+            return dns.rrset.from_text(
+                origin, zone["default_ttl"], "IN", "SOA",
+                f"{zone['mname']} {zone['rname']} {serial} 3600 600 1209600 {zone['default_ttl']}",
+            )
+
+        current_soa = soa_for(zone["serial"])
+        current_records = [
+            {"owner": record["owner"], "type": record["type"], "value": record["value"], "ttl": record["ttl"]}
             for record in zone["records"]
-        )
-        rrsets.append(soa)
+        ]
+        if question.rdtype == dns.rdatatype.IXFR and query.authority:
+            requested_serial = next(
+                (rdata.serial for rrset in query.authority if rrset.rdtype == dns.rdatatype.SOA for rdata in rrset),
+                None,
+            )
+        else:
+            requested_serial = None
+        if requested_serial is not None and requested_serial == zone["serial"]:
+            rrsets = [current_soa]
+        elif requested_serial is not None and dns.serial.Serial(zone["serial"]) < dns.serial.Serial(requested_serial):
+            rrsets = [current_soa]
+        elif requested_serial is not None and (old_records := self._zone_snapshot(zone["id"], requested_serial)) is not None:
+            old_keys = {(item["owner"], item["type"], item["value"], item["ttl"]) for item in old_records}
+            current_keys = {(item["owner"], item["type"], item["value"], item["ttl"]) for item in current_records}
+            deleted = [item for item in old_records if (item["owner"], item["type"], item["value"], item["ttl"]) not in current_keys]
+            added = [item for item in current_records if (item["owner"], item["type"], item["value"], item["ttl"]) not in old_keys]
+            rrsets = [current_soa, soa_for(requested_serial), *self._transfer_rrsets(deleted), current_soa, *self._transfer_rrsets(added), current_soa]
+        else:
+            rrsets = [current_soa, *self._transfer_rrsets(current_records), current_soa]
         responses = []
-        current = dns.message.make_response(query, recursion_available=False)
-        current.flags |= dns.flags.AA
+
+        def new_response(first: bool) -> dns.message.Message:
+            message = dns.message.make_response(query, recursion_available=False)
+            message.flags |= dns.flags.AA
+            if not first:
+                message.question.clear()
+            if message.want_tsig_sign:
+                message.tsig = None
+                message.keyring = None
+                message.request_mac = b""
+                message.want_tsig_sign = False
+            return message
+
+        current = new_response(True)
         for rrset in rrsets:
             current.answer.append(rrset)
             if len(current.to_wire()) <= 60000:
                 continue
             current.answer.pop()
-            responses.append(current.to_wire())
-            current = dns.message.make_response(query, recursion_available=False)
-            current.question.clear()
-            current.flags |= dns.flags.AA
+            responses.append(current)
+            current = new_response(False)
             current.answer.append(rrset)
-        responses.append(current.to_wire())
+        responses.append(current)
+        response_wires = []
+        tsig_context = None
+        for message in responses:
+            if query.had_tsig:
+                message.use_tsig(query.keyring, query.keyname, algorithm=query.keyalgorithm)
+                message.request_mac = query.mac
+                response_wires.append(message.to_wire(multi=True, tsig_ctx=tsig_context))
+                tsig_context = message.tsig_ctx
+            else:
+                response_wires.append(message.to_wire())
         self._log(client_ip, qname, dns.rdatatype.to_text(question.rdtype), "权威区域传送", zone["name"], "NOERROR", (time.monotonic() - started) * 1000)
-        return responses
+        return response_wires
 
     def _authoritative_answer(self, query: dns.message.Message, qname: str, qtype: str, client_ip: str, started: float) -> bytes | None:
         zone = self._matching_zone(qname)

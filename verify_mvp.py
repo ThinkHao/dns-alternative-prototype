@@ -194,8 +194,8 @@ def _verify_legacy_migration() -> None:
         stamp = server.now_text()
         legacy_group = db.execute("SELECT transport,tls_server_name FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
         assert tuple(legacy_group) == ("udp", "")
-        legacy_zone = db.execute("SELECT mname,rname,transfer_allow_cidrs FROM zones WHERE name='legacy.example.test'").fetchone()
-        assert tuple(legacy_zone) == ("ns1.legacy.example.test.", "hostmaster.legacy.example.test.", "")
+        legacy_zone = db.execute("SELECT mname,rname,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret FROM zones WHERE name='legacy.example.test'").fetchone()
+        assert tuple(legacy_zone) == ("ns1.legacy.example.test.", "hostmaster.legacy.example.test.", "", "", "")
         db.executemany(
             "INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
             [
@@ -514,12 +514,34 @@ def main() -> None:
         assert status == 200
         zone = next(item for item in transfer_acl["state"]["zones"] if item["id"] == zone_id)
         assert zone["transfer_allow_cidrs"] == "127.0.0.1/32"
-        denied_remote_transfer = runtime.authoritative_transfer(dns.message.make_query("hosted.example.test", "AXFR").to_wire(), "203.0.113.25")
-        assert denied_remote_transfer and dns.message.from_wire(denied_remote_transfer[0]).rcode() == dns.rcode.REFUSED
+        transfer_key_name = "xfr-key.hosted.example.test."
+        transfer_key_secret = base64.b64encode(bytes(range(32))).decode("ascii")
+        transfer_keyring = dns.tsigkeyring.from_text({transfer_key_name: transfer_key_secret})
+        status, invalid_tsig = _api(base, f"/api/zones/{zone_id}/transfer-settings", {"transfer_allow_cidrs": "192.0.2.53/32", "transfer_tsig_key_name": transfer_key_name, "transfer_tsig_secret": "not-base64!"}, method="PUT")
+        assert status == 400
+        status, invalid_tsig = _api(base, f"/api/zones/{zone_id}/transfer-settings", {"transfer_allow_cidrs": "192.0.2.53/32", "transfer_tsig_key_name": transfer_key_name, "transfer_tsig_secret": "c2VjcmV0"}, method="PUT")
+        assert status == 400
+        status, current_zone_state = _api(base, "/api/state")
+        zone = next(item for item in current_zone_state["zones"] if item["id"] == zone_id)
+        assert status == 200 and zone["transfer_allow_cidrs"] == "127.0.0.1/32" and not zone["transfer_tsig_configured"]
+        status, transfer_settings = _api(base, f"/api/zones/{zone_id}/transfer-settings", {"transfer_allow_cidrs": "127.0.0.1/32", "transfer_tsig_key_name": transfer_key_name, "transfer_tsig_secret": transfer_key_secret}, method="PUT")
+        assert status == 200
+        zone = next(item for item in transfer_settings["state"]["zones"] if item["id"] == zone_id)
+        assert zone["transfer_tsig_key_name"] == transfer_key_name and zone["transfer_tsig_configured"]
+        assert "transfer_tsig_secret" not in zone
+        unsigned_after_tsig = dns.query.tcp(dns.message.make_query("hosted.example.test", "AXFR"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert unsigned_after_tsig.rcode() == dns.rcode.REFUSED
+        denied_remote_query = dns.message.make_query("hosted.example.test", "AXFR")
+        denied_remote_query.use_tsig(transfer_keyring, keyname=transfer_key_name)
+        denied_remote_wire = denied_remote_query.to_wire()
+        denied_remote_transfer = runtime.authoritative_transfer(denied_remote_wire, "203.0.113.25")
+        assert denied_remote_transfer
+        denied_remote_reply = dns.message.from_wire(denied_remote_transfer[0], keyring=transfer_keyring, request_mac=denied_remote_query.mac)
+        assert denied_remote_reply.rcode() == dns.rcode.REFUSED
         signed_axfr = dns.message.make_query("hosted.example.test", "AXFR")
         signed_axfr.use_tsig(tsig_keys, keyname="verify-key.")
         denied_signed_transfer = runtime.authoritative_transfer(signed_axfr.to_wire(), "127.0.0.1")
-        assert denied_signed_transfer is None or all(dns.message.from_wire(wire).rcode() != dns.rcode.NOERROR or not dns.message.from_wire(wire).answer for wire in denied_signed_transfer)
+        assert denied_signed_transfer is None
         assert any(record["owner_label"] == "@" and record["type"] == "NS" for record in zone["records"])
         apex_ns = next(record for record in zone["records"] if record["owner_label"] == "@" and record["type"] == "NS")
         assert apex_ns["value"] == zone["mname"]
@@ -530,6 +552,8 @@ def main() -> None:
         assert status == 201
         imported_zone_state = next(item for item in imported_zone["state"]["zones"] if item["name"] == "import.example.test")
         imported_zone_id = imported_zone_state["id"]
+        status, _ = _api(base, f"/api/zones/{imported_zone_id}/transfer-settings", {"transfer_allow_cidrs": "127.0.0.1/32", "transfer_tsig_key_name": transfer_key_name, "transfer_tsig_secret": base64.b64encode(b"different shared secret").decode("ascii")}, method="PUT")
+        assert status == 400
         assert imported_zone_state["serial"] == 42 and imported_zone_state["mname"] == "ns1.import.example.test."
         imported_answer = dns.query.udp(dns.message.make_query("www.import.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         assert imported_answer.answer[0][0].address == "192.0.2.54" and imported_answer.flags & dns.flags.AA
@@ -587,19 +611,56 @@ def main() -> None:
         assert authority_soa.answer[0][0].mname.to_text() == "ns1.hosted.example.test."
         large_txt_value = " ".join('"' + ("x" * 250) + '"' for _ in range(16))
         for index in range(20):
-            status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": f"transfer-{index}", "type": "TXT", "value": large_txt_value, "ttl": 60})
+            status, added_record = _api(base, f"/api/zones/{zone_id}/records", {"owner": f"transfer-{index}", "type": "TXT", "value": large_txt_value, "ttl": 60})
             assert status == 201
-        axfr_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False))
+        ixfr_base_serial = next(item for item in added_record["state"]["zones"] if item["id"] == zone_id)["serial"]
+        status, ixfr_added = _api(base, f"/api/zones/{zone_id}/records", {"owner": "ixfr-delta", "type": "A", "value": "192.0.2.201", "ttl": 60})
+        assert status == 201
+        ixfr_add_zone = next(item for item in ixfr_added["state"]["zones"] if item["id"] == zone_id)
+        ixfr_add_serial = ixfr_add_zone["serial"]
+        axfr_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, keyring=transfer_keyring, keyname=transfer_key_name))
         assert len(axfr_messages) > 1
         axfr_rrsets = [rrset for message in axfr_messages for rrset in message.answer]
         assert axfr_rrsets[0].rdtype == dns.rdatatype.SOA and axfr_rrsets[-1].rdtype == dns.rdatatype.SOA
         assert any(rrset.name.to_text() == "www.hosted.example.test." and rrset.rdtype == dns.rdatatype.AAAA for rrset in axfr_rrsets)
-        ixfr_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=initial_serial))
+        ixfr_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=ixfr_base_serial, keyring=transfer_keyring, keyname=transfer_key_name))
         ixfr_rrsets = [rrset for message in ixfr_messages for rrset in message.answer]
         assert ixfr_rrsets[0].rdtype == dns.rdatatype.SOA and ixfr_rrsets[-1].rdtype == dns.rdatatype.SOA
-        assert any(rrset.rdtype == dns.rdatatype.A and rrset.name.to_text() == "www.hosted.example.test." for rrset in ixfr_rrsets)
+        ixfr_soa_serials = [rrset[0].serial for rrset in ixfr_rrsets if rrset.rdtype == dns.rdatatype.SOA]
+        assert ixfr_soa_serials == [ixfr_add_serial, ixfr_base_serial, ixfr_add_serial, ixfr_add_serial]
+        assert any(rrset.rdtype == dns.rdatatype.A and rrset.name.to_text() == "ixfr-delta.hosted.example.test." for rrset in ixfr_rrsets)
+        ixfr_record = next(record for record in ixfr_add_zone["records"] if record["owner_label"] == "ixfr-delta")
+        status, ixfr_deleted = _api(base, f"/api/zones/{zone_id}/records/{ixfr_record['id']}/delete", {})
+        assert status == 200
+        ixfr_delete_serial = next(item for item in ixfr_deleted["state"]["zones"] if item["id"] == zone_id)["serial"]
+        ixfr_deletion_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=ixfr_add_serial, keyring=transfer_keyring, keyname=transfer_key_name))
+        ixfr_deletion_rrsets = [rrset for message in ixfr_deletion_messages for rrset in message.answer]
+        ixfr_deletion_serials = [rrset[0].serial for rrset in ixfr_deletion_rrsets if rrset.rdtype == dns.rdatatype.SOA]
+        assert ixfr_deletion_serials == [ixfr_delete_serial, ixfr_add_serial, ixfr_delete_serial, ixfr_delete_serial]
+        assert any(rrset.rdtype == dns.rdatatype.A and rrset.name.to_text() == "ixfr-delta.hosted.example.test." for rrset in ixfr_deletion_rrsets)
+        fallback_ixfr = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=initial_serial, keyring=transfer_keyring, keyname=transfer_key_name))
+        fallback_rrsets = [rrset for message in fallback_ixfr for rrset in message.answer]
+        assert len([rrset for rrset in fallback_rrsets if rrset.rdtype == dns.rdatatype.SOA]) == 2
+        assert any(rrset.rdtype == dns.rdatatype.TXT and rrset.name.to_text() == "transfer-0.hosted.example.test." for rrset in fallback_rrsets)
         status, exported_config = _api(base, "/api/config/export")
-        assert status == 200 and next(item for item in exported_config["zones"] if item["name"] == "hosted.example.test")["transfer_allow_cidrs"] == "127.0.0.1/32"
+        exported_zone = next(item for item in exported_config["zones"] if item["name"] == "hosted.example.test")
+        assert status == 200 and exported_zone["transfer_allow_cidrs"] == "127.0.0.1/32"
+        assert exported_zone["transfer_tsig_key_name"] == transfer_key_name and exported_zone["transfer_tsig_secret"] == transfer_key_secret
+        conflicting_config = json.loads(json.dumps(exported_config))
+        conflicting_zone = next(item for item in conflicting_config["zones"] if item["name"] == "import.example.test")
+        conflicting_zone["transfer_tsig_key_name"] = transfer_key_name
+        conflicting_zone["transfer_tsig_secret"] = base64.b64encode(b"different shared secret").decode("ascii")
+        status, _ = _api(base, "/api/config/import", conflicting_config)
+        assert status == 400
+        status, imported_config = _api(base, "/api/config/import", exported_config)
+        assert status == 200
+        restored_zone = next(item for item in imported_config["state"]["zones"] if item["name"] == "hosted.example.test")
+        assert restored_zone["transfer_tsig_configured"] and "transfer_tsig_secret" not in restored_zone
+        up_to_date_ixfr = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=restored_zone["serial"], keyring=transfer_keyring, keyname=transfer_key_name))
+        assert len(up_to_date_ixfr) == 1 and len(up_to_date_ixfr[0].answer) == 1
+        assert up_to_date_ixfr[0].answer[0][0].rdtype == dns.rdatatype.SOA and up_to_date_ixfr[0].answer[0][0].serial == restored_zone["serial"]
+        restored_axfr = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, keyring=transfer_keyring, keyname=transfer_key_name))
+        assert len(restored_axfr) > 1 and restored_axfr[0].answer[0].rdtype == dns.rdatatype.SOA
         assert nxdomain.rcode() == dns.rcode.NXDOMAIN and nxdomain.flags & dns.flags.AA and nxdomain.authority[0].rdtype == dns.rdatatype.SOA
         assert nodata.rcode() == dns.rcode.NOERROR and not nodata.answer and nodata.authority[0].rdtype == dns.rdatatype.SOA
         status, disabled_zone = _api(base, f"/api/zones/{zone_id}/disable", {})
@@ -835,6 +896,7 @@ def main() -> None:
             "ipv6_upstream_forward": True,
             "authoritative_zone_a_aaaa_soa": True,
             "authoritative_zone_axfr_acl": True,
+            "authoritative_zone_tsig_multiframe_axfr_ixfr": True,
             "authoritative_cname_and_negative_answers": True,
             "authoritative_caa_ptr_srv_svcb_https": True,
             "client_policy_overrides_zone_data": True,

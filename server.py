@@ -144,6 +144,8 @@ def init_db() -> None:
                 rname TEXT NOT NULL DEFAULT '',
                 default_ttl INTEGER NOT NULL DEFAULT 300,
                 transfer_allow_cidrs TEXT NOT NULL DEFAULT '',
+                transfer_tsig_key_name TEXT NOT NULL DEFAULT '',
+                transfer_tsig_secret TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT '启用',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -156,6 +158,14 @@ def init_db() -> None:
                 value TEXT NOT NULL,
                 ttl INTEGER NOT NULL,
                 UNIQUE(zone_id, owner, type, value)
+            );
+            CREATE TABLE IF NOT EXISTS zone_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                zone_id INTEGER NOT NULL,
+                serial INTEGER NOT NULL,
+                records_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(zone_id, serial)
             );
             CREATE TABLE IF NOT EXISTS query_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -206,6 +216,7 @@ def init_db() -> None:
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_default_upstream ON upstream_groups(is_default) WHERE is_default=1")
         db.execute("CREATE INDEX IF NOT EXISTS query_logs_created_at ON query_logs(id DESC)")
         db.execute("CREATE INDEX IF NOT EXISTS zone_records_owner ON zone_records(zone_id, owner, type)")
+        db.execute("CREATE INDEX IF NOT EXISTS zone_history_zone ON zone_history(zone_id, id DESC)")
         zone_columns = {row[1] for row in db.execute("PRAGMA table_info(zones)")}
         if "mname" not in zone_columns:
             db.execute("ALTER TABLE zones ADD COLUMN mname TEXT NOT NULL DEFAULT ''")
@@ -213,8 +224,35 @@ def init_db() -> None:
             db.execute("ALTER TABLE zones ADD COLUMN rname TEXT NOT NULL DEFAULT ''")
         if "transfer_allow_cidrs" not in zone_columns:
             db.execute("ALTER TABLE zones ADD COLUMN transfer_allow_cidrs TEXT NOT NULL DEFAULT ''")
+        if "transfer_tsig_key_name" not in zone_columns:
+            db.execute("ALTER TABLE zones ADD COLUMN transfer_tsig_key_name TEXT NOT NULL DEFAULT ''")
+        if "transfer_tsig_secret" not in zone_columns:
+            db.execute("ALTER TABLE zones ADD COLUMN transfer_tsig_secret TEXT NOT NULL DEFAULT ''")
         db.execute("UPDATE zones SET mname='ns1.' || name || '.' WHERE mname=''")
         db.execute("UPDATE zones SET rname='hostmaster.' || name || '.' WHERE rname=''")
+
+
+def record_zone_snapshot(db: sqlite3.Connection, zone_id: int) -> None:
+    zone = db.execute("SELECT serial FROM zones WHERE id=?", (zone_id,)).fetchone()
+    if zone is None:
+        return
+    records = [
+        dict(row)
+        for row in db.execute(
+            "SELECT owner,type,value,ttl FROM zone_records WHERE zone_id=? ORDER BY owner,type,value",
+            (zone_id,),
+        )
+    ]
+    db.execute(
+        "INSERT INTO zone_history(zone_id,serial,records_json,created_at) VALUES(?,?,?,?) "
+        "ON CONFLICT(zone_id,serial) DO UPDATE SET records_json=excluded.records_json,created_at=excluded.created_at",
+        (zone_id, zone["serial"], json.dumps(records, ensure_ascii=False), now_text()),
+    )
+    db.execute(
+        "DELETE FROM zone_history WHERE zone_id=? AND id NOT IN "
+        "(SELECT id FROM zone_history WHERE zone_id=? ORDER BY id DESC LIMIT 16)",
+        (zone_id, zone_id),
+    )
 
 
 def capture_config(db: sqlite3.Connection) -> dict:
@@ -240,6 +278,8 @@ def capture_config(db: sqlite3.Connection) -> dict:
             "rname": row["rname"],
             "default_ttl": row["default_ttl"],
             "transfer_allow_cidrs": row["transfer_allow_cidrs"],
+            "transfer_tsig_key_name": row["transfer_tsig_key_name"],
+            "transfer_tsig_secret": row["transfer_tsig_secret"],
             "status": row["status"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -341,12 +381,21 @@ def normalize_config(payload: dict) -> dict:
                 zone_record_ids.add(record["id"])
         record_total += len(zone["records"])
         zones.append(zone)
+    tsig_keys = {}
+    for zone in zones:
+        key_name = zone["transfer_tsig_key_name"]
+        secret = zone["transfer_tsig_secret"]
+        if key_name and key_name in tsig_keys and tsig_keys[key_name] != secret:
+            raise ValueError(f"配置中 TSIG key「{key_name}」重复且共享密钥不一致。")
+        if key_name:
+            tsig_keys[key_name] = secret
     if record_total > 10000:
         raise ValueError("权威记录总数超过 10000 条。")
     return {"schema_version": "dns-local-config/v1", "policies": policies, "upstream_groups": upstreams, "zones": zones}
 
 
 def restore_config(db: sqlite3.Connection, config: dict) -> None:
+    db.execute("DELETE FROM zone_history")
     db.execute("DELETE FROM zone_records")
     db.execute("DELETE FROM zones")
     db.execute("DELETE FROM policies")
@@ -363,17 +412,18 @@ def restore_config(db: sqlite3.Connection, config: dict) -> None:
         else:
             db.execute("INSERT INTO policies(id,name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (policy["id"], *values))
     for zone in config["zones"]:
-        values = (zone["name"], zone["serial"], zone["mname"], zone["rname"], zone["default_ttl"], zone["transfer_allow_cidrs"], zone["status"], zone["created_at"], zone["updated_at"])
+        values = (zone["name"], zone["serial"], zone["mname"], zone["rname"], zone["default_ttl"], zone["transfer_allow_cidrs"], zone["transfer_tsig_key_name"], zone["transfer_tsig_secret"], zone["status"], zone["created_at"], zone["updated_at"])
         if zone["id"] is None:
-            cursor = db.execute("INSERT INTO zones(name,serial,mname,rname,default_ttl,transfer_allow_cidrs,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)", values)
+            cursor = db.execute("INSERT INTO zones(name,serial,mname,rname,default_ttl,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", values)
         else:
-            cursor = db.execute("INSERT INTO zones(id,name,serial,mname,rname,default_ttl,transfer_allow_cidrs,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (zone["id"], *values))
+            cursor = db.execute("INSERT INTO zones(id,name,serial,mname,rname,default_ttl,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (zone["id"], *values))
         for record in zone["records"]:
             record_values = (cursor.lastrowid, record["owner"], record["type"], record["value"], record["ttl"])
             if record["id"] is None:
                 db.execute("INSERT INTO zone_records(zone_id,owner,type,value,ttl) VALUES(?,?,?,?,?)", record_values)
             else:
                 db.execute("INSERT INTO zone_records(id,zone_id,owner,type,value,ttl) VALUES(?,?,?,?,?,?)", (record["id"], *record_values))
+        record_zone_snapshot(db, int(cursor.lastrowid))
 
 
 def policy_dict(row: sqlite3.Row) -> dict:
@@ -407,7 +457,9 @@ def zone_dict(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     return {
         "id": row["id"], "name": row["name"], "serial": row["serial"],
         "mname": row["mname"], "rname": row["rname"],
-        "default_ttl": row["default_ttl"], "transfer_allow_cidrs": row["transfer_allow_cidrs"], "status": row["status"],
+        "default_ttl": row["default_ttl"], "transfer_allow_cidrs": row["transfer_allow_cidrs"],
+        "transfer_tsig_key_name": row["transfer_tsig_key_name"], "transfer_tsig_configured": bool(row["transfer_tsig_secret"]),
+        "status": row["status"],
         "created_at": row["created_at"], "updated_at": row["updated_at"],
         "record_count": len(records), "records": records,
     }
@@ -795,6 +847,7 @@ def normalize_zone(payload: dict) -> dict:
     mname = normalize_dns_hostname(payload.get("mname") or f"ns1.{name}.")
     rname = normalize_dns_hostname(payload.get("rname") or f"hostmaster.{name}.")
     transfer_allow_cidrs = normalize_transfer_allow_cidrs(payload.get("transfer_allow_cidrs", ""))
+    transfer_tsig_key_name, transfer_tsig_secret = normalize_transfer_tsig(payload.get("transfer_tsig_key_name", ""), payload.get("transfer_tsig_secret", ""))
     raw_records = payload.get("records", [])
     if not isinstance(raw_records, list) or len(raw_records) > 5000:
         raise ValueError(f"区域「{name}」记录清单格式不正确或超过 5000 条。")
@@ -846,6 +899,8 @@ def normalize_zone(payload: dict) -> dict:
         "rname": rname,
         "default_ttl": default_ttl,
         "transfer_allow_cidrs": transfer_allow_cidrs,
+        "transfer_tsig_key_name": transfer_tsig_key_name,
+        "transfer_tsig_secret": transfer_tsig_secret,
         "status": status,
         "created_at": str(payload.get("created_at") or now_text())[:64],
         "updated_at": str(payload.get("updated_at") or now_text())[:64],
@@ -870,6 +925,25 @@ def normalize_transfer_allow_cidrs(value: object) -> str:
         if network not in networks:
             networks.append(network)
     return ", ".join(str(network) for network in networks)
+
+
+def normalize_transfer_tsig(key_name: object, secret: object) -> tuple[str, str]:
+    if not isinstance(key_name, str) or not isinstance(secret, str):
+        raise ValueError("TSIG key 名称和共享密钥必须是字符串。")
+    key_name = key_name.strip()
+    secret = secret.strip()
+    if not key_name:
+        if secret:
+            raise ValueError("删除 TSIG key 时必须同时清空共享密钥。")
+        return "", ""
+    key_name = normalize_dns_hostname(key_name)
+    try:
+        decoded = base64.b64decode(secret, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("TSIG 共享密钥必须是有效的 Base64。") from exc
+    if len(decoded) < 16 or len(decoded) > 64:
+        raise ValueError("TSIG 共享密钥解码后长度必须为 16 至 64 字节。")
+    return key_name, base64.b64encode(decoded).decode("ascii")
 
 
 def normalize_zone_file(zone_name: str, text: str) -> dict:
@@ -913,14 +987,15 @@ def normalize_zone_file(zone_name: str, text: str) -> dict:
 
 def insert_zone(db: sqlite3.Connection, zone: dict, serial: int, stamp: str) -> int:
     cursor = db.execute(
-        "INSERT INTO zones(name,serial,mname,rname,default_ttl,transfer_allow_cidrs,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-        (zone["name"], serial, zone["mname"], zone["rname"], zone["default_ttl"], zone["transfer_allow_cidrs"], zone["status"], stamp, stamp),
+        "INSERT INTO zones(name,serial,mname,rname,default_ttl,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (zone["name"], serial, zone["mname"], zone["rname"], zone["default_ttl"], zone["transfer_allow_cidrs"], zone["transfer_tsig_key_name"], zone["transfer_tsig_secret"], zone["status"], stamp, stamp),
     )
     for record in zone["records"]:
         db.execute(
             "INSERT INTO zone_records(zone_id,owner,type,value,ttl) VALUES(?,?,?,?,?)",
             (cursor.lastrowid, record["owner"], record["type"], record["value"], record["ttl"]),
         )
+    record_zone_snapshot(db, int(cursor.lastrowid))
     return int(cursor.lastrowid)
 
 
@@ -1274,13 +1349,16 @@ class Handler(SimpleHTTPRequestHandler):
             return
         path = urlsplit(self.path).path
         zone_match = re.fullmatch(r"/api/zones/(\d+)/transfer-acl", path)
+        transfer_settings_match = re.fullmatch(r"/api/zones/(\d+)/transfer-settings", path)
         policy_match = re.fullmatch(r"/api/policies/(\d+)", path)
-        if not zone_match and not policy_match:
+        if not zone_match and not transfer_settings_match and not policy_match:
             return self.send_json(404, {"error": "接口不存在。"})
         try:
             payload = self.read_json()
             if zone_match:
                 return self.update_zone_transfer_acl(int(zone_match.group(1)), payload)
+            if transfer_settings_match:
+                return self.update_zone_transfer_settings(int(transfer_settings_match.group(1)), payload)
             if policy_match:
                 return self.update_policy(int(policy_match.group(1)), payload)
             return self.send_json(404, {"error": "接口不存在。"})
@@ -1388,6 +1466,43 @@ class Handler(SimpleHTTPRequestHandler):
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (message, "管理员", stamp))
         return self.send_json(200, {"state": read_state()})
 
+    def update_zone_transfer_settings(self, zone_id: int, payload: dict) -> None:
+        if not isinstance(payload, dict):
+            raise ValueError("区域传送设置必须是 JSON 对象。")
+        cidrs = normalize_transfer_allow_cidrs(payload.get("transfer_allow_cidrs", ""))
+        raw_key_name = payload.get("transfer_tsig_key_name", "")
+        raw_secret = payload.get("transfer_tsig_secret", "")
+        if not isinstance(raw_key_name, str) or not isinstance(raw_secret, str):
+            raise ValueError("TSIG key 名称和共享密钥必须是字符串。")
+        stamp = now_text()
+        with connect() as db:
+            zone = db.execute("SELECT * FROM zones WHERE id=?", (zone_id,)).fetchone()
+            if zone is None:
+                return self.send_json(404, {"error": "权威区域不存在。"})
+            key_name_input = raw_key_name.strip()
+            if key_name_input:
+                normalized_key_name = normalize_dns_hostname(key_name_input)
+                if not raw_secret and normalized_key_name == zone["transfer_tsig_key_name"] and zone["transfer_tsig_secret"]:
+                    key_name, secret = zone["transfer_tsig_key_name"], zone["transfer_tsig_secret"]
+                else:
+                    key_name, secret = normalize_transfer_tsig(raw_key_name, raw_secret)
+            else:
+                key_name, secret = normalize_transfer_tsig(raw_key_name, raw_secret)
+            if key_name:
+                conflicts = db.execute("SELECT transfer_tsig_secret FROM zones WHERE transfer_tsig_key_name=? AND id<>?", (key_name, zone_id)).fetchall()
+                if any(row["transfer_tsig_secret"] != secret for row in conflicts):
+                    raise ValueError("同名 TSIG key 已用于其他区域且共享密钥不同。")
+            if (zone["transfer_allow_cidrs"], zone["transfer_tsig_key_name"], zone["transfer_tsig_secret"]) == (cidrs, key_name, secret):
+                return self.send_json(200, {"state": read_state()})
+            save_revision(db, f"修改区域 {zone['name']} 传送设置前", stamp)
+            db.execute(
+                "UPDATE zones SET transfer_allow_cidrs=?,transfer_tsig_key_name=?,transfer_tsig_secret=?,updated_at=? WHERE id=?",
+                (cidrs, key_name, secret, stamp, zone_id),
+            )
+            message = f"更新区域「{zone['name']}」传送设置：CIDR={cidrs or '全部拒绝'}，TSIG={key_name or '未配置'}"
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (message, "管理员", stamp))
+        return self.send_json(200, {"state": read_state()})
+
     def import_zone_file(self, payload: dict) -> None:
         zone = normalize_zone_file(str(payload.get("name", "")), str(payload.get("zone_file", "")))
         stamp = now_text()
@@ -1418,12 +1533,14 @@ class Handler(SimpleHTTPRequestHandler):
             if "CNAME" in existing_types:
                 raise ValueError("CNAME 记录不能与其他记录共存。")
             save_revision(db, f"新增区域记录 {zone['name']} 前", stamp)
+            record_zone_snapshot(db, zone_id)
             db.execute(
                 "INSERT INTO zone_records(zone_id,owner,type,value,ttl) VALUES(?,?,?,?,?)",
                 (zone_id, record["owner"], record["type"], record["value"], record["ttl"]),
             )
             serial = (zone["serial"] + 1) % 4294967296
             db.execute("UPDATE zones SET serial=?,updated_at=? WHERE id=?", (serial, stamp, zone_id))
+            record_zone_snapshot(db, zone_id)
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"区域「{zone['name']}」新增 {record['owner']} {record['type']} 记录，SOA serial={serial}", "管理员", stamp))
         return self.send_json(201, {"state": read_state()})
 
@@ -1439,9 +1556,11 @@ class Handler(SimpleHTTPRequestHandler):
                 if count <= 1:
                     raise ValueError("区域顶点至少保留一条 NS 记录。")
             save_revision(db, f"删除区域记录 {zone['name']} 前", stamp)
+            record_zone_snapshot(db, zone_id)
             db.execute("DELETE FROM zone_records WHERE id=?", (record_id,))
             serial = (zone["serial"] + 1) % 4294967296
             db.execute("UPDATE zones SET serial=?,updated_at=? WHERE id=?", (serial, stamp, zone_id))
+            record_zone_snapshot(db, zone_id)
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"区域「{zone['name']}」删除 {record['owner']} {record['type']} 记录，SOA serial={serial}", "管理员", stamp))
         return self.send_json(200, {"state": read_state()})
 
@@ -1453,6 +1572,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(404, {"error": "权威区域不存在。"})
             if action == "delete":
                 save_revision(db, f"删除区域 {zone['name']} 前", stamp)
+                db.execute("DELETE FROM zone_history WHERE zone_id=?", (zone_id,))
                 db.execute("DELETE FROM zone_records WHERE zone_id=?", (zone_id,))
                 db.execute("DELETE FROM zones WHERE id=?", (zone_id,))
                 message = f"删除权威区域「{zone['name']}」"

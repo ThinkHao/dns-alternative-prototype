@@ -224,7 +224,7 @@
       <section class="page hidden" data-view="zones">
         <div class="page-head"><div><h1>权威域名</h1><p class="lead">管理本机权威区域与记录；未被客户端策略覆盖的查询由本机直接权威应答</p></div><div class="head-right"><button class="btn" onclick="openZoneImportModal()">导入 BIND 区域文件</button><button class="btn btn-primary" onclick="openZoneModal()">＋ 新建区域</button></div></div>
         <div class="section"><div class="section-head"><h2>本机区域 <span class="section-meta" id="zoneTotal"></span></h2></div><div class="section-body table-wrap content-table"><table><thead><tr><th>域名</th><th>记录数</th><th>SOA serial</th><th>状态</th><th>最近更新</th><th></th></tr></thead><tbody id="zoneTable"></tbody></table></div></div>
-        <div class="demo-strip"><strong>当前范围</strong><span>支持 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；SOA 由服务生成，记录变更自动递增 serial。支持 AXFR；IXFR 请求按完整 AXFR 回退。区域传送默认拒绝，可按区域配置客户端 CIDR；暂不支持 TSIG 与 DNSSEC。</span></div>
+        <div class="demo-strip"><strong>当前范围</strong><span>支持 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；SOA 由服务生成，记录变更自动递增 serial。支持 AXFR 与基于最近 16 个 serial 快照的 IXFR 增量，来源 CIDR 与 TSIG（HMAC-SHA256）双重授权；历史不足时回退完整 AXFR，DNSSEC 尚未实现。</span></div>
       </section>
 
       <section class="page hidden" data-view="upstreams">
@@ -306,6 +306,23 @@
         </div>
         <div class="form-error" id="zoneError" role="alert"></div>
         <div class="modal-foot"><button class="btn" type="button" onclick="document.getElementById('zoneModal').close()">取消</button><button class="btn btn-primary" type="submit">创建区域</button></div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="zoneTransferModal">
+    <form id="zoneTransferForm">
+      <div class="modal-head"><div><h3>区域传送安全设置</h3><p id="zoneTransferName"></p></div><button class="close" type="button" onclick="document.getElementById('zoneTransferModal').close()" aria-label="关闭">×</button></div>
+      <div class="modal-body">
+        <input id="zoneTransferId" type="hidden">
+        <div class="form-grid">
+          <div class="field full"><label for="zoneTransferCidrs">授权来源 CIDR</label><textarea id="zoneTransferCidrs" rows="2" placeholder="192.0.2.53/32, 2001:db8::53/128"></textarea><span class="section-meta">留空时拒绝所有区域传送；配置 CIDR 后仍需通过已配置的 TSIG 密钥校验。</span></div>
+          <div class="field full"><label for="zoneTransferTsigName">TSIG key 名称</label><input id="zoneTransferTsigName" maxlength="253" placeholder="xfr-key.example.test."></div>
+          <div class="field full"><label for="zoneTransferTsigSecret">TSIG 共享密钥（Base64，HMAC-SHA256）</label><input id="zoneTransferTsigSecret" type="password" autocomplete="new-password" maxlength="128" placeholder="输入 16 至 64 字节随机密钥的 Base64"></div>
+          <div class="field full"><span class="section-meta" id="zoneTransferTsigState">未配置 TSIG。配置后将同时要求来源 CIDR 与 TSIG 签名。密钥留空可保留现有值；清空 key 名并保存可删除。</span></div>
+        </div>
+        <div class="form-error" id="zoneTransferError" role="alert"></div>
+        <div class="modal-foot"><button class="btn" type="button" onclick="document.getElementById('zoneTransferModal').close()">取消</button><button class="btn btn-primary" type="submit">保存传送设置</button></div>
       </div>
     </form>
   </dialog>
@@ -489,7 +506,7 @@
       document.getElementById('zoneTotal').textContent = `· ${zones.length} 个`;
       document.getElementById('zoneTable').innerHTML = zones.length ? zones.map(zone => {
         const records = (zone.records || []).map(record => `<tr><td>${esc(record.owner_label)}</td><td>${esc(record.type)}</td><td class="name">${esc(record.value)}</td><td>${esc(record.ttl)}s</td><td><button class="row-action" onclick="deleteZoneRecord(${zone.id}, ${record.id})">删除</button></td></tr>`).join('');
-        return `<tr><td class="name">${esc(zone.name)}<span class="sub">SOA ${esc(zone.mname)}</span></td><td>${esc(zone.record_count)}</td><td>${esc(zone.serial)}</td><td><span class="status ${zone.status === '启用' ? '' : 'warn'}">${esc(zone.status)}</span></td><td>${esc(shortLogTime(zone.updated_at))}</td><td>${window.apiConnected ? `<button class="row-action" onclick="exportZone(${zone.id})">导出</button> <button class="row-action" onclick="openRecordModal(${zone.id})">添加记录</button> <button class="row-action" onclick="editZoneTransferAcl(${zone.id})">传送授权</button> <button class="row-action" onclick="zoneAction(${zone.id}, '${zone.status === '启用' ? 'disable' : 'enable'}')">${zone.status === '启用' ? '停用' : '启用'}</button> <button class="row-action" onclick="zoneAction(${zone.id}, 'delete')">删除区域</button>` : ''}</td></tr><tr><td colspan="6"><details data-zone="${zone.id}" ${expandedZones.has(String(zone.id)) ? 'open' : ''}><summary>查看记录（${zone.record_count}）</summary><table><thead><tr><th>名称</th><th>类型</th><th>记录值</th><th>TTL</th><th></th></tr></thead><tbody>${records}</tbody></table></details></td></tr>`;
+        return `<tr><td class="name">${esc(zone.name)}<span class="sub">SOA ${esc(zone.mname)}</span></td><td>${esc(zone.record_count)}</td><td>${esc(zone.serial)}</td><td><span class="status ${zone.status === '启用' ? '' : 'warn'}">${esc(zone.status)}</span></td><td>${esc(shortLogTime(zone.updated_at))}</td><td>${window.apiConnected ? `<button class="row-action" onclick="exportZone(${zone.id})">导出</button> <button class="row-action" onclick="openRecordModal(${zone.id})">添加记录</button> <button class="row-action" onclick="editZoneTransferAcl(${zone.id})">传送设置</button> <button class="row-action" onclick="zoneAction(${zone.id}, '${zone.status === '启用' ? 'disable' : 'enable'}')">${zone.status === '启用' ? '停用' : '启用'}</button> <button class="row-action" onclick="zoneAction(${zone.id}, 'delete')">删除区域</button>` : ''}</td></tr><tr><td colspan="6"><details data-zone="${zone.id}" ${expandedZones.has(String(zone.id)) ? 'open' : ''}><summary>查看记录（${zone.record_count}）</summary><table><thead><tr><th>名称</th><th>类型</th><th>记录值</th><th>TTL</th><th></th></tr></thead><tbody>${records}</tbody></table></details></td></tr>`;
       }).join('') : '<tr><td colspan="6" class="empty">暂无权威区域；连接本机 API 后可创建区域</td></tr>';
       if (runtime?.endpoint) document.getElementById('dnsEndpointNote').textContent = `本机 DNS 入口 ${runtime.endpoint}（UDP/TCP）；默认上游组需由你配置。`;
       const logs = filteredQueryLogs();
@@ -730,19 +747,20 @@
         toast(action === 'delete' ? '区域已删除' : action === 'enable' ? '区域已启用' : '区域已停用');
       } catch (error) { toast(error.message); }
     }
-    async function editZoneTransferAcl(id) {
-      if (!window.apiConnected) { toast('请启动本机 API 后管理区域传送授权'); return; }
+    function editZoneTransferAcl(id) {
+      if (!window.apiConnected) { toast('请启动本机 API 后管理区域传送设置'); return; }
       const zone = state.zones.find(item => item.id === id);
       if (!zone) return;
-      const value = window.prompt(`设置 ${zone.name} 的 AXFR/IXFR 来源 CIDR，逗号分隔；留空表示拒绝所有传送。此功能仅按来源地址授权，建议只填写从服务器的固定地址。`, zone.transfer_allow_cidrs || '');
-      if (value === null) return;
-      try {
-        const response = await fetch(`/api/zones/${id}/transfer-acl`, {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({transfer_allow_cidrs:value})});
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || '区域传送授权更新失败');
-        applyServerState(result.state);
-        toast(value.trim() ? '区域传送授权已更新' : '区域传送已关闭');
-      } catch (error) { toast(error.message); }
+      document.getElementById('zoneTransferId').value = id;
+      document.getElementById('zoneTransferName').textContent = zone.name;
+      document.getElementById('zoneTransferCidrs').value = zone.transfer_allow_cidrs || '';
+      document.getElementById('zoneTransferTsigName').value = zone.transfer_tsig_key_name || '';
+      document.getElementById('zoneTransferTsigSecret').value = '';
+      document.getElementById('zoneTransferTsigState').textContent = zone.transfer_tsig_configured
+        ? '该区域已启用 TSIG。共享密钥不会回显；密钥留空表示保留，输入新密钥可轮换，清空 key 名可删除。'
+        : '未配置 TSIG。配置后将同时要求来源 CIDR 与 TSIG 签名。';
+      document.getElementById('zoneTransferError').textContent = '';
+      document.getElementById('zoneTransferModal').showModal();
     }
     async function exportZone(id) {
       if (!window.apiConnected) { toast('请启动本机 API 后导出区域'); return; }
@@ -909,6 +927,28 @@
         applyServerState(result.state);
         document.getElementById('zoneModal').close();
         toast('权威区域已创建；请添加业务记录并确认 NS 委派');
+      } catch (saveError) { error.textContent = saveError.message; }
+    });
+    document.getElementById('zoneTransferForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      const error = document.getElementById('zoneTransferError');
+      const id = document.getElementById('zoneTransferId').value;
+      if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后保存区域传送设置。'; return; }
+      try {
+        const response = await fetch(`/api/zones/${id}/transfer-settings`, {
+          method:'PUT', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({
+            transfer_allow_cidrs:document.getElementById('zoneTransferCidrs').value,
+            transfer_tsig_key_name:document.getElementById('zoneTransferTsigName').value,
+            transfer_tsig_secret:document.getElementById('zoneTransferTsigSecret').value,
+          }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '区域传送设置保存失败');
+        applyServerState(result.state);
+        document.getElementById('zoneTransferTsigSecret').value = '';
+        document.getElementById('zoneTransferModal').close();
+        toast('区域传送设置已保存');
       } catch (saveError) { error.textContent = saveError.message; }
     });
     document.getElementById('zoneImportForm').addEventListener('submit', async event => {
