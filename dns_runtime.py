@@ -10,6 +10,7 @@ import sqlite3
 import struct
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -109,23 +110,34 @@ class DnsRuntime:
         self._server_offsets: dict[str, int] = {}
         self._policy_offsets: dict[int, int] = {}
         self._query_count = 0
+        self._health_stop = threading.Event()
+        self._health_thread: threading.Thread | None = None
+        self._health_checked_at: dict[int, float] = {}
+        self._health_configs: dict[int, tuple[str, int, int]] = {}
+        self._target_health: dict[int, dict[str, bool]] = {}
 
     def start(self) -> None:
         for label, server in (("udp", self.udp_server), ("tcp", self.tcp_server)):
             thread = threading.Thread(target=server.serve_forever, name=f"dns-runtime-{label}", daemon=True)
             thread.start()
             self.threads.append(thread)
+        self._health_stop.clear()
+        self._health_thread = threading.Thread(target=self._health_loop, name="dns-runtime-health", daemon=True)
+        self._health_thread.start()
 
     def stop(self) -> None:
+        self._health_stop.set()
         for server in (self.udp_server, self.tcp_server):
             server.shutdown()
             server.server_close()
         for thread in self.threads:
             thread.join(timeout=2)
+        if self._health_thread:
+            self._health_thread.join(timeout=2)
 
     def info(self) -> dict:
         display_host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
-        return {
+        result = {
             "running": len(self.threads) == 2 and all(thread.is_alive() for thread in self.threads),
             "host": self.host,
             "port": self.port,
@@ -133,6 +145,76 @@ class DnsRuntime:
             "transports": ["udp", "tcp"],
             "query_count": self._query_count,
         }
+        try:
+            with self._connect() as db:
+                policies = db.execute("SELECT id,name,target,probe_port,probe_interval FROM policies WHERE status=? AND action_type='answer_pool' AND probe_port>0", (ACTIVE_STATUS,)).fetchall()
+        except sqlite3.Error:
+            policies = []
+        with self._lock:
+            result["target_health"] = {
+                str(row["id"]): {
+                    "name": row["name"],
+                    "port": row["probe_port"],
+                    "interval_seconds": row["probe_interval"],
+                    "healthy": [address for address in row["target"].split(",") if self._target_health.get(row["id"], {}).get(address) is True],
+                    "unhealthy": [address for address in row["target"].split(",") if self._target_health.get(row["id"], {}).get(address) is False],
+                    "unknown": [address for address in row["target"].split(",") if address not in self._target_health.get(row["id"], {})],
+                }
+                for row in policies
+            }
+        return result
+
+    @staticmethod
+    def _probe_target(address: str, port: int) -> bool:
+        try:
+            with socket.create_connection((address, port), timeout=0.3):
+                return True
+        except OSError:
+            return False
+
+    def _health_loop(self) -> None:
+        while not self._health_stop.is_set():
+            try:
+                with self._connect() as db:
+                    policies = [dict(row) for row in db.execute(
+                        "SELECT id,target,probe_port,probe_interval FROM policies WHERE status=? AND action_type='answer_pool' AND probe_port>0",
+                        (ACTIVE_STATUS,),
+                    )]
+                active_ids = {row["id"] for row in policies}
+                signatures = {row["id"]: (row["target"], row["probe_port"], row["probe_interval"]) for row in policies}
+                now = time.monotonic()
+                due = []
+                with self._lock:
+                    self._health_checked_at = {key: value for key, value in self._health_checked_at.items() if key in active_ids}
+                    self._health_configs = {key: value for key, value in self._health_configs.items() if key in active_ids}
+                    self._target_health = {key: value for key, value in self._target_health.items() if key in active_ids}
+                    for row in policies:
+                        policy_id = row["id"]
+                        signature = signatures[policy_id]
+                        if self._health_configs.get(policy_id) != signature:
+                            self._health_configs[policy_id] = signature
+                            self._health_checked_at.pop(policy_id, None)
+                            self._target_health.pop(policy_id, None)
+                        if now - self._health_checked_at.get(policy_id, 0) >= row["probe_interval"]:
+                            self._health_checked_at[policy_id] = now
+                            due.append(row)
+                for row in due:
+                    addresses = row["target"].split(",")
+                    with ThreadPoolExecutor(max_workers=min(len(addresses), 16)) as pool:
+                        statuses = dict(zip(addresses, pool.map(lambda address: self._probe_target(address, row["probe_port"]), addresses)))
+                    with self._lock:
+                        self._target_health[row["id"]] = statuses
+            except (OSError, sqlite3.Error):
+                pass
+            self._health_stop.wait(0.5)
+
+    def _healthy_policy_addresses(self, policy: dict) -> list[str]:
+        addresses = policy["target"].split(",")
+        if not policy.get("probe_port"):
+            return addresses
+        with self._lock:
+            status = self._target_health.get(policy["id"], {})
+            return [address for address in addresses if status.get(address) is not False]
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -250,7 +332,7 @@ class DnsRuntime:
         return servers[offset:] + servers[:offset]
 
     def _ordered_policy_addresses(self, policy: dict) -> list[str]:
-        addresses = policy["target"].split(",")
+        addresses = policy.get("healthy_addresses") or policy["target"].split(",")
         with self._lock:
             offset = self._policy_offsets.get(policy["id"], 0) % len(addresses)
             self._policy_offsets[policy["id"]] = (offset + 1) % len(addresses)
@@ -284,7 +366,14 @@ class DnsRuntime:
             question = query.question[0]
             qname = question.name.to_text().rstrip(".")
             qtype = dns.rdatatype.to_text(question.rdtype)
-            policy = next(iter(self._matching_policies(client_ip, qname, qtype)), None)
+            policy = None
+            for candidate in self._matching_policies(client_ip, qname, qtype):
+                if candidate["action_type"] == "answer_pool":
+                    candidate["healthy_addresses"] = self._healthy_policy_addresses(candidate)
+                    if not candidate["healthy_addresses"]:
+                        continue
+                policy = candidate
+                break
             if policy is None:
                 authoritative = self._authoritative_answer(query, qname, qtype, client_ip, started)
                 if authoritative is not None:

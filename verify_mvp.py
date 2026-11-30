@@ -7,10 +7,12 @@ import json
 import os
 import socket
 import socketserver
+import sqlite3
 import struct
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -47,6 +49,16 @@ class _IPv6UDPServer(socketserver.ThreadingUDPServer):
     allow_reuse_address = False
 
 
+class _HealthTCPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        return
+
+
+class _HealthTCPServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
 def _mock_response(wire: bytes) -> bytes:
     query = dns.message.from_wire(wire)
     response = dns.message.make_response(query, recursion_available=True)
@@ -72,6 +84,8 @@ def _api(base: str, path: str, payload: dict | None = None, method: str | None =
 def _verify_legacy_migration() -> None:
     original_path = server.DB_PATH
     server.DB_PATH = Path(TEMP.name) / "legacy.sqlite3"
+    with sqlite3.connect(server.DB_PATH) as db:
+        db.execute("CREATE TABLE policies (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, domain TEXT NOT NULL, network TEXT NOT NULL, line TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 100, action_type TEXT NOT NULL DEFAULT 'answer', target TEXT NOT NULL, ttl INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)")
     server.init_db()
     with server.connect() as db:
         stamp = server.now_text()
@@ -84,9 +98,10 @@ def _verify_legacy_migration() -> None:
         )
     server.init_db()
     with server.connect() as db:
-        states = {row["name"]: row["status"] for row in db.execute("SELECT name,status FROM policies")}
-    assert states["教学平台优选线路"] == "待复核"
-    assert states["旧模拟策略"] == "待发布"
+        states = {row["name"]: dict(row) for row in db.execute("SELECT * FROM policies")}
+    assert states["教学平台优选线路"]["status"] == "待复核"
+    assert states["旧模拟策略"]["status"] == "待发布"
+    assert states["旧模拟策略"]["probe_port"] == 0 and states["旧模拟策略"]["probe_interval"] == 15
     server.DB_PATH = original_path
 
 
@@ -104,6 +119,7 @@ def main() -> None:
     runtime.start()
     ipv6_runtime = None
     dualstack_runtime = None
+    health_tcp = None
     server.RUNTIME = runtime
     http = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     server.PORT = int(http.server_address[1])
@@ -295,6 +311,34 @@ def main() -> None:
         balance_aaaa = dns.query.udp(dns.message.make_query("balance.example.test", "AAAA"), "127.0.0.1", port=listen_port, timeout=2)
         assert balance_aaaa.answer[0][0].address == "2001:db8::8"
 
+        health_tcp = _HealthTCPServer(("127.0.0.1", 0), _HealthTCPHandler)
+        health_thread = threading.Thread(target=health_tcp.serve_forever, daemon=True)
+        health_thread.start()
+        status, health_pool = _api(base, "/api/policies", {"name": "TCP 健康摘除验证", "domain": "health.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer_pool", "target": "127.0.0.1,127.0.0.2", "probe_port": health_tcp.server_address[1], "probe_interval": 5, "priority": 710, "ttl": 30})
+        assert status == 201 and health_pool["policy"]["probe_port"] == health_tcp.server_address[1]
+        health_policy_id = health_pool["policy"]["id"]
+        status, _ = _api(base, f"/api/policies/{health_policy_id}/enable", {})
+        assert status == 200
+        health_deadline = time.monotonic() + 4
+        health_state = runtime.info()["target_health"].get(str(health_policy_id), {})
+        while health_deadline > time.monotonic() and len(health_state.get("healthy", [])) + len(health_state.get("unhealthy", [])) < 2:
+            time.sleep(0.05)
+            health_state = runtime.info()["target_health"].get(str(health_policy_id), {})
+        assert health_state.get("healthy") == ["127.0.0.1"] and health_state.get("unhealthy") == ["127.0.0.2"], health_state
+        health_answer = dns.query.udp(dns.message.make_query("health.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        assert [record.address for record in health_answer.answer[0]] == ["127.0.0.1"]
+        health_tcp.shutdown()
+        health_tcp.server_close()
+        health_tcp = None
+        health_deadline = time.monotonic() + 7
+        health_state = runtime.info()["target_health"].get(str(health_policy_id), {})
+        while health_deadline > time.monotonic() and "127.0.0.1" not in health_state.get("unhealthy", []):
+            time.sleep(0.1)
+            health_state = runtime.info()["target_health"].get(str(health_policy_id), {})
+        assert "127.0.0.1" in health_state.get("unhealthy", []), health_state
+        health_fallback = dns.query.udp(dns.message.make_query("health.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        assert health_fallback.answer[0][0].address == "203.0.113.8"
+
         status, blocked = _api(base, "/api/policies", {"name": "恶意域名拦截验证", "domain": "*.blocked.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "block_nxdomain", "priority": 800, "ttl": 30})
         assert status == 201 and blocked["policy"]["target"] == "NXDOMAIN"
         status, _ = _api(base, f"/api/policies/{blocked['policy']['id']}/enable", {})
@@ -328,6 +372,8 @@ def main() -> None:
 
         status, backup = _api(base, "/api/config/export")
         assert status == 200 and backup["schema_version"] == "dns-local-config/v1" and len(backup["zones"]) == 2
+        backup_health_policy = next(policy for policy in backup["policies"] if policy["id"] == health_policy_id)
+        assert backup_health_policy["probe_port"] > 0 and backup_health_policy["probe_interval"] == 5
         status, imported = _api(base, "/api/config/import", {"config": backup})
         assert status == 200 and imported["imported_policies"] == len(backup["policies"]) and imported["imported_zones"] == 2
         restored_zone_answer = dns.query.udp(dns.message.make_query("www.hosted.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
@@ -389,6 +435,8 @@ def main() -> None:
             "suffix_root_uses_default": True,
             "default_forward_tcp": True,
             "policy_a_multi_address_round_robin": True,
+            "tcp_health_check_removes_failed_pool_targets": True,
+            "tcp_health_all_failed_falls_back_to_upstream": True,
             "policy_domain_block_nxdomain_refused": True,
             "aaaa_falls_back": True,
             "policy_toggle_updates_runtime": True,
@@ -409,6 +457,9 @@ def main() -> None:
             ipv6_runtime.stop()
         if dualstack_runtime:
             dualstack_runtime.stop()
+        if health_tcp:
+            health_tcp.shutdown()
+            health_tcp.server_close()
         runtime.stop()
         server.RUNTIME = None
         mock_udp.shutdown()

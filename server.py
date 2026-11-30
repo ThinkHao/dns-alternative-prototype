@@ -81,6 +81,8 @@ def init_db() -> None:
                 action_type TEXT NOT NULL DEFAULT 'answer',
                 target TEXT NOT NULL,
                 ttl INTEGER NOT NULL,
+                probe_port INTEGER NOT NULL DEFAULT 0,
+                probe_interval INTEGER NOT NULL DEFAULT 15,
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
@@ -142,6 +144,10 @@ def init_db() -> None:
         if "action_type" not in columns:
             db.execute("ALTER TABLE policies ADD COLUMN action_type TEXT NOT NULL DEFAULT 'answer'")
             db.execute("UPDATE policies SET action_type='forward', target=substr(target, 5) WHERE target LIKE '上游组 %'")
+        if "probe_port" not in columns:
+            db.execute("ALTER TABLE policies ADD COLUMN probe_port INTEGER NOT NULL DEFAULT 0")
+        if "probe_interval" not in columns:
+            db.execute("ALTER TABLE policies ADD COLUMN probe_interval INTEGER NOT NULL DEFAULT 15")
         if db.execute("SELECT COUNT(*) FROM upstream_groups").fetchone()[0] == 0:
             db.execute("UPDATE policies SET status='待复核' WHERE action_type='forward' AND status='启用'")
         stamp = now_text()
@@ -305,11 +311,11 @@ def restore_config(db: sqlite3.Connection, config: dict) -> None:
             (group["name"], json.dumps(group["servers"]), int(group["is_default"]), group["created_at"], group["updated_at"]),
         )
     for policy in config["policies"]:
-        values = (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["status"], policy["created_at"])
+        values = (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["status"], policy["created_at"])
         if policy["id"] is None:
-            db.execute("INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", values)
+            db.execute("INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", values)
         else:
-            db.execute("INSERT INTO policies(id,name,domain,network,line,priority,action_type,target,ttl,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (policy["id"], *values))
+            db.execute("INSERT INTO policies(id,name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (policy["id"], *values))
     for zone in config["zones"]:
         values = (zone["name"], zone["serial"], zone["mname"], zone["rname"], zone["default_ttl"], zone["status"], zone["created_at"], zone["updated_at"])
         if zone["id"] is None:
@@ -337,6 +343,8 @@ def policy_dict(row: sqlite3.Row) -> dict:
         "target": row["target"],
         "ttl": f'{row["ttl"]}s',
         "ttl_seconds": row["ttl"],
+        "probe_port": row["probe_port"],
+        "probe_interval": row["probe_interval"],
         "status": row["status"],
         "created_at": row["created_at"],
     }
@@ -457,6 +465,11 @@ def normalize_policy(payload: dict) -> dict:
         ttl = int(payload.get("ttl", 0))
     except (TypeError, ValueError):
         raise ValueError("TTL 必须是整数。")
+    try:
+        probe_port = int(payload.get("probe_port", 0))
+        probe_interval = int(payload.get("probe_interval", 15))
+    except (TypeError, ValueError):
+        raise ValueError("TCP 健康检查端口和间隔必须是整数。")
 
     if not name or len(name) > 48:
         raise ValueError("策略名称不能为空，且最多 48 个字符。")
@@ -511,13 +524,19 @@ def normalize_policy(payload: dict) -> dict:
         target = "REFUSED"
     else:
         raise ValueError("请选择支持的策略动作。")
+    if probe_port < 0 or probe_port > 65535:
+        raise ValueError("TCP 健康检查端口必须为 0 至 65535；0 表示关闭。")
+    if action_type != "answer_pool" and probe_port:
+        raise ValueError("TCP 健康检查仅适用于 A 多地址轮询策略。")
+    if probe_interval < 5 or probe_interval > 300:
+        raise ValueError("TCP 健康检查间隔必须为 5 至 300 秒。")
     if line not in ALLOWED_LINES:
         raise ValueError("请选择列表中的出口线路。")
     if priority < 0 or priority > 10000:
         raise ValueError("优先级必须为 0 至 10000；数值越大越优先。")
     if ttl < 1 or ttl > 86400:
         raise ValueError("TTL 必须为 1 至 86400 秒。")
-    return {"name": name, "domain": domain, "network": network, "line": line, "priority": priority, "action_type": action_type, "target": target, "ttl": ttl}
+    return {"name": name, "domain": domain, "network": network, "line": line, "priority": priority, "action_type": action_type, "target": target, "ttl": ttl, "probe_port": probe_port, "probe_interval": probe_interval}
 
 
 def normalize_zone_name(value: str) -> str:
@@ -757,6 +776,8 @@ def build_artifact() -> dict:
             "priority": row["priority"],
             "ttl_seconds": row["ttl"],
             "status": row["status"],
+            "tcp_health_check": ({"port": row["probe_port"], "interval_seconds": row["probe_interval"]}
+                                 if row["action_type"] == "answer_pool" and row["probe_port"] else None),
         })
     return {"schema_version": "dns-policy/v1", "generated_at": now_text(), "policies": policies}
 
@@ -896,8 +917,8 @@ class Handler(SimpleHTTPRequestHandler):
         with connect() as db:
             save_revision(db, "新增策略前", stamp)
             cursor = db.execute(
-                "INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], "待发布", stamp),
+                "INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], "待发布", stamp),
             )
             policy_id = cursor.lastrowid
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f'新增策略草稿「{policy["name"]}」', "管理员", stamp))
@@ -916,8 +937,8 @@ class Handler(SimpleHTTPRequestHandler):
                     raise ValueError("该上游组不存在或没有配置 DNS 服务器。")
             save_revision(db, f"编辑策略前 #{policy_id}", stamp)
             db.execute(
-                "UPDATE policies SET name=?,domain=?,network=?,line=?,priority=?,action_type=?,target=?,ttl=? WHERE id=?",
-                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy_id),
+                "UPDATE policies SET name=?,domain=?,network=?,line=?,priority=?,action_type=?,target=?,ttl=?,probe_port=?,probe_interval=? WHERE id=?",
+                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy_id),
             )
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f'编辑策略「{policy["name"]}」', "管理员", stamp))
         return self.send_json(200, {"state": read_state()})
