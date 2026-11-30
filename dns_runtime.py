@@ -352,6 +352,8 @@ class DnsRuntime:
         for row in rows:
             if not self._schedule_is_active(row["schedule_json"], local_now):
                 continue
+            if row["expires_on"] and row["expires_on"] < local_now.date().isoformat():
+                continue
             try:
                 network = ipaddress.ip_network(row["network"], strict=False)
             except ValueError:

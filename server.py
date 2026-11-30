@@ -18,7 +18,7 @@ import threading
 import time
 from contextlib import contextmanager
 from http.cookies import CookieError, SimpleCookie
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator
@@ -114,6 +114,7 @@ def init_db() -> None:
                 probe_type TEXT NOT NULL DEFAULT 'tcp',
                 probe_path TEXT NOT NULL DEFAULT '/',
                 schedule_json TEXT NOT NULL DEFAULT '',
+                expires_on TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
@@ -217,6 +218,8 @@ def init_db() -> None:
             db.execute("ALTER TABLE policies ADD COLUMN probe_path TEXT NOT NULL DEFAULT '/'")
         if "schedule_json" not in columns:
             db.execute("ALTER TABLE policies ADD COLUMN schedule_json TEXT NOT NULL DEFAULT ''")
+        if "expires_on" not in columns:
+            db.execute("ALTER TABLE policies ADD COLUMN expires_on TEXT NOT NULL DEFAULT ''")
         if db.execute("SELECT COUNT(*) FROM upstream_groups").fetchone()[0] == 0:
             db.execute("UPDATE policies SET status='待复核' WHERE action_type='forward' AND status='启用'")
         stamp = now_text()
@@ -565,11 +568,11 @@ def restore_config(db: sqlite3.Connection, config: dict) -> None:
             (blocklist["name"], blocklist["match_mode"], json.dumps(blocklist["client_networks"]), blocklist["priority"], json.dumps(blocklist["domains"]), blocklist["status"], blocklist["created_at"], blocklist["updated_at"]),
         )
     for policy in config["policies"]:
-        values = (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], json.dumps(policy["schedule"], ensure_ascii=False) if policy["schedule"] else "", policy["status"], policy["created_at"])
+        values = (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], json.dumps(policy["schedule"], ensure_ascii=False) if policy["schedule"] else "", policy["expires_on"], policy["status"], policy["created_at"])
         if policy["id"] is None:
-            db.execute("INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,schedule_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values)
+            db.execute("INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,schedule_json,expires_on,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values)
         else:
-            db.execute("INSERT INTO policies(id,name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,schedule_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (policy["id"], *values))
+            db.execute("INSERT INTO policies(id,name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,schedule_json,expires_on,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (policy["id"], *values))
     for zone in config["zones"]:
         values = (zone["name"], zone["serial"], zone["mname"], zone["rname"], zone["default_ttl"], zone["soa_refresh"], zone["soa_retry"], zone["soa_expire"], zone["transfer_allow_cidrs"], zone["transfer_tsig_key_name"], zone["transfer_tsig_secret"], zone["status"], zone["created_at"], zone["updated_at"])
         if zone["id"] is None:
@@ -603,6 +606,8 @@ def policy_dict(row: sqlite3.Row) -> dict:
         "probe_type": row["probe_type"],
         "probe_path": row["probe_path"],
         "schedule": json.loads(row["schedule_json"] or "null"),
+        "expires_on": row["expires_on"],
+        "expired": bool(row["expires_on"] and row["expires_on"] < datetime.now().astimezone().date().isoformat()),
         "status": row["status"],
         "created_at": row["created_at"],
     }
@@ -884,6 +889,14 @@ def normalize_policy(payload: dict) -> dict:
     probe_type = str(payload.get("probe_type", "tcp")).strip().lower()
     probe_path = str(payload.get("probe_path", "/")).strip()
     schedule = normalize_policy_schedule(payload.get("schedule"))
+    expires_on = str(payload.get("expires_on") or "").strip()
+    if expires_on:
+        try:
+            parsed_expiry = date.fromisoformat(expires_on)
+        except ValueError:
+            raise ValueError("策略到期日必须使用 YYYY-MM-DD 格式。")
+        if parsed_expiry.isoformat() != expires_on:
+            raise ValueError("策略到期日必须使用 YYYY-MM-DD 格式。")
 
     if not name or len(name) > 48:
         raise ValueError("策略名称不能为空，且最多 48 个字符。")
@@ -962,7 +975,7 @@ def normalize_policy(payload: dict) -> dict:
         raise ValueError("优先级必须为 0 至 10000；数值越大越优先。")
     if ttl < 1 or ttl > 86400:
         raise ValueError("TTL 必须为 1 至 86400 秒。")
-    return {"name": name, "domain": domain, "network": network, "line": line, "priority": priority, "action_type": action_type, "target": target, "ttl": ttl, "probe_port": probe_port, "probe_interval": probe_interval, "probe_type": probe_type, "probe_path": probe_path, "schedule": schedule}
+    return {"name": name, "domain": domain, "network": network, "line": line, "priority": priority, "action_type": action_type, "target": target, "ttl": ttl, "probe_port": probe_port, "probe_interval": probe_interval, "probe_type": probe_type, "probe_path": probe_path, "schedule": schedule, "expires_on": expires_on}
 
 
 def normalize_policy_schedule(value: object) -> dict | None:
@@ -1294,6 +1307,7 @@ def zone_file_text(db: sqlite3.Connection, zone: sqlite3.Row) -> str:
 
 
 def build_artifact() -> dict:
+    today = datetime.now().astimezone().date().isoformat()
     with connect() as db:
         rows = db.execute("SELECT * FROM policies ORDER BY priority DESC, id").fetchall()
         blocklist_rows = db.execute("SELECT * FROM domain_blocklists ORDER BY priority DESC, id").fetchall()
@@ -1320,7 +1334,8 @@ def build_artifact() -> dict:
             "priority": row["priority"],
             "ttl_seconds": row["ttl"],
             "schedule": json.loads(row["schedule_json"] or "null"),
-            "status": row["status"],
+            "expires_on": row["expires_on"],
+            "status": "已过期" if row["expires_on"] and row["expires_on"] < today else row["status"],
             "health_check": ({"type": row["probe_type"], "path": row["probe_path"], "port": row["probe_port"], "interval_seconds": row["probe_interval"]}
                               if row["action_type"] == "answer_pool" and row["probe_port"] else None),
         })
@@ -1774,12 +1789,12 @@ class Handler(SimpleHTTPRequestHandler):
         with connect() as db:
             save_revision(db, "新增策略前", stamp)
             cursor = db.execute(
-                "INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,schedule_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], json.dumps(policy["schedule"], ensure_ascii=False) if policy["schedule"] else "", "待发布", stamp),
+                "INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,schedule_json,expires_on,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], json.dumps(policy["schedule"], ensure_ascii=False) if policy["schedule"] else "", policy["expires_on"], "待发布", stamp),
             )
             policy_id = cursor.lastrowid
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f'新增策略草稿「{policy["name"]}」', "管理员", stamp))
-        return self.send_json(201, {"policy": {**policy, "id": policy_id, "match": policy["network"], "ttl_seconds": policy["ttl"], "ttl": f'{policy["ttl"]}s', "status": "待发布", "created_at": stamp}, "state": read_state()})
+        return self.send_json(201, {"policy": {**policy, "id": policy_id, "match": policy["network"], "ttl_seconds": policy["ttl"], "ttl": f'{policy["ttl"]}s', "expired": bool(policy["expires_on"] and policy["expires_on"] < datetime.now().astimezone().date().isoformat()), "status": "待发布", "created_at": stamp}, "state": read_state()})
 
     def update_policy(self, policy_id: int, payload: dict) -> None:
         policy = normalize_policy(payload)
@@ -1794,8 +1809,8 @@ class Handler(SimpleHTTPRequestHandler):
                     raise ValueError("该上游组不存在或没有配置 DNS 服务器。")
             save_revision(db, f"编辑策略前 #{policy_id}", stamp)
             db.execute(
-                "UPDATE policies SET name=?,domain=?,network=?,line=?,priority=?,action_type=?,target=?,ttl=?,probe_port=?,probe_interval=?,probe_type=?,probe_path=?,schedule_json=? WHERE id=?",
-                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], json.dumps(policy["schedule"], ensure_ascii=False) if policy["schedule"] else "", policy_id),
+                "UPDATE policies SET name=?,domain=?,network=?,line=?,priority=?,action_type=?,target=?,ttl=?,probe_port=?,probe_interval=?,probe_type=?,probe_path=?,schedule_json=?,expires_on=? WHERE id=?",
+                (policy["name"], policy["domain"], policy["network"], policy["line"], policy["priority"], policy["action_type"], policy["target"], policy["ttl"], policy["probe_port"], policy["probe_interval"], policy["probe_type"], policy["probe_path"], json.dumps(policy["schedule"], ensure_ascii=False) if policy["schedule"] else "", policy["expires_on"], policy_id),
             )
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f'编辑策略「{policy["name"]}」', "管理员", stamp))
         return self.send_json(200, {"state": read_state()})
@@ -2062,6 +2077,8 @@ class Handler(SimpleHTTPRequestHandler):
                 message = f'删除策略「{row["name"]}」'
             else:
                 status = "启用" if action == "enable" else "停用"
+                if status == "启用" and row["expires_on"] and row["expires_on"] < datetime.now().astimezone().date().isoformat():
+                    raise ValueError("该策略已到期，请先更新到期日再启用。")
                 if status == "启用" and row["action_type"] == "forward":
                     group = db.execute("SELECT servers_json FROM upstream_groups WHERE name=?", (row["target"],)).fetchone()
                     if group is None or not json.loads(group["servers_json"]):
@@ -2085,8 +2102,9 @@ class Handler(SimpleHTTPRequestHandler):
 
     def apply_pending(self) -> None:
         stamp = now_text()
+        today = datetime.now().astimezone().date().isoformat()
         with connect() as db:
-            pending = db.execute("SELECT * FROM policies WHERE status='待发布' ORDER BY id").fetchall()
+            pending = db.execute("SELECT * FROM policies WHERE status='待发布' AND (expires_on='' OR expires_on>=?) ORDER BY id", (today,)).fetchall()
             for row in pending:
                 if row["action_type"] == "forward":
                     group = db.execute("SELECT servers_json FROM upstream_groups WHERE name=?", (row["target"],)).fetchone()
@@ -2094,7 +2112,7 @@ class Handler(SimpleHTTPRequestHandler):
                         raise ValueError(f"策略「{row['name']}」引用的上游组不可用。")
             if pending:
                 save_revision(db, "本地 DNS 应用前", stamp)
-                db.execute("UPDATE policies SET status='启用' WHERE status='待发布'")
+                db.execute("UPDATE policies SET status='启用' WHERE status='待发布' AND (expires_on='' OR expires_on>=?)", (today,))
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"应用 {len(pending)} 条待发布策略到本机 DNS", "管理员", stamp))
         return self.send_json(200, {"state": read_state(), "applied_count": len(pending), "production_nodes_connected": False})
 

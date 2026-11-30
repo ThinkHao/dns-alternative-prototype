@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 import http.cookiejar
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -220,6 +220,7 @@ def _verify_legacy_migration() -> None:
     assert states["旧模拟策略"]["probe_port"] == 0 and states["旧模拟策略"]["probe_interval"] == 15
     assert states["旧模拟策略"]["probe_type"] == "tcp" and states["旧模拟策略"]["probe_path"] == "/"
     assert states["旧模拟策略"]["schedule_json"] == ""
+    assert states["旧模拟策略"]["expires_on"] == ""
     server.DB_PATH = original_path
 
 
@@ -342,6 +343,40 @@ def main() -> None:
         assert runtime._matching_policies("127.0.0.1", "scheduled.example.test", "A", datetime(2026, 11, 30, 10, 0))[0]["id"] == scheduled_id
         assert runtime._matching_policies("127.0.0.1", "scheduled.example.test", "A", datetime(2026, 11, 30, 17, 0))[0]["id"] == fallback_id
         assert runtime._matching_policies("127.0.0.1", "scheduled.example.test", "A", datetime(2026, 12, 1, 10, 0))[0]["id"] == fallback_id
+        today = date.today()
+        tomorrow = today + timedelta(days=1)
+        expires_payload = {"name": "到期策略验证", "domain": "expiry.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.94", "priority": 1100, "ttl": 30, "expires_on": tomorrow.isoformat()}
+        status, expires_policy = _api(base, "/api/policies", expires_payload)
+        assert status == 201 and expires_policy["policy"]["expires_on"] == tomorrow.isoformat() and not expires_policy["policy"]["expired"]
+        expires_id = expires_policy["policy"]["id"]
+        expiry_fallback_payload = {"name": "到期策略回退验证", "domain": "expiry.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.95", "priority": 100, "ttl": 30}
+        status, expiry_fallback = _api(base, "/api/policies", expiry_fallback_payload)
+        assert status == 201
+        expiry_fallback_id = expiry_fallback["policy"]["id"]
+        for policy_id in (expires_id, expiry_fallback_id):
+            status, _ = _api(base, f"/api/policies/{policy_id}/enable", {})
+            assert status == 200
+        status, future_expiry_preview = _api(base, "/api/preview", {})
+        assert status == 200 and "192.0.2.94" not in future_expiry_preview["engine_preview"]["config"]
+        assert any("到期策略验证" in warning and "到期时间" in warning for warning in future_expiry_preview["engine_preview"]["warnings"])
+        assert runtime._matching_policies("127.0.0.1", "expiry.example.test", "A", datetime(today.year, today.month, today.day, 12))[0]["id"] == expires_id
+        after_expiry = tomorrow + timedelta(days=1)
+        assert runtime._matching_policies("127.0.0.1", "expiry.example.test", "A", datetime(after_expiry.year, after_expiry.month, after_expiry.day, 12))[0]["id"] == expiry_fallback_id
+        expired_payload = {**expires_payload, "expires_on": (today - timedelta(days=1)).isoformat()}
+        status, _ = _api(base, f"/api/policies/{expires_id}", expired_payload, method="PUT")
+        assert status == 200
+        status, expiry_state = _api(base, "/api/state")
+        expired_state_policy = next(policy for policy in expiry_state["policies"] if policy["id"] == expires_id)
+        assert status == 200 and expired_state_policy["expired"] and expired_state_policy["status"] == "启用"
+        assert runtime._matching_policies("127.0.0.1", "expiry.example.test", "A", datetime(today.year, today.month, today.day, 12))[0]["id"] == expiry_fallback_id
+        status, expiry_preview = _api(base, "/api/preview", {})
+        expired_artifact_policy = next(policy for policy in expiry_preview["artifact"]["policies"] if policy["id"] == expires_id)
+        assert status == 200 and expired_artifact_policy["status"] == "已过期" and all(policy["id"] != expires_id for policy in expiry_preview["policies"])
+        assert _api(base, f"/api/policies/{expires_id}/enable", {})[0] == 400
+        status, _ = _api(base, f"/api/policies/{expires_id}", expires_payload, method="PUT")
+        assert status == 200 and runtime._matching_policies("127.0.0.1", "expiry.example.test", "A", datetime(today.year, today.month, today.day, 12))[0]["id"] == expires_id
+        status, invalid_expiry = _api(base, "/api/policies", {**expires_payload, "name": "无效到期日", "domain": "invalid-expiry.example.test", "expires_on": "2026-2-1"})
+        assert status == 400 and "YYYY-MM-DD" in invalid_expiry["error"]
         overnight = json.dumps({"weekdays": [7], "start": "22:00", "end": "02:00"})
         assert runtime._schedule_is_active(overnight, datetime(2026, 11, 29, 23, 0))
         assert runtime._schedule_is_active(overnight, datetime(2026, 11, 30, 1, 59))
@@ -1011,8 +1046,13 @@ def main() -> None:
 
         status, created = _api(base, "/api/policies", {"name": "待发布应用验证", "domain": "apply.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.99", "priority": 600, "ttl": 30})
         assert status == 201 and created["policy"]["status"] == "待发布"
-        status, _ = _api(base, "/api/apply", {})
-        assert status == 200
+        expired_draft_payload = {"name": "过期草稿不应用验证", "domain": "expired-draft.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.100", "priority": 600, "ttl": 30, "expires_on": (date.today() - timedelta(days=1)).isoformat()}
+        status, expired_draft = _api(base, "/api/policies", expired_draft_payload)
+        assert status == 201 and expired_draft["policy"]["expired"]
+        status, apply_result = _api(base, "/api/apply", {})
+        assert status == 200 and apply_result["applied_count"] == 1
+        pending_expired = next(policy for policy in apply_result["state"]["policies"] if policy["name"] == expired_draft_payload["name"])
+        assert pending_expired["status"] == "待发布" and pending_expired["expired"]
         applied = dns.query.udp(dns.message.make_query("apply.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         assert applied.answer[0][0].address == "192.0.2.99"
         status, current = _api(base, "/api/state")
@@ -1035,6 +1075,12 @@ def main() -> None:
         assert backup_health_policy["probe_type"] == "http" and backup_health_policy["probe_path"] == "/fail"
         backup_schedule_policy = next(policy for policy in backup["policies"] if policy["id"] == scheduled_id)
         assert backup_schedule_policy["schedule"] == schedule
+        backup_expiry_policy = next(policy for policy in backup["policies"] if policy["id"] == expires_id)
+        assert backup_expiry_policy["expires_on"] == tomorrow.isoformat()
+        legacy_expiry_config = json.loads(json.dumps(backup))
+        next(policy for policy in legacy_expiry_config["policies"] if policy["id"] == scheduled_id).pop("expires_on")
+        normalized_legacy_expiry = server.normalize_config(legacy_expiry_config)
+        assert next(policy for policy in normalized_legacy_expiry["policies"] if policy["id"] == scheduled_id)["expires_on"] == ""
         status, imported = _api(base, "/api/config/import", {"config": backup})
         assert status == 200 and imported["imported_policies"] == len(backup["policies"]) and imported["imported_zones"] == 2
         assert imported["state"]["blocklists"][0]["domain_count"] == 1
@@ -1043,6 +1089,8 @@ def main() -> None:
         assert legacy_config["domain_blocklists"] == []
         restored_schedule_policy = next(policy for policy in imported["state"]["policies"] if policy["id"] == scheduled_id)
         assert restored_schedule_policy["schedule"] == schedule
+        restored_expiry_policy = next(policy for policy in imported["state"]["policies"] if policy["id"] == expires_id)
+        assert restored_expiry_policy["expires_on"] == tomorrow.isoformat()
         restored_acl_zone = next(zone for zone in imported["state"]["zones"] if zone["name"] == "hosted.example.test")
         assert restored_acl_zone["transfer_allow_cidrs"] == "127.0.0.1/32"
         imported_dot_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-dot")
@@ -1216,6 +1264,7 @@ def main() -> None:
             "dnsdist_preview_excludes_scheduled_policies": True,
             "overnight_policy_schedule_boundaries": True,
             "policy_schedule_backup_restore": True,
+            "policy_expiry_runtime_preview_apply_edit_and_backup_restore": True,
             "query_log_search_pagination": True,
             "query_analytics_windows_top_domains_clients_and_response_codes": True,
             "pending_apply_and_rollback": True,
