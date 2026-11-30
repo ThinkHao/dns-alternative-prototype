@@ -541,39 +541,79 @@ class DnsRuntime:
         if zone is None:
             return None
         response = dns.message.make_response(query, recursion_available=False)
-        response.flags |= dns.flags.AA
         owner = qname.rstrip(".").lower() + "."
         origin = zone["name"] + "."
         rcode = dns.rcode.NOERROR
+        action = "权威响应"
         if query.question[0].rdclass != dns.rdataclass.IN:
             response.set_rcode(dns.rcode.REFUSED)
             rcode = dns.rcode.REFUSED
-        elif qtype == "SOA" and owner == origin:
-            soa = f"{zone['mname']} {zone['rname']} {zone['serial']} 3600 600 1209600 {zone['default_ttl']}"
-            response.answer.append(dns.rrset.from_text(origin, zone["default_ttl"], "IN", "SOA", soa))
         else:
-            owner_records = [record for record in zone["records"] if record["owner"].lower() == owner]
-            if qtype == "ANY":
-                selected = owner_records
+            bare_owner = owner.rstrip(".")
+            delegations: dict[str, list[dict]] = {}
+            records_by_owner: dict[str, list[dict]] = {}
+            for record in zone["records"]:
+                record_owner = record["owner"].lower()
+                records_by_owner.setdefault(record_owner, []).append(record)
+                delegated_owner = record_owner.rstrip(".")
+                if record["type"] == "NS" and delegated_owner != zone["name"].lower() and (
+                    bare_owner == delegated_owner or bare_owner.endswith("." + delegated_owner)
+                ):
+                    delegations.setdefault(delegated_owner, []).append(record)
+            if delegations:
+                delegated_owner = max(delegations, key=lambda name: name.count("."))
+                action = "权威委派"
+                response.authority.extend(
+                    dns.rrset.from_text(delegated_owner + ".", ttl, "IN", "NS", *values)
+                    for ttl, values in self._group_zone_records(delegations[delegated_owner]).items()
+                )
+                glue: dict[tuple[str, str, int], list[str]] = {}
+                delegated_name = dns.name.from_text(delegated_owner + ".")
+                for ns_record in delegations[delegated_owner]:
+                    nameserver = dns.name.from_text(ns_record["value"], origin=dns.name.root)
+                    if not nameserver.is_subdomain(delegated_name):
+                        continue
+                    nameserver_owner = nameserver.to_text().lower()
+                    for record in records_by_owner.get(nameserver_owner, []):
+                        if record["type"] in {"A", "AAAA"}:
+                            glue.setdefault((nameserver_owner, record["type"], record["ttl"]), []).append(record["value"])
+                for (glue_owner, record_type, ttl), values in glue.items():
+                    response.additional.append(dns.rrset.from_text(glue_owner, ttl, "IN", record_type, *values))
             else:
-                selected = [record for record in owner_records if record["type"] == qtype]
-                if not selected and qtype != "CNAME":
-                    selected = [record for record in owner_records if record["type"] == "CNAME"]
-            if selected:
-                grouped: dict[tuple[str, int], list[str]] = {}
-                for record in selected:
-                    grouped.setdefault((record["type"], record["ttl"]), []).append(record["value"])
-                for (record_type, ttl), values in grouped.items():
-                    response.answer.append(dns.rrset.from_text(owner, ttl, "IN", record_type, *values))
-            else:
-                owner_exists = owner == origin or bool(owner_records)
-                if not owner_exists:
-                    response.set_rcode(dns.rcode.NXDOMAIN)
-                    rcode = dns.rcode.NXDOMAIN
-                soa = f"{zone['mname']} {zone['rname']} {zone['serial']} 3600 600 1209600 {zone['default_ttl']}"
-                response.authority.append(dns.rrset.from_text(origin, zone["default_ttl"], "IN", "SOA", soa))
-        self._log(client_ip, qname, qtype, "权威响应", zone["name"], dns.rcode.to_text(rcode), (time.monotonic() - started) * 1000)
+                response.flags |= dns.flags.AA
+                if qtype == "SOA" and owner == origin:
+                    soa = f"{zone['mname']} {zone['rname']} {zone['serial']} 3600 600 1209600 {zone['default_ttl']}"
+                    response.answer.append(dns.rrset.from_text(origin, zone["default_ttl"], "IN", "SOA", soa))
+                else:
+                    owner_records = records_by_owner.get(owner, [])
+                    if qtype == "ANY":
+                        selected = owner_records
+                    else:
+                        selected = [record for record in owner_records if record["type"] == qtype]
+                        if not selected and qtype != "CNAME":
+                            selected = [record for record in owner_records if record["type"] == "CNAME"]
+                    if selected:
+                        grouped: dict[tuple[str, int], list[str]] = {}
+                        for record in selected:
+                            grouped.setdefault((record["type"], record["ttl"]), []).append(record["value"])
+                        for (record_type, ttl), values in grouped.items():
+                            response.answer.append(dns.rrset.from_text(owner, ttl, "IN", record_type, *values))
+                    else:
+                        owner_exists = owner == origin or bool(owner_records)
+                        if not owner_exists:
+                            response.set_rcode(dns.rcode.NXDOMAIN)
+                            rcode = dns.rcode.NXDOMAIN
+                        soa = f"{zone['mname']} {zone['rname']} {zone['serial']} 3600 600 1209600 {zone['default_ttl']}"
+                        response.authority.append(dns.rrset.from_text(origin, zone["default_ttl"], "IN", "SOA", soa))
+        self._log(client_ip, qname, qtype, action, zone["name"], dns.rcode.to_text(rcode), (time.monotonic() - started) * 1000)
         return response.to_wire()
+
+    @staticmethod
+    def _group_zone_records(records: list[dict]) -> dict[int, list[str]]:
+        grouped: dict[int, list[str]] = {}
+        for record in records:
+            grouped.setdefault(record["ttl"], []).append(record["value"])
+        return grouped
 
     def _get_group(self, name: str | None = None) -> dict | None:
         with self._connect() as db:

@@ -850,13 +850,14 @@ def normalize_zone_record(payload: dict, zone_name: str) -> dict:
     if ttl < 1 or ttl > 86400:
         raise ValueError("记录 TTL 必须为 1 至 86400 秒。")
     try:
+        origin = dns.name.from_text(zone_name + ".")
         rdata = dns.rdata.from_text(
             dns.rdataclass.IN,
             dns.rdatatype.from_text(record_type),
             value,
-            origin=dns.name.from_text(zone_name + "."),
+            origin=origin,
         )
-        value = rdata.to_text(origin=dns.name.root, relativize=False)
+        value = rdata.to_text(origin=origin, relativize=False)
     except (dns.exception.DNSException, ValueError, TypeError):
         raise ValueError(f"{record_type} 记录值格式不正确。")
     return {"owner": owner + ".", "type": record_type, "value": value, "ttl": ttl}

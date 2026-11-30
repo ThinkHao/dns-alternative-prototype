@@ -229,6 +229,10 @@ def main() -> None:
     tls_defaults = server.normalize_upstream({"name": "dot-default", "transport": "tls", "tls_server_name": "DNS.Google.", "servers": ["8.8.8.8"]})
     assert tls_defaults["servers"] == [{"address": "8.8.8.8", "port": 853}]
     assert tls_defaults["transport"] == "tls" and tls_defaults["tls_server_name"] == "dns.google"
+    relative_target = server.normalize_zone_record({"owner": "alias", "type": "CNAME", "value": "www", "ttl": 60}, "hosted.example.test")
+    external_target = server.normalize_zone_record({"owner": "alias", "type": "NS", "value": "ns1.external.example.", "ttl": 60}, "hosted.example.test")
+    assert relative_target["value"] == "www.hosted.example.test."
+    assert external_target["value"] == "ns1.external.example."
     doh_defaults = server.normalize_upstream({"name": "doh-default", "transport": "doh", "servers": ["https://Cloudflare-DNS.com/dns-query", {"address": "https://dns.google:8443/custom", "bootstrap_address": "8.8.8.8"}]})
     assert doh_defaults["servers"] == [{"address": "https://cloudflare-dns.com/dns-query", "port": 443}, {"address": "https://dns.google:8443/custom", "port": 8443, "bootstrap_address": "8.8.8.8"}]
     for endpoint in ("http://dns.example.test/dns-query", "https://user@dns.example.test/dns-query", "https://dns.example.test/dns-query?token=x", "https://dns.example.test:0/dns-query"):
@@ -618,6 +622,10 @@ def main() -> None:
         ]:
             status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": owner, "type": record_type, "value": value, "ttl": 120})
             assert status == 201
+        status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": "child", "type": "NS", "value": "ns1.child.hosted.example.test.", "ttl": 180})
+        assert status == 201
+        status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": "ns1.child", "type": "A", "value": "192.0.2.53", "ttl": 180})
+        assert status == 201
         status, zone_override = _api(base, "/api/policies", {"name": "权威区域客户端覆盖验证", "domain": "www.hosted.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "198.51.100.80", "priority": 700, "ttl": 60})
         assert status == 201
         status, _ = _api(base, f"/api/policies/{zone_override['policy']['id']}/enable", {})
@@ -626,12 +634,14 @@ def main() -> None:
         authority_a_v6 = dns.query.udp(dns.message.make_query("www.hosted.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
         authority_aaaa = dns.query.tcp(dns.message.make_query("www.hosted.example.test", "AAAA"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_cname = dns.query.udp(dns.message.make_query("alias.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        delegation_ns = dns.query.udp(dns.message.make_query("child.hosted.example.test", "NS"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_caa = dns.query.udp(dns.message.make_query("hosted.example.test", "CAA"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_ptr = dns.query.udp(dns.message.make_query("4.hosted.example.test", "PTR"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_srv = dns.query.udp(dns.message.make_query("_sip._tcp.hosted.example.test", "SRV"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_https = dns.query.udp(dns.message.make_query("web.hosted.example.test", "HTTPS"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_svcb = dns.query.udp(dns.message.make_query("_svc.hosted.example.test", "SVCB"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_soa = dns.query.udp(dns.message.make_query("hosted.example.test", "SOA"), "127.0.0.1", port=runtime.port, timeout=2)
+        child_referral = dns.query.udp(dns.message.make_query("www.child.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         nxdomain = dns.query.udp(dns.message.make_query("missing.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         nodata = dns.query.udp(dns.message.make_query("www.hosted.example.test", "MX"), "127.0.0.1", port=runtime.port, timeout=2)
         assert authority_a.answer[0][0].address == "198.51.100.80" and not (authority_a.flags & dns.flags.AA)
@@ -642,10 +652,18 @@ def main() -> None:
         assert authority_a_v6.answer[0][0].address == "192.0.2.80" and authority_a_v6.flags & dns.flags.AA
         assert authority_aaaa.answer[0][0].address == "2001:db8::80" and authority_aaaa.flags & dns.flags.AA
         assert authority_cname.answer[0][0].rdtype == dns.rdatatype.CNAME and authority_cname.flags & dns.flags.AA
+        assert authority_cname.answer[0][0].target.to_text() == "www.hosted.example.test."
+        assert authority_srv.answer[0][0].target.to_text() == "sip.hosted.example.test."
         assert all(answer.answer and answer.flags & dns.flags.AA for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb))
         assert {answer.answer[0].rdtype for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb)} == {dns.rdatatype.CAA, dns.rdatatype.PTR, dns.rdatatype.SRV, dns.rdatatype.HTTPS, dns.rdatatype.SVCB}
-        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 8
+        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 10
         assert authority_soa.answer[0][0].mname.to_text() == "ns1.hosted.example.test."
+        assert child_referral.rcode() == dns.rcode.NOERROR and not (child_referral.flags & dns.flags.AA) and not child_referral.answer
+        assert delegation_ns.rcode() == dns.rcode.NOERROR and not (delegation_ns.flags & dns.flags.AA) and not delegation_ns.answer
+        assert child_referral.authority[0].rdtype == dns.rdatatype.NS
+        assert next(iter(child_referral.authority[0])).target.to_text() == "ns1.child.hosted.example.test.", child_referral.to_text()
+        assert child_referral.additional[0].rdtype == dns.rdatatype.A
+        assert child_referral.additional[0][0].address == "192.0.2.53"
         large_txt_value = " ".join('"' + ("x" * 250) + '"' for _ in range(16))
         for index in range(20):
             status, added_record = _api(base, f"/api/zones/{zone_id}/records", {"owner": f"transfer-{index}", "type": "TXT", "value": large_txt_value, "ttl": 60})
