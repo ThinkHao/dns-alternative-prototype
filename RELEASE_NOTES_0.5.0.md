@@ -5,6 +5,7 @@
 - 支持 IPv6 客户端策略、IPv6 上游与 IPv6 监听；提供本机权威区域和 BIND 区域文件导入/导出。
 - 增加 NXDOMAIN / REFUSED 域名拦截、A 多地址轮询和可选 TCP / HTTP 健康检查。
 - 增加 Prometheus `/metrics` 低基数指标。
+- 增加上游正响应缓存，按 RR TTL 递减，限制为最多 4096 条，并提供缓存指标。
 - 管理 API 可配置单管理员密码；登录会话有效期 8 小时，支持来源校验、退出和安全 Cookie。
 - 递归转发增加客户端 CIDR 白名单。默认允许回环地址、RFC1918 私网和 IPv6 ULA；不在白名单内的递归请求返回 REFUSED。权威区域仍能响应公网查询。
 - Actions 验证 Windows、macOS、Linux 的 Python 3.11 / 3.13，构建 Docker Compose 镜像并执行 dnsdist / Recursor 查询检查。

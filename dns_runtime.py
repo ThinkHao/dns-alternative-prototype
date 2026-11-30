@@ -11,6 +11,7 @@ import sqlite3
 import struct
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -37,6 +38,8 @@ DEFAULT_RECURSION_ALLOW_CIDRS = (
     "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12",
     "192.168.0.0/16", "fc00::/7",
 )
+DNS_CACHE_MAX_ENTRIES = 4096
+DNS_CACHE_MAX_RESPONSE_BYTES = 4096
 
 
 def now_text() -> str:
@@ -116,6 +119,9 @@ class DnsRuntime:
         self.tcp_server.runtime = self
         self.threads: list[threading.Thread] = []
         self._lock = threading.Lock()
+        self._response_cache: OrderedDict[tuple, tuple[bytes, float, float]] = OrderedDict()
+        self._cache_hits = 0
+        self._cache_misses = 0
         self._server_offsets: dict[str, int] = {}
         self._policy_offsets: dict[int, int] = {}
         self._query_count = 0
@@ -160,6 +166,9 @@ class DnsRuntime:
         except sqlite3.Error:
             policies = []
         with self._lock:
+            result["cache_entries"] = len(self._response_cache)
+            result["cache_hits"] = self._cache_hits
+            result["cache_misses"] = self._cache_misses
             health_state = {}
             for row in policies:
                 status = self._target_health.get(row["id"], {}) if self._health_configs.get(row["id"]) == self._probe_signature(row) else {}
@@ -377,6 +386,70 @@ class DnsRuntime:
         return addresses[offset:] + addresses[:offset]
 
     @staticmethod
+    def _cache_key(group: dict, query: dns.message.Message) -> tuple | None:
+        if DnsRuntime._has_message_signature(query) or query.options:
+            return None
+        query_wire = bytearray(query.to_wire())
+        query_wire[:2] = b"\x00\x00"
+        servers = tuple((server["address"], server["port"]) for server in group["servers"])
+        return group["name"], servers, bytes(query_wire)
+
+    @staticmethod
+    def _has_message_signature(message: dns.message.Message) -> bool:
+        return message.had_tsig or any(
+            rrset.rdtype == dns.rdatatype.TSIG
+            or rrset.rdtype == dns.rdatatype.SIG and any(getattr(rdata, "type_covered", -1) == 0 for rdata in rrset)
+            for rrset in message.additional
+        )
+
+    def _cache_get(self, key: tuple, query_id: int) -> dns.message.Message | None:
+        now = time.monotonic()
+        with self._lock:
+            cached = self._response_cache.get(key)
+            if cached is None:
+                self._cache_misses += 1
+                return None
+            wire, stored_at, expires_at = cached
+            if expires_at <= now:
+                self._response_cache.pop(key, None)
+                self._cache_misses += 1
+                return None
+            self._response_cache.move_to_end(key)
+            self._cache_hits += 1
+        response = dns.message.from_wire(wire)
+        response.id = query_id
+        elapsed = int(now - stored_at)
+        for section in (response.answer, response.authority, response.additional):
+            for rrset in section:
+                if rrset.rdtype != dns.rdatatype.OPT:
+                    rrset.ttl = max(0, rrset.ttl - elapsed)
+        return response
+
+    def _cache_store(self, key: tuple, response: dns.message.Message) -> None:
+        if self._has_message_signature(response) or response.options or response.rcode() != dns.rcode.NOERROR or response.flags & dns.flags.TC or not response.answer:
+            return
+        rrsets = [
+            rrset
+            for section in (response.answer, response.authority, response.additional)
+            for rrset in section
+            if rrset.rdtype != dns.rdatatype.OPT
+        ]
+        if not rrsets:
+            return
+        ttl = min(rrset.ttl for rrset in rrsets)
+        if ttl <= 0:
+            return
+        wire = response.to_wire()
+        if len(wire) > DNS_CACHE_MAX_RESPONSE_BYTES:
+            return
+        stored_at = time.monotonic()
+        with self._lock:
+            self._response_cache[key] = (wire, stored_at, stored_at + ttl)
+            self._response_cache.move_to_end(key)
+            while len(self._response_cache) > DNS_CACHE_MAX_ENTRIES:
+                self._response_cache.popitem(last=False)
+
+    @staticmethod
     def _servfail(query: dns.message.Message) -> dns.message.Message:
         response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
         response.set_rcode(dns.rcode.SERVFAIL)
@@ -452,6 +525,13 @@ class DnsRuntime:
                 self._log(client_ip, qname, qtype, "上游组未配置", group_name or "默认组未设置", "SERVFAIL", (time.monotonic() - started) * 1000)
                 return response.to_wire()
 
+            cache_key = self._cache_key(group, query)
+            cached = self._cache_get(cache_key, query.id) if cache_key is not None else None
+            if cached is not None:
+                rcode = dns.rcode.to_text(cached.rcode())
+                self._log(client_ip, qname, qtype, "上游缓存命中", route_name, rcode, (time.monotonic() - started) * 1000)
+                return cached.to_wire()
+
             response = None
             for server in self._ordered_servers(group):
                 try:
@@ -469,6 +549,8 @@ class DnsRuntime:
                 self._log(client_ip, qname, qtype, "上游超时", group["name"], "SERVFAIL", (time.monotonic() - started) * 1000)
             else:
                 rcode = dns.rcode.to_text(response.rcode())
+                if cache_key is not None:
+                    self._cache_store(cache_key, response)
                 self._log(client_ip, qname, qtype, "上游转发", route_name, rcode, (time.monotonic() - started) * 1000)
             return response.to_wire()
         except (dns.exception.DNSException, ValueError, struct.error):

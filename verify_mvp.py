@@ -27,8 +27,10 @@ os.environ["DNS_ALT_DB_PATH"] = str(Path(TEMP.name) / "verify.sqlite3")
 
 import dns.message
 import dns.query
+import dns.edns
 import dns.rdatatype
 import dns.rrset
+import dns.tsigkeyring
 
 import server
 from dns_runtime import DnsRuntime
@@ -229,6 +231,40 @@ def main() -> None:
         outside_wire = runtime.answer(outside_query.to_wire(), "203.0.113.25")
         outside_answer = dns.message.from_wire(outside_wire)
         assert outside_answer.rcode() == dns.rcode.REFUSED and not (outside_answer.flags & dns.flags.RA)
+        cache_query = dns.message.make_query("cache.example.test", "A")
+        cache_first = dns.query.udp(cache_query, "127.0.0.1", port=runtime.port, timeout=2)
+        time.sleep(1.1)
+        cache_second_query = dns.message.make_query("cache.example.test", "A")
+        cache_second_query.id = (cache_query.id + 1) % 65536
+        cache_second = dns.query.udp(cache_second_query, "127.0.0.1", port=runtime.port, timeout=2)
+        assert cache_first.answer[0][0].address == cache_second.answer[0][0].address == "203.0.113.8"
+        assert cache_second.id == cache_second_query.id
+        assert cache_second.answer[0].ttl <= cache_first.answer[0].ttl - 1
+        cache_stats = runtime.info()
+        assert cache_stats["cache_hits"] >= 1 and cache_stats["cache_misses"] >= 1 and cache_stats["cache_entries"] >= 1
+        default_group = runtime._get_group()
+        cache_key = runtime._cache_key(default_group, cache_query)
+        with runtime._lock:
+            wire, stored_at, _expires_at = runtime._response_cache[cache_key]
+            runtime._response_cache[cache_key] = (wire, stored_at, time.monotonic() - 1)
+        cache_misses_before_expiry = runtime.info()["cache_misses"]
+        refreshed_cache = dns.query.udp(cache_second_query, "127.0.0.1", port=runtime.port, timeout=2)
+        assert refreshed_cache.answer[0][0].address == "203.0.113.8"
+        assert runtime.info()["cache_misses"] == cache_misses_before_expiry + 1
+        tsig_keys = dns.tsigkeyring.from_text({"verify-key.": "c2VjcmV0"})
+        signed_query = dns.message.make_query("signed.example.test", "A")
+        signed_query.use_tsig(tsig_keys, keyname="verify-key.")
+        signed_query = dns.message.from_wire(signed_query.to_wire(), keyring=tsig_keys)
+        assert runtime._cache_key(default_group, signed_query) is None
+        option_query = dns.message.make_query("edns.example.test", "A")
+        option_query.use_edns(options=[dns.edns.GenericOption(65001, b"opaque")])
+        assert runtime._cache_key(default_group, option_query) is None
+        option_response = dns.message.make_response(cache_query)
+        option_response.answer.append(dns.rrset.from_text("cache.example.test", 60, "IN", "A", "203.0.113.8"))
+        option_response.use_edns(options=[dns.edns.GenericOption(65001, b"opaque")])
+        runtime._cache_store(("edns-option-response",), option_response)
+        with runtime._lock:
+            assert ("edns-option-response",) not in runtime._response_cache
 
         status, created = _api(base, "/api/policies", {"name": "固定回答验证", "domain": "fixed.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.42", "priority": 500, "ttl": 45})
         assert status == 201
@@ -535,6 +571,9 @@ def main() -> None:
             assert response.headers.get_content_type() == "text/plain" and "version=0.0.4" in response.headers.get("Content-Type", "")
         assert "dns_alternative_dns_up 1" in metrics
         assert f"dns_alternative_dns_queries_total {runtime.info()['query_count']}" in metrics
+        assert "dns_alternative_cache_hits_total " in metrics
+        assert "dns_alternative_cache_misses_total " in metrics
+        assert "dns_alternative_cache_entries " in metrics
         assert 'dns_alternative_pool_targets{state="healthy"}' in metrics
         assert "example.test" not in metrics
 
@@ -577,6 +616,10 @@ def main() -> None:
             "management_api_origin_and_remote_host_controls": True,
             "recursion_acl_refuses_public_clients": True,
             "recursion_acl_preserves_public_authoritative_answers": True,
+            "upstream_positive_cache_serves_hits": True,
+            "upstream_cache_ttl_decrements": True,
+            "upstream_cache_expiration_and_query_id_isolation": True,
+            "upstream_cache_bypasses_tsig_and_edns_options": True,
             "policy_domain_block_nxdomain_refused": True,
             "aaaa_falls_back": True,
             "policy_toggle_updates_runtime": True,
