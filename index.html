@@ -110,6 +110,7 @@
     .filter { height: 32px; border: 1px solid var(--line); border-radius: 6px; padding: 0 9px; min-width: 220px; color: var(--ink); outline: none; }
     .filter:focus, .field input:focus, .field select:focus { border-color: #8aa9ef; box-shadow: 0 0 0 3px #e9efff; }
     .toolbar { display: flex; align-items: center; gap: 8px; }
+    .pagination { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--line); }
     .content-table { margin-top: 14px; }
     .content-table th { padding: 12px 12px; }
     .content-table td { padding: 13px 12px; }
@@ -245,8 +246,8 @@
 
       <section class="page hidden" data-view="logs">
         <div class="page-head"><div><h1>查询日志</h1><p class="lead">检索本机 DNS 查询的客户端、域名、记录类型和响应码</p></div><div class="head-right"><button class="btn" onclick="loadServerState()">刷新</button><button class="btn" onclick="exportQueryLogs()">导出当前列表</button></div></div>
-        <div class="section"><div class="section-head"><h2>最近请求</h2><div class="toolbar"><span class="section-meta">最多 200 条</span><input class="filter" id="logFilter" placeholder="搜索域名或客户端 IP" aria-label="搜索查询日志"></div></div><div class="section-body table-wrap content-table"><table><thead><tr><th>时间</th><th>客户端</th><th>查询名称</th><th>类型</th><th>响应</th><th>命中线路</th><th>耗时</th><th>处理动作</th></tr></thead><tbody id="logTable"></tbody></table></div></div>
-        <div class="demo-strip"><strong>日志说明</strong><span>本机 API 模式显示真实本机请求；直接打开静态页面时显示样例数据，最多保留最近 2000 条。</span></div>
+        <div class="section"><div class="section-head"><h2>查询记录 <span class="section-meta" id="queryLogSummary">—</span></h2><div class="toolbar"><input class="filter" id="logFilter" maxlength="200" placeholder="搜索客户端、域名、线路或响应" aria-label="搜索查询日志"></div></div><div class="section-body table-wrap content-table"><table><thead><tr><th>时间</th><th>客户端</th><th>查询名称</th><th>类型</th><th>响应</th><th>命中线路</th><th>耗时</th><th>处理动作</th></tr></thead><tbody id="logTable"></tbody></table></div><div class="pagination"><button class="btn" id="queryLogPrev" type="button" onclick="changeQueryLogPage(-1)">上一页</button><span class="section-meta" id="queryLogPageLabel">第 1 页</span><button class="btn" id="queryLogNext" type="button" onclick="changeQueryLogPage(1)">下一页</button></div></div>
+        <div class="demo-strip"><strong>日志说明</strong><span>本机 API 可检索和分页浏览最近保留的 2000 条请求；导出按钮导出当前筛选页。静态页面仅显示样例数据。</span></div>
       </section>
 
       <section class="page hidden" data-view="audit">
@@ -427,6 +428,12 @@
       ]
     };
     let querySamples = [];
+    let queryLogRows = [];
+    let queryLogTotal = 0;
+    let queryLogPage = 1;
+    let queryLogRequest = 0;
+    let logSearchTimer = null;
+    const QUERY_LOG_PAGE_SIZE = 100;
     const titles = { overview: '运行总览', policies: '解析策略', upstreams: '上游组', zones: '权威域名', nodes: '节点集群', logs: '查询日志', audit: '变更记录' };
     const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const shortLogTime = value => { const text = String(value); return text.includes('T') ? text.split('T').pop().slice(0, 8) : text.slice(0, 8); };
@@ -442,8 +449,34 @@
       return policy.action_type === 'answer_aaaa' ? `AAAA ${policy.target}` : `A ${policy.target}`;
     };
     function filteredQueryLogs() {
+      if (window.authRequired && !window.adminAuthenticated) return [];
+      if (window.apiConnected) return queryLogRows;
       const filter = (document.getElementById('logFilter')?.value || '').trim().toLowerCase();
       return state.logs.filter(row => row.join(' ').toLowerCase().includes(filter));
+    }
+    async function loadQueryLogs(resetPage = false) {
+      const requestId = ++queryLogRequest;
+      if (resetPage) queryLogPage = 1;
+      if (!window.apiConnected) { queryLogRows = []; queryLogTotal = 0; render(); return; }
+      const query = document.getElementById('logFilter').value.trim();
+      const params = new URLSearchParams({page:String(queryLogPage), q:query});
+      try {
+        const response = await fetch(`/api/logs?${params}`, {cache:'no-store'});
+        const result = await response.json();
+        if (requestId !== queryLogRequest) return;
+        if (!response.ok) throw new Error(result.error || '日志查询失败');
+        const totalPages = Math.max(1, Math.ceil(result.total / result.page_size));
+        if (queryLogPage > totalPages) { queryLogPage = totalPages; return loadQueryLogs(); }
+        queryLogRows = result.logs;
+        queryLogTotal = result.total;
+        render();
+      } catch (error) { if (requestId === queryLogRequest) toast(error.message); }
+    }
+    function changeQueryLogPage(delta) {
+      const total = window.apiConnected ? queryLogTotal : state.logs.length;
+      const totalPages = Math.max(1, Math.ceil(total / QUERY_LOG_PAGE_SIZE));
+      queryLogPage = Math.max(1, Math.min(totalPages, queryLogPage + delta));
+      void loadQueryLogs();
     }
     function exportCsv(filename, headers, rows) {
       const cell = value => {
@@ -478,6 +511,7 @@
       document.querySelectorAll('.page').forEach(view => view.classList.toggle('hidden', view.dataset.view !== page));
       document.getElementById('crumbTitle').textContent = titles[page];
       render();
+      if (page === 'logs' && window.apiConnected) void loadQueryLogs(true);
     }
     function render() {
       document.getElementById('nodeTable').innerHTML = state.nodes.map(n => `<tr><td class="name">${esc(n.name)}</td><td>${esc(n.role)}</td><td>${esc(n.ip)}</td><td>原型 0.1</td><td>${esc(n.cpu)}</td><td>${esc(n.mem)}</td><td><span class="status">${esc(n.state)}</span></td></tr>`).join('');
@@ -521,6 +555,12 @@
       if (runtime?.endpoint) document.getElementById('dnsEndpointNote').textContent = `本机 DNS 入口 ${runtime.endpoint}（UDP/TCP）；默认上游组需由你配置。`;
       const logs = filteredQueryLogs();
         document.getElementById('logTable').innerHTML = logs.length ? logs.map(row => `<tr>${row.map((cell, i) => `<td class="${i === 2 ? 'name' : ''}">${esc(cell)}</td>`).join('')}</tr>`).join('') : '<tr><td colspan="8" class="empty">没有匹配的日志</td></tr>';
+      const logTotal = window.apiConnected ? queryLogTotal : logs.length;
+      const logPages = Math.max(1, Math.ceil(logTotal / QUERY_LOG_PAGE_SIZE));
+      document.getElementById('queryLogSummary').textContent = `${logTotal.toLocaleString('zh-CN')} 条 · 最近保留 2000 条`;
+      document.getElementById('queryLogPageLabel').textContent = `第 ${Math.min(queryLogPage, logPages)} / ${logPages} 页`;
+      document.getElementById('queryLogPrev').disabled = !window.apiConnected || queryLogPage <= 1;
+      document.getElementById('queryLogNext').disabled = !window.apiConnected || queryLogPage >= logPages;
       const eventsMarkup = state.events.map(e => `<li>${esc(e.text)}<span class="event-time">${esc(e.time)}</span></li>`).join('');
       document.getElementById('auditEvents').innerHTML = eventsMarkup;
       document.getElementById('pendingCount').textContent = state.pending.length;
@@ -678,6 +718,8 @@
         syncAuthControl(session);
         if (window.authRequired && !window.adminAuthenticated) {
           window.apiConnected = false;
+          queryLogRows = [];
+          queryLogTotal = 0;
           state.dns_runtime = null;
           state.recentQps = null;
           document.getElementById('runtimeStatus').textContent = '需要管理员登录';
@@ -689,8 +731,11 @@
         const response = await fetch('/api/state', {cache:'no-store'});
         if (!response.ok) throw new Error('本机 API 不可用');
         applyServerState(await response.json());
+        if (document.querySelector('[data-view="logs"]:not(.hidden)')) await loadQueryLogs();
       } catch (_) {
         window.apiConnected = false;
+        queryLogRows = [];
+        queryLogTotal = 0;
         state.dns_runtime = null;
         state.recentQps = null;
         querySamples = [];
@@ -1076,7 +1121,10 @@
     document.getElementById('policyFilter').addEventListener('input', render);
     document.getElementById('pProbeType').addEventListener('change', syncActionFields);
     document.getElementById('pScheduleEnabled').addEventListener('change', syncScheduleFields);
-    document.getElementById('logFilter').addEventListener('input', render);
+    document.getElementById('logFilter').addEventListener('input', () => {
+      window.clearTimeout(logSearchTimer);
+      logSearchTimer = window.setTimeout(() => { void loadQueryLogs(true); }, 250);
+    });
     document.getElementById('clock').textContent = new Date().toLocaleString('zh-CN', {hour12:false});
     window.apiConnected = false;
     render();

@@ -147,6 +147,7 @@ def _verify_management_auth(base: str) -> None:
         assert status == 200 and session == {"auth_required": True, "authenticated": False}
         assert _auth_api(opener, base, "/api/state")[0] == 401
         assert _auth_api(opener, base, "/api/config/export")[0] == 401
+        assert _auth_api(opener, base, "/api/logs")[0] == 401
         assert _auth_api(opener, base, "/api/login", {"password": "wrong-password"})[0] == 401
         status, _, _ = _auth_api(opener, base, "/api/login", {"password": server.ADMIN_PASSWORD}, headers={"Origin": base})
         assert status == 200 and len(cookie_jar) == 1
@@ -895,6 +896,21 @@ def main() -> None:
         assert any(row[2] == "www.route.example.test" and row[5] == "教育网" for row in logs)
         assert any(row[2] == "balance.example.test" and row[7] == "A 轮询" for row in logs)
         assert any(row[2] == "denied.example.test" and row[4] == "REFUSED" and row[7] == "策略拦截" for row in logs)
+        with server.connect() as db:
+            stamp = server.now_text()
+            db.executemany(
+                "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                [("192.0.2.20", f"page-test-{index:03d}.example.test", "A", "日志分页测试", "192.0.2.21", "NOERROR", 1.25, stamp) for index in range(205)],
+            )
+        status, log_page_1 = _api(base, "/api/logs?page=1")
+        assert status == 200 and log_page_1["page_size"] == 100 and len(log_page_1["logs"]) == 100
+        assert log_page_1["logs"][0][2] == "page-test-204.example.test"
+        status, log_page_2 = _api(base, "/api/logs?page=2")
+        assert status == 200 and len(log_page_2["logs"]) == 100 and log_page_2["total"] == log_page_1["total"]
+        status, log_match = _api(base, "/api/logs?q=page-test-204.example.test")
+        assert status == 200 and log_match["total"] == 1 and log_match["logs"][0][2] == "page-test-204.example.test"
+        status, invalid_log_page = _api(base, "/api/logs?page=0")
+        assert status == 400
 
         with urllib.request.urlopen(base + "/metrics", timeout=3) as response:
             metrics = response.read().decode("utf-8")
@@ -967,6 +983,7 @@ def main() -> None:
             "dnsdist_preview_excludes_scheduled_policies": True,
             "overnight_policy_schedule_boundaries": True,
             "policy_schedule_backup_restore": True,
+            "query_log_search_pagination": True,
             "pending_apply_and_rollback": True,
             "config_backup_restore": True,
             "fresh_database_has_no_demo_policy": True,

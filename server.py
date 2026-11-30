@@ -1290,6 +1290,28 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if path == "/api/logs":
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            query = params.get("q", [""])[0].strip()
+            try:
+                page = int(params.get("page", ["1"])[0])
+            except ValueError:
+                return self.send_json(400, {"error": "日志页码必须为 1 至 20 的整数。"})
+            if page < 1 or page > 20:
+                return self.send_json(400, {"error": "日志页码必须为 1 至 20 的整数。"})
+            if len(query) > 200:
+                return self.send_json(400, {"error": "日志检索词最多 200 个字符。"})
+            where = ""
+            values: list[object] = []
+            if query:
+                where = " WHERE client_ip LIKE ? OR qname LIKE ? OR qtype LIKE ? OR action LIKE ? OR target LIKE ? OR rcode LIKE ?"
+                values = [f"%{query}%"] * 6
+            offset = (page - 1) * 100
+            with connect() as db:
+                total = db.execute(f"SELECT COUNT(*) FROM query_logs{where}", values).fetchone()[0]
+                rows = db.execute(f"SELECT * FROM query_logs{where} ORDER BY id DESC LIMIT 100 OFFSET ?", (*values, offset)).fetchall()
+            logs = [[row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]] for row in rows]
+            return self.send_json(200, {"logs": logs, "total": total, "page": page, "page_size": 100, "retained_limit": 2000})
         if path == "/api/state":
             return self.send_json(200, read_state())
         match = re.fullmatch(r"/api/zones/(\d+)/export", path)

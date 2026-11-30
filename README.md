@@ -11,10 +11,10 @@
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。
 - 客户端可通过 `/dns-query` 使用 DNS-over-HTTPS，支持 RFC 8484 GET/POST；HTTPS 由同机反向代理终止，转发客户端地址后仍按递归 CIDR 策略检查。
-- DNS 使用 UDP/TCP，DNS/TCP 持久连接可连续处理多个查询；日志保留最近 2000 条，界面显示最近 200 条。
+- DNS 使用 UDP/TCP，DNS/TCP 持久连接可连续处理多个查询；日志保留最近 2000 条，控制台按 100 条分页并可跨保留窗口检索。
 - 上游转发缓存正、负响应：正答遵守响应 RR TTL，NXDOMAIN/NODATA 负答按 SOA TTL 与 SOA.MINIMUM 的较小值过期；负答必须包含 SOA，且不缓存 SERVFAIL 或无 SOA 依据的负答。容量最多 4096 条，缓存位于单进程内，重启后清空。
 - 递归转发按客户端 CIDR 白名单控制；默认允许回环、RFC1918 私网和 IPv6 ULA，其他来源收到 REFUSED。此限制只作用于递归上游，已配置的权威区域仍可公开应答；可通过 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄为实际客户端网段。
-- 查询日志显示处理动作，并与变更记录一起导出为 UTF-8 CSV，范围分别为当前筛选后的最近 200 条和最近 50 条。
+- 查询日志显示处理动作并导出当前筛选页（最多 100 条）；变更记录导出最近 50 条，格式均为 UTF-8 CSV。
 - 运行总览显示本机 DNS 状态、策略/上游组数量、最近请求和当前 QPS；QPS 按浏览器 5 秒轮询本机进程计数估算，进程重启后计数归零。
 - 提供 `/metrics` Prometheus 文本接口，导出 DNS 运行状态、查询数、上游缓存命中/未命中/条目数、策略/权威区域/上游组数量和目标健康状态；不包含域名、客户端地址等高敏感或高基数标签。
 - 管理 API 默认仅接受回环 Host；可选设置管理员密码启用 8 小时会话。经同机 HTTPS 反向代理访问时，可将其域名加入 Host 白名单。
@@ -169,6 +169,7 @@ sh ./run.sh
 管理 API 只接受本机 Host：
 
 - `GET /api/state`：策略、上游、日志、审计和最近快照。
+- `GET /api/logs?q=example.com&page=1`：检索最近保留的 2000 条 DNS 查询日志，按 100 条分页。
 - `GET /api/health`：API 与 DNS 运行时状态；DNS 未启动时返回 HTTP 503。
 - `GET /metrics`：Prometheus 0.0.4 文本格式的低基数运行指标。
 - `GET /api/config/export`、`POST /api/config/import`：导出/导入 `dns-local-config/v1` 配置。

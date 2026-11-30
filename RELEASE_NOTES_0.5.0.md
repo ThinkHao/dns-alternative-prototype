@@ -7,6 +7,8 @@
 - 上游组支持 DNS-over-HTTPS，可配置完整 HTTPS 端点 URL、可选 bootstrap IP，并验证证书链和端点主机名。
 - 客户端入口支持 `/dns-query` 上的 DNS-over-HTTPS GET/POST；HTTPS 由同机反向代理终止，递归 ACL 使用经过验证的转发客户端 IP。
 - 增加 NXDOMAIN / REFUSED 域名拦截、A 多地址轮询和可选 TCP / HTTP 健康检查。
+- 解析策略支持按星期和服务器本地时间调度，包含起始时刻、不包含结束时刻，并可跨午夜；dnsdist 预览会排除这类规则。
+- 查询日志支持在最近 2000 条留存窗口内检索，并按 100 条分页浏览。
 - 增加 Prometheus `/metrics` 低基数指标。
 - 增加上游正负响应缓存：正答按 RR TTL、负答按 SOA TTL 与 SOA.MINIMUM 的较小值递减；限制为最多 4096 条，并提供缓存指标。
 - DNS/TCP 支持在一条持久连接上连续处理多个查询报文。
@@ -24,9 +26,9 @@
 
 ## 产品边界
 
-本版本面向单机递归转发与权威 DNS 替代场景。TSIG 当前仅支持 HMAC-SHA256，IXFR 历史仅保留每区最近 16 个 serial；DNSSEC 验证/签名、多节点配置下发、用户角色 / SSO 和外部审计尚未实现；集群页仍是静态样例。
+本版本面向单机递归转发与权威 DNS 替代场景。时间策略只由本机 Python DNS 运行时执行；查询日志为最近 2000 条循环留存，尚未验证长期日志分析和高 QPS 下的日志开销。TSIG 当前仅支持 HMAC-SHA256，IXFR 历史仅保留每区最近 16 个 serial；DNSSEC 验证/签名、多节点配置下发、用户角色 / SSO 和外部审计尚未实现；集群页仍是静态样例。
 
 ## 验证
 
-- 多平台 Actions：<https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/46407297275>
-- 测试机使用 Rocky Linux 9.5、Podman 5.2.2 临时运行当前源码；API 密码会话和 DNS 递归 ACL 查询通过，测试容器与端口已清理。
+- 多平台 Actions 工作流：<https://github.com/ThinkHao/dns-alternative-prototype/actions/workflows/platform-ci.yml>
+- 测试机使用 Rocky Linux 9.5、Podman 5.2.2 从本机上传源码和离线依赖后构建临时容器，并执行完整 DNS 集成检查；测试容器和远端临时目录已清理。
