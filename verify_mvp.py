@@ -591,7 +591,7 @@ def main() -> None:
         assert apex_ns["value"] == zone["mname"]
         status, _ = _api(base, f"/api/zones/{zone_id}/records/{apex_ns['id']}/delete", {})
         assert status == 400
-        bind_zone = "$ORIGIN import.example.test.\n$TTL 60\n@ IN SOA ns1.import.example.test. hostmaster.import.example.test. 42 3600 600 1209600 30\n@ IN NS ns1.import.example.test.\n@ IN CAA 0 issue \"letsencrypt.org\"\nns1 IN A 192.0.2.53\nwww IN A 192.0.2.54\n4 IN PTR ptr.import.example.test.\n_sip._tcp IN SRV 10 5 5060 sip.import.example.test.\nweb IN HTTPS 1 . alpn=\"h2\" ipv4hint=192.0.2.55\n_svc IN SVCB 1 svc.import.example.test. alpn=\"h2\"\n"
+        bind_zone = "$ORIGIN import.example.test.\n$TTL 60\n@ IN SOA ns1.import.example.test. hostmaster.import.example.test. 42 3600 600 1209600 30\n@ IN NS ns1.import.example.test.\n@ IN CAA 0 issue \"letsencrypt.org\"\nns1 IN A 192.0.2.53\nwww IN A 192.0.2.54\nlegacy IN DNAME target.import.example.test.\n4 IN PTR ptr.import.example.test.\n_sip._tcp IN SRV 10 5 5060 sip.import.example.test.\nweb IN HTTPS 1 . alpn=\"h2\" ipv4hint=192.0.2.55\n_svc IN SVCB 1 svc.import.example.test. alpn=\"h2\"\n"
         status, imported_zone = _api(base, "/api/zones/import", {"name": "import.example.test", "zone_file": bind_zone})
         assert status == 201
         imported_zone_state = next(item for item in imported_zone["state"]["zones"] if item["name"] == "import.example.test")
@@ -605,7 +605,7 @@ def main() -> None:
             exported_zone_text = response.read().decode("utf-8")
             assert response.status == 200 and response.headers.get_content_type() == "text/plain"
         roundtrip_zone = server.normalize_zone_file("import.example.test", exported_zone_text)
-        assert roundtrip_zone["serial"] == 42 and {record["type"] for record in roundtrip_zone["records"]} >= {"A", "CAA", "HTTPS", "NS", "PTR", "SRV", "SVCB"}
+        assert roundtrip_zone["serial"] == 42 and {record["type"] for record in roundtrip_zone["records"]} >= {"A", "CAA", "DNAME", "HTTPS", "NS", "PTR", "SRV", "SVCB"}
         status, added_record = _api(base, f"/api/zones/{zone_id}/records", {"owner": "www", "type": "A", "value": "192.0.2.80", "ttl": 120})
         assert status == 201
         zone = next(item for item in added_record["state"]["zones"] if item["id"] == zone_id)
@@ -620,6 +620,7 @@ def main() -> None:
             ("@", "CAA", '0 issue "letsencrypt.org"'),
             ("4", "PTR", "ptr.hosted.example.test."),
             ("_sip._tcp", "SRV", "10 5 5060 sip.hosted.example.test."),
+            ("legacy", "DNAME", "new.hosted.example.test."),
             ("web", "HTTPS", '1 . alpn="h2,http/1.1" ipv4hint=192.0.2.1'),
             ("_svc", "SVCB", '1 svc.hosted.example.test. alpn="h2"'),
         ]:
@@ -633,6 +634,10 @@ def main() -> None:
         assert status == 201
         status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": "one.wild", "type": "A", "value": "198.51.100.100", "ttl": 90})
         assert status == 201
+        status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": "www.legacy", "type": "A", "value": "192.0.2.90", "ttl": 90})
+        assert status == 400
+        status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": "legacy", "type": "NS", "value": "ns1.legacy.hosted.example.test.", "ttl": 90})
+        assert status == 400
         status, zone_override = _api(base, "/api/policies", {"name": "权威区域客户端覆盖验证", "domain": "www.hosted.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "198.51.100.80", "priority": 700, "ttl": 60})
         assert status == 201
         status, _ = _api(base, f"/api/policies/{zone_override['policy']['id']}/enable", {})
@@ -641,6 +646,8 @@ def main() -> None:
         authority_a_v6 = dns.query.udp(dns.message.make_query("www.hosted.example.test", "A"), "::1", port=ipv6_runtime.port, timeout=2)
         authority_aaaa = dns.query.tcp(dns.message.make_query("www.hosted.example.test", "AAAA"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_cname = dns.query.udp(dns.message.make_query("alias.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        authority_dname = dns.query.udp(dns.message.make_query("www.legacy.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        dname_owner_query = dns.query.udp(dns.message.make_query("legacy.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         delegation_ns = dns.query.udp(dns.message.make_query("child.hosted.example.test", "NS"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_caa = dns.query.udp(dns.message.make_query("hosted.example.test", "CAA"), "127.0.0.1", port=runtime.port, timeout=2)
         authority_ptr = dns.query.udp(dns.message.make_query("4.hosted.example.test", "PTR"), "127.0.0.1", port=runtime.port, timeout=2)
@@ -665,10 +672,15 @@ def main() -> None:
         assert authority_aaaa.answer[0][0].address == "2001:db8::80" and authority_aaaa.flags & dns.flags.AA
         assert authority_cname.answer[0][0].rdtype == dns.rdatatype.CNAME and authority_cname.flags & dns.flags.AA
         assert authority_cname.answer[0][0].target.to_text() == "www.hosted.example.test."
+        assert authority_dname.flags & dns.flags.AA and [rrset.rdtype for rrset in authority_dname.answer] == [dns.rdatatype.DNAME, dns.rdatatype.CNAME]
+        assert authority_dname.answer[0].name.to_text() == "legacy.hosted.example.test."
+        assert authority_dname.answer[1].name.to_text() == "www.legacy.hosted.example.test."
+        assert authority_dname.answer[1][0].target.to_text() == "www.new.hosted.example.test."
+        assert dname_owner_query.rcode() == dns.rcode.NOERROR and not dname_owner_query.answer and dname_owner_query.authority[0].rdtype == dns.rdatatype.SOA
         assert authority_srv.answer[0][0].target.to_text() == "sip.hosted.example.test."
         assert all(answer.answer and answer.flags & dns.flags.AA for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb))
         assert {answer.answer[0].rdtype for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb)} == {dns.rdatatype.CAA, dns.rdatatype.PTR, dns.rdatatype.SRV, dns.rdatatype.HTTPS, dns.rdatatype.SVCB}
-        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 12
+        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 13
         assert authority_soa.answer[0][0].mname.to_text() == "ns1.hosted.example.test."
         assert child_referral.rcode() == dns.rcode.NOERROR and not (child_referral.flags & dns.flags.AA) and not child_referral.answer
         assert delegation_ns.rcode() == dns.rcode.NOERROR and not (delegation_ns.flags & dns.flags.AA) and not delegation_ns.answer
@@ -970,6 +982,16 @@ def main() -> None:
         assert 'dns_alternative_pool_targets{state="healthy"}' in metrics
         assert "example.test" not in metrics
 
+        overflow_target = ".".join(["t" * 60, "t" * 60, "t" * 60, "t" * 50]) + "."
+        overflow_zone_name = "dname-overflow.example.test"
+        status, overflow_zone_created = _api(base, "/api/zones", {"name": overflow_zone_name, "records": [{"owner": "@", "type": "DNAME", "value": overflow_target, "ttl": 30}]})
+        assert status == 201
+        overflow_zone_id = next(zone["id"] for zone in overflow_zone_created["state"]["zones"] if zone["name"] == overflow_zone_name)
+        overflow_name_query = dns.query.udp(dns.message.make_query("x" * 63 + "." + overflow_zone_name, "A"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert overflow_name_query.rcode() == dns.rcode.YXDOMAIN and len(overflow_name_query.answer) == 1 and overflow_name_query.answer[0].rdtype == dns.rdatatype.DNAME
+        status, _ = _api(base, f"/api/zones/{overflow_zone_id}/delete", {})
+        assert status == 200
+
         status, preview = _api(base, "/api/preview", {})
         assert status == 200 and preview["dnsdist_lab_preview"]["complete_config"]
         status, deleted_zone = _api(base, f"/api/zones/{zone_id}/delete", {})
@@ -988,6 +1010,7 @@ def main() -> None:
             "ipv4_mapped_v6_cidr_matching": True,
             "ipv6_upstream_forward": True,
             "authoritative_zone_a_aaaa_soa": True,
+            "authoritative_dname_redirection_and_yxdomain": True,
             "authoritative_zone_axfr_acl": True,
             "authoritative_zone_tsig_multiframe_axfr_ixfr": True,
             "authoritative_subzone_referrals_and_glue": True,

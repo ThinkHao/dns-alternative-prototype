@@ -49,7 +49,7 @@ if PORT < 1 or PORT > 65535:
 if DNS_PORT < 1024 or DNS_PORT > 65535:
     raise ValueError("DNS_ALT_DNS_PORT 必须为 1024 至 65535 的高位端口。")
 ALLOWED_LINES = {"教育网", "中国电信", "中国联通", "中国移动", "备用线路", "内网"}
-ZONE_RECORD_TYPES = {"A", "AAAA", "CAA", "CNAME", "HTTPS", "MX", "NS", "PTR", "SRV", "SVCB", "TXT"}
+ZONE_RECORD_TYPES = {"A", "AAAA", "CAA", "CNAME", "DNAME", "HTTPS", "MX", "NS", "PTR", "SRV", "SVCB", "TXT"}
 RUNTIME = None
 ADMIN_PASSWORD = os.environ.get("DNS_ALT_ADMIN_PASSWORD") or None
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -842,7 +842,7 @@ def normalize_zone_record(payload: dict, zone_name: str) -> dict:
 
     record_type = str(payload.get("type", "")).strip().upper()
     if record_type not in ZONE_RECORD_TYPES:
-        raise ValueError("当前支持 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB 和 TXT 记录。")
+        raise ValueError("当前支持 A、AAAA、CAA、CNAME、DNAME、HTTPS、MX、NS、PTR、SRV、SVCB 和 TXT 记录。")
     value = str(payload.get("value", "")).strip()
     try:
         ttl = int(payload.get("ttl", 300))
@@ -864,6 +864,41 @@ def normalize_zone_record(payload: dict, zone_name: str) -> dict:
     except (dns.exception.DNSException, ValueError, TypeError):
         raise ValueError(f"{record_type} 记录值格式不正确。")
     return {"owner": owner + ".", "type": record_type, "value": value, "ttl": ttl}
+
+
+def validate_zone_record_set(zone_name: str, records: list[dict]) -> None:
+    apex = zone_name + "."
+    owners: dict[str, set[str]] = {}
+    identities = set()
+    dname_owners = set()
+    for record in records:
+        owner = record["owner"]
+        record_type = record["type"]
+        owner_types = owners.setdefault(owner, set())
+        if (record_type == "CNAME" and (owner_types or owner == apex)) or "CNAME" in owner_types:
+            raise ValueError(f"区域「{zone_name}」的 CNAME 记录不能与其他记录共存，也不能放在区域顶点。")
+        if record_type == "DNAME":
+            if owner.startswith("*."):
+                raise ValueError(f"区域「{zone_name}」不支持通配符 DNAME，以避免未定义的匹配行为。")
+            if "DNAME" in owner_types or "CNAME" in owner_types:
+                raise ValueError(f"区域「{zone_name}」的同一名称只能有一条 DNAME，且不能与 CNAME 共存。")
+            if "NS" in owner_types and owner != apex:
+                raise ValueError(f"区域「{zone_name}」的非顶点 DNAME 不能与 NS 委派记录共存。")
+            dname_owners.add(owner)
+        elif record_type == "NS" and "DNAME" in owner_types and owner != apex:
+            raise ValueError(f"区域「{zone_name}」的非顶点 DNAME 不能与 NS 委派记录共存。")
+        identity = (owner, record_type, record["value"])
+        if identity in identities:
+            raise ValueError(f"区域「{zone_name}」存在重复记录。")
+        identities.add(identity)
+        owner_types.add(record_type)
+
+    for owner in owners:
+        current = owner.rstrip(".")
+        while current != zone_name:
+            current = current.split(".", 1)[1]
+            if current + "." in dname_owners:
+                raise ValueError(f"区域「{zone_name}」的 DNAME 名称下不能再配置子域记录。")
 
 
 def normalize_zone(payload: dict) -> dict:
@@ -896,8 +931,6 @@ def normalize_zone(payload: dict) -> dict:
         raise ValueError(f"区域「{name}」的状态不受支持。")
 
     records = []
-    owners: dict[str, set[str]] = {}
-    identities = set()
     for item in raw_records:
         if not isinstance(item, dict):
             raise ValueError(f"区域「{name}」的记录必须是 JSON 对象。")
@@ -912,17 +945,10 @@ def normalize_zone(payload: dict) -> dict:
         if record_id is not None and record_id < 1:
             raise ValueError("权威记录 ID 必须是正整数。")
         record["id"] = record_id
-        owner_types = owners.setdefault(record["owner"], set())
-        if (record["type"] == "CNAME" and (owner_types or record["owner"] == name + ".")) or "CNAME" in owner_types:
-            raise ValueError(f"区域「{name}」的 CNAME 记录不能与其他记录共存，也不能放在区域顶点。")
-        identity = (record["owner"], record["type"], record["value"])
-        if identity in identities:
-            raise ValueError(f"区域「{name}」存在重复记录。")
-        identities.add(identity)
-        owner_types.add(record["type"])
         records.append(record)
+    validate_zone_record_set(name, records)
     apex = name + "."
-    if "NS" not in owners.get(apex, set()):
+    if not any(record["owner"] == apex and record["type"] == "NS" for record in records):
         records.append({"owner": apex, "type": "NS", "value": mname, "ttl": default_ttl})
     return {
         "id": zone_id,
@@ -1590,11 +1616,8 @@ class Handler(SimpleHTTPRequestHandler):
             if db.execute("SELECT COUNT(*) FROM zone_records").fetchone()[0] >= 10000:
                 raise ValueError("权威记录总数已达到 10000 条上限。")
             record = normalize_zone_record(payload, zone["name"])
-            existing_types = {row[0] for row in db.execute("SELECT type FROM zone_records WHERE zone_id=? AND owner=?", (zone_id, record["owner"]))}
-            if record["type"] == "CNAME" and (existing_types or record["owner"] == zone["name"] + "."):
-                raise ValueError("CNAME 记录不能与其他记录共存，也不能放在区域顶点。")
-            if "CNAME" in existing_types:
-                raise ValueError("CNAME 记录不能与其他记录共存。")
+            existing_records = [dict(row) for row in db.execute("SELECT owner,type,value,ttl FROM zone_records WHERE zone_id=?", (zone_id,))]
+            validate_zone_record_set(zone["name"], existing_records + [record])
             save_revision(db, f"新增区域记录 {zone['name']} 前", stamp)
             record_zone_snapshot(db, zone_id)
             db.execute(

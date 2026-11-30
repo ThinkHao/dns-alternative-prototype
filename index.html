@@ -229,7 +229,7 @@
       <section class="page hidden" data-view="zones">
         <div class="page-head"><div><h1>权威域名</h1><p class="lead">管理本机权威区域与记录；未被客户端策略覆盖的查询由本机直接权威应答</p></div><div class="head-right"><button class="btn" onclick="openZoneImportModal()">导入 BIND 区域文件</button><button class="btn btn-primary" onclick="openZoneModal()">＋ 新建区域</button></div></div>
         <div class="section"><div class="section-head"><h2>本机区域 <span class="section-meta" id="zoneTotal"></span></h2></div><div class="section-body table-wrap content-table"><table><thead><tr><th>域名</th><th>记录数</th><th>SOA serial</th><th>状态</th><th>最近更新</th><th></th></tr></thead><tbody id="zoneTable"></tbody></table></div></div>
-        <div class="demo-strip"><strong>当前范围</strong><span>支持 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；SOA 由服务生成，记录变更自动递增 serial。支持 AXFR 与基于最近 16 个 serial 快照的 IXFR 增量，来源 CIDR 与 TSIG（HMAC-SHA256）双重授权；历史不足时回退完整 AXFR，DNSSEC 尚未实现。</span></div>
+        <div class="demo-strip"><strong>当前范围</strong><span>支持 A、AAAA、CAA、CNAME、DNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；SOA 由服务生成，记录变更自动递增 serial。支持 AXFR 与基于最近 16 个 serial 快照的 IXFR 增量，来源 CIDR 与 TSIG（HMAC-SHA256）双重授权；历史不足时回退完整 AXFR，DNSSEC 尚未实现。</span></div>
       </section>
 
       <section class="page hidden" data-view="upstreams">
@@ -341,7 +341,7 @@
 
   <dialog id="zoneImportModal">
     <form id="zoneImportForm">
-      <div class="modal-head"><div><h3>导入 BIND 区域文件</h3><p>支持 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT；文件需包含 SOA 和 NS</p></div><button class="close" type="button" onclick="document.getElementById('zoneImportModal').close()" aria-label="关闭">×</button></div>
+      <div class="modal-head"><div><h3>导入 BIND 区域文件</h3><p>支持 A、AAAA、CAA、CNAME、DNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT；文件需包含 SOA 和 NS</p></div><button class="close" type="button" onclick="document.getElementById('zoneImportModal').close()" aria-label="关闭">×</button></div>
       <div class="modal-body">
         <div class="form-grid">
           <div class="field full"><label for="zoneImportName">区域名称</label><input id="zoneImportName" name="name" required maxlength="253" placeholder="example.test"></div>
@@ -360,7 +360,7 @@
         <input id="recordZoneId" type="hidden">
         <div class="form-grid">
           <div class="field"><label for="recordOwner">记录名称</label><input id="recordOwner" name="owner" required placeholder="@ 或 www"></div>
-          <div class="field"><label for="recordType">记录类型</label><select id="recordType" name="type"><option>A</option><option>AAAA</option><option>CAA</option><option>CNAME</option><option>HTTPS</option><option>MX</option><option>NS</option><option>PTR</option><option>SRV</option><option>SVCB</option><option>TXT</option></select></div>
+          <div class="field"><label for="recordType">记录类型</label><select id="recordType" name="type"><option>A</option><option>AAAA</option><option>CAA</option><option>CNAME</option><option>DNAME</option><option>HTTPS</option><option>MX</option><option>NS</option><option>PTR</option><option>SRV</option><option>SVCB</option><option>TXT</option></select></div>
           <div class="field full"><label for="recordValue">记录值</label><input id="recordValue" name="value" required placeholder="192.0.2.10"><span id="recordValueHint" class="sub">填写 IPv4 地址</span></div>
           <div class="field"><label for="recordTtl">TTL（秒）</label><input id="recordTtl" name="ttl" type="number" min="1" max="86400" value="300" required></div>
         </div>
@@ -821,6 +821,7 @@
         AAAA: ['2001:db8::10', '填写 IPv6 地址'],
         CAA: ['0 issue "letsencrypt.org"', '填写 flags、tag 和 value，例如 0 issue "letsencrypt.org"'],
         CNAME: ['target.example.test.', '填写目标主机名'],
+        DNAME: ['target.example.test.', '填写目标域名；该名称下的子域查询会重定向'],
         HTTPS: ['1 . alpn="h2"', '填写 priority、target 和可选参数'],
         MX: ['10 mail.example.test.', '填写优先级和邮件服务器主机名'],
         NS: ['ns1.example.test.', '填写名称服务器主机名'],

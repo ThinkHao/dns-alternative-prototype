@@ -595,26 +595,53 @@ class DnsRuntime:
                                 break
                             current = current.split(".", 1)[1]
                     owner_exists = owner in existing_names
-                    selected = self._select_zone_records(owner_records, qtype)
-                    if not selected and not owner_exists:
-                        labels = bare_owner.split(".")
-                        for index in range(1, len(labels)):
-                            ancestor = ".".join(labels[index:]) + "."
-                            if ancestor not in existing_names:
-                                continue
-                            if index == 1:
-                                wildcard_records = records_by_owner.get("*." + ancestor, [])
-                                if wildcard_records:
-                                    owner_exists = True
-                                    selected = self._select_zone_records(wildcard_records, qtype)
+                    dname_match = None
+                    labels = bare_owner.split(".")
+                    for index in range(1, len(labels)):
+                        ancestor = ".".join(labels[index:]) + "."
+                        dname_match = next(
+                            (record for record in records_by_owner.get(ancestor, []) if record["type"] == "DNAME"),
+                            None,
+                        )
+                        if dname_match:
                             break
-                    if selected:
+                    if dname_match:
+                        dname_owner = dns.name.from_text(dname_match["owner"])
+                        target = dns.name.from_text(dname_match["value"], origin=dns.name.root)
+                        response.answer.append(dns.rrset.from_text(
+                            dname_match["owner"], dname_match["ttl"], "IN", "DNAME", dname_match["value"]
+                        ))
+                        try:
+                            replacement = dns.name.Name(dns.name.from_text(owner).labels[:-len(dname_owner.labels)] + target.labels)
+                            replacement.to_wire()
+                        except dns.name.NameTooLong:
+                            response.set_rcode(dns.rcode.YXDOMAIN)
+                            rcode = dns.rcode.YXDOMAIN
+                        else:
+                            response.answer.append(dns.rrset.from_text(
+                                owner, dname_match["ttl"], "IN", "CNAME", replacement.to_text()
+                            ))
+                        action = "权威 DNAME 重定向"
+                    else:
+                        selected = self._select_zone_records(owner_records, qtype)
+                        if not selected and not owner_exists:
+                            for index in range(1, len(labels)):
+                                ancestor = ".".join(labels[index:]) + "."
+                                if ancestor not in existing_names:
+                                    continue
+                                if index == 1:
+                                    wildcard_records = records_by_owner.get("*." + ancestor, [])
+                                    if wildcard_records:
+                                        owner_exists = True
+                                        selected = self._select_zone_records(wildcard_records, qtype)
+                                break
+                    if not dname_match and selected:
                         grouped: dict[tuple[str, int], list[str]] = {}
                         for record in selected:
                             grouped.setdefault((record["type"], record["ttl"]), []).append(record["value"])
                         for (record_type, ttl), values in grouped.items():
                             response.answer.append(dns.rrset.from_text(owner, ttl, "IN", record_type, *values))
-                    else:
+                    elif not dname_match:
                         if not owner_exists:
                             response.set_rcode(dns.rcode.NXDOMAIN)
                             rcode = dns.rcode.NXDOMAIN
