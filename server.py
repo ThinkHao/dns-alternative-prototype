@@ -143,6 +143,7 @@ def init_db() -> None:
                 mname TEXT NOT NULL DEFAULT '',
                 rname TEXT NOT NULL DEFAULT '',
                 default_ttl INTEGER NOT NULL DEFAULT 300,
+                transfer_allow_cidrs TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT '启用',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -210,6 +211,8 @@ def init_db() -> None:
             db.execute("ALTER TABLE zones ADD COLUMN mname TEXT NOT NULL DEFAULT ''")
         if "rname" not in zone_columns:
             db.execute("ALTER TABLE zones ADD COLUMN rname TEXT NOT NULL DEFAULT ''")
+        if "transfer_allow_cidrs" not in zone_columns:
+            db.execute("ALTER TABLE zones ADD COLUMN transfer_allow_cidrs TEXT NOT NULL DEFAULT ''")
         db.execute("UPDATE zones SET mname='ns1.' || name || '.' WHERE mname=''")
         db.execute("UPDATE zones SET rname='hostmaster.' || name || '.' WHERE rname=''")
 
@@ -236,6 +239,7 @@ def capture_config(db: sqlite3.Connection) -> dict:
             "mname": row["mname"],
             "rname": row["rname"],
             "default_ttl": row["default_ttl"],
+            "transfer_allow_cidrs": row["transfer_allow_cidrs"],
             "status": row["status"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -359,11 +363,11 @@ def restore_config(db: sqlite3.Connection, config: dict) -> None:
         else:
             db.execute("INSERT INTO policies(id,name,domain,network,line,priority,action_type,target,ttl,probe_port,probe_interval,probe_type,probe_path,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (policy["id"], *values))
     for zone in config["zones"]:
-        values = (zone["name"], zone["serial"], zone["mname"], zone["rname"], zone["default_ttl"], zone["status"], zone["created_at"], zone["updated_at"])
+        values = (zone["name"], zone["serial"], zone["mname"], zone["rname"], zone["default_ttl"], zone["transfer_allow_cidrs"], zone["status"], zone["created_at"], zone["updated_at"])
         if zone["id"] is None:
-            cursor = db.execute("INSERT INTO zones(name,serial,mname,rname,default_ttl,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)", values)
+            cursor = db.execute("INSERT INTO zones(name,serial,mname,rname,default_ttl,transfer_allow_cidrs,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)", values)
         else:
-            cursor = db.execute("INSERT INTO zones(id,name,serial,mname,rname,default_ttl,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)", (zone["id"], *values))
+            cursor = db.execute("INSERT INTO zones(id,name,serial,mname,rname,default_ttl,transfer_allow_cidrs,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (zone["id"], *values))
         for record in zone["records"]:
             record_values = (cursor.lastrowid, record["owner"], record["type"], record["value"], record["ttl"])
             if record["id"] is None:
@@ -403,7 +407,7 @@ def zone_dict(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     return {
         "id": row["id"], "name": row["name"], "serial": row["serial"],
         "mname": row["mname"], "rname": row["rname"],
-        "default_ttl": row["default_ttl"], "status": row["status"],
+        "default_ttl": row["default_ttl"], "transfer_allow_cidrs": row["transfer_allow_cidrs"], "status": row["status"],
         "created_at": row["created_at"], "updated_at": row["updated_at"],
         "record_count": len(records), "records": records,
     }
@@ -790,6 +794,7 @@ def normalize_zone(payload: dict) -> dict:
         raise ValueError("区域 ID 必须是正整数。")
     mname = normalize_dns_hostname(payload.get("mname") or f"ns1.{name}.")
     rname = normalize_dns_hostname(payload.get("rname") or f"hostmaster.{name}.")
+    transfer_allow_cidrs = normalize_transfer_allow_cidrs(payload.get("transfer_allow_cidrs", ""))
     raw_records = payload.get("records", [])
     if not isinstance(raw_records, list) or len(raw_records) > 5000:
         raise ValueError(f"区域「{name}」记录清单格式不正确或超过 5000 条。")
@@ -840,11 +845,31 @@ def normalize_zone(payload: dict) -> dict:
         "mname": mname,
         "rname": rname,
         "default_ttl": default_ttl,
+        "transfer_allow_cidrs": transfer_allow_cidrs,
         "status": status,
         "created_at": str(payload.get("created_at") or now_text())[:64],
         "updated_at": str(payload.get("updated_at") or now_text())[:64],
         "records": records,
     }
+
+
+def normalize_transfer_allow_cidrs(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("区域传送授权必须是 CIDR 字符串列表。")
+    entries = [item.strip() for item in value.replace(";", ",").split(",") if item.strip()]
+    if len(entries) > 128:
+        raise ValueError("每个区域最多配置 128 个区域传送授权网段。")
+    networks = []
+    for entry in entries:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"区域传送网段无效：{entry}") from exc
+        if network.prefixlen == 0:
+            raise ValueError("区域传送授权不能开放给整个 IPv4 或 IPv6 网络。")
+        if network not in networks:
+            networks.append(network)
+    return ", ".join(str(network) for network in networks)
 
 
 def normalize_zone_file(zone_name: str, text: str) -> dict:
@@ -888,8 +913,8 @@ def normalize_zone_file(zone_name: str, text: str) -> dict:
 
 def insert_zone(db: sqlite3.Connection, zone: dict, serial: int, stamp: str) -> int:
     cursor = db.execute(
-        "INSERT INTO zones(name,serial,mname,rname,default_ttl,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-        (zone["name"], serial, zone["mname"], zone["rname"], zone["default_ttl"], zone["status"], stamp, stamp),
+        "INSERT INTO zones(name,serial,mname,rname,default_ttl,transfer_allow_cidrs,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        (zone["name"], serial, zone["mname"], zone["rname"], zone["default_ttl"], zone["transfer_allow_cidrs"], zone["status"], stamp, stamp),
     )
     for record in zone["records"]:
         db.execute(
@@ -1247,11 +1272,18 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(403, {"error": "仅允许本机访问。"})
         if not self.require_auth():
             return
-        match = re.fullmatch(r"/api/policies/(\d+)", urlsplit(self.path).path)
-        if not match:
+        path = urlsplit(self.path).path
+        zone_match = re.fullmatch(r"/api/zones/(\d+)/transfer-acl", path)
+        policy_match = re.fullmatch(r"/api/policies/(\d+)", path)
+        if not zone_match and not policy_match:
             return self.send_json(404, {"error": "接口不存在。"})
         try:
-            return self.update_policy(int(match.group(1)), self.read_json())
+            payload = self.read_json()
+            if zone_match:
+                return self.update_zone_transfer_acl(int(zone_match.group(1)), payload)
+            if policy_match:
+                return self.update_policy(int(policy_match.group(1)), payload)
+            return self.send_json(404, {"error": "接口不存在。"})
         except ValueError as exc:
             return self.send_json(400, {"error": str(exc)})
         except sqlite3.IntegrityError:
@@ -1338,6 +1370,23 @@ class Handler(SimpleHTTPRequestHandler):
             insert_zone(db, zone, serial, stamp)
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"创建权威区域「{zone['name']}」", "管理员", stamp))
         return self.send_json(201, {"state": read_state()})
+
+    def update_zone_transfer_acl(self, zone_id: int, payload: dict) -> None:
+        if not isinstance(payload, dict):
+            raise ValueError("区域传送授权必须是 JSON 对象。")
+        cidrs = normalize_transfer_allow_cidrs(payload.get("transfer_allow_cidrs", ""))
+        stamp = now_text()
+        with connect() as db:
+            zone = db.execute("SELECT * FROM zones WHERE id=?", (zone_id,)).fetchone()
+            if zone is None:
+                return self.send_json(404, {"error": "权威区域不存在。"})
+            if zone["transfer_allow_cidrs"] == cidrs:
+                return self.send_json(200, {"state": read_state()})
+            save_revision(db, f"修改区域 {zone['name']} 传送授权前", stamp)
+            db.execute("UPDATE zones SET transfer_allow_cidrs=?,updated_at=? WHERE id=?", (cidrs, stamp, zone_id))
+            message = f"更新区域「{zone['name']}」传送授权：{cidrs or '全部拒绝'}"
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (message, "管理员", stamp))
+        return self.send_json(200, {"state": read_state()})
 
     def import_zone_file(self, payload: dict) -> None:
         zone = normalize_zone_file(str(payload.get("name", "")), str(payload.get("zone_file", "")))

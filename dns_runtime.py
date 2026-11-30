@@ -97,8 +97,11 @@ class _TCPHandler(socketserver.StreamRequestHandler):
             wire = self._read_exactly(length)
             if wire is None:
                 return
-            response = self.server.runtime.answer(wire, self.client_address[0])
-            if response:
+            responses = self.server.runtime.authoritative_transfer(wire, self.client_address[0])
+            if responses is None:
+                response = self.server.runtime.answer(wire, self.client_address[0])
+                responses = [response] if response else []
+            for response in responses:
                 self.wfile.write(struct.pack("!H", len(response)) + response)
                 self.wfile.flush()
 
@@ -346,6 +349,75 @@ class DnsRuntime:
             zone["records"] = [dict(row) for row in db.execute("SELECT * FROM zone_records WHERE zone_id=?", (zone["id"],))]
         return zone
 
+    @staticmethod
+    def _transfer_client_allowed(client_ip: str, cidrs: str) -> bool:
+        try:
+            client = ipaddress.ip_address(client_ip.split("%", 1)[0])
+        except ValueError:
+            return False
+        addresses = [client]
+        if isinstance(client, ipaddress.IPv6Address) and client.ipv4_mapped:
+            addresses.append(client.ipv4_mapped)
+        for value in cidrs.split(","):
+            try:
+                network = ipaddress.ip_network(value.strip(), strict=False)
+            except ValueError:
+                continue
+            if any(address.version == network.version and address in network for address in addresses):
+                return True
+        return False
+
+    def authoritative_transfer(self, wire: bytes, client_ip: str) -> list[bytes] | None:
+        try:
+            query = dns.message.from_wire(wire)
+        except dns.exception.DNSException:
+            return None
+        if query.opcode() != dns.opcode.QUERY or len(query.question) != 1:
+            return None
+        question = query.question[0]
+        if question.rdtype not in {dns.rdatatype.AXFR, dns.rdatatype.IXFR}:
+            return None
+
+        started = time.monotonic()
+        qname = question.name.to_text().rstrip(".").lower()
+        zone = self._matching_zone(qname)
+        if question.rdclass != dns.rdataclass.IN or zone is None or zone["name"] != qname:
+            zone = None
+        authorized = bool(zone and not query.had_tsig and self._transfer_client_allowed(client_ip, zone["transfer_allow_cidrs"]))
+        response = dns.message.make_response(query, recursion_available=False)
+        if not authorized:
+            response.set_rcode(dns.rcode.REFUSED)
+            self._log(client_ip, qname, dns.rdatatype.to_text(question.rdtype), "区域传送拒绝", zone["name"] if zone else "未授权区域", "REFUSED", (time.monotonic() - started) * 1000)
+            return [response.to_wire()]
+
+        origin = zone["name"] + "."
+        soa = dns.rrset.from_text(
+            origin, zone["default_ttl"], "IN", "SOA",
+            f"{zone['mname']} {zone['rname']} {zone['serial']} 3600 600 1209600 {zone['default_ttl']}",
+        )
+        rrsets = [soa]
+        rrsets.extend(
+            dns.rrset.from_text(record["owner"], record["ttl"], "IN", record["type"], record["value"])
+            for record in zone["records"]
+        )
+        rrsets.append(soa)
+        responses = []
+        current = dns.message.make_response(query, recursion_available=False)
+        current.flags |= dns.flags.AA
+        for rrset in rrsets:
+            current.answer.append(rrset)
+            if len(current.to_wire()) <= 60000:
+                continue
+            current.answer.pop()
+            responses.append(current.to_wire())
+            current = dns.message.make_response(query, recursion_available=False)
+            current.question.clear()
+            current.flags |= dns.flags.AA
+            current.answer.append(rrset)
+        responses.append(current.to_wire())
+        self._log(client_ip, qname, dns.rdatatype.to_text(question.rdtype), "权威区域传送", zone["name"], "NOERROR", (time.monotonic() - started) * 1000)
+        return responses
+
     def _authoritative_answer(self, query: dns.message.Message, qname: str, qtype: str, client_ip: str, started: float) -> bytes | None:
         zone = self._matching_zone(qname)
         if zone is None:
@@ -521,6 +593,11 @@ class DnsRuntime:
             question = query.question[0]
             qname = question.name.to_text().rstrip(".")
             qtype = dns.rdatatype.to_text(question.rdtype)
+            if qtype in {"AXFR", "IXFR"}:
+                response = dns.message.make_response(query, recursion_available=False)
+                response.set_rcode(dns.rcode.REFUSED)
+                self._log(client_ip, qname, qtype, "区域传送需 TCP", "UDP/DNS 消息", "REFUSED", (time.monotonic() - started) * 1000)
+                return response.to_wire()
             policy = None
             for candidate in self._matching_policies(client_ip, qname, qtype):
                 if candidate["action_type"] == "answer_pool":

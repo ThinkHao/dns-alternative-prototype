@@ -10,6 +10,7 @@
 - 增加 Prometheus `/metrics` 低基数指标。
 - 增加上游正负响应缓存：正答按 RR TTL、负答按 SOA TTL 与 SOA.MINIMUM 的较小值递减；限制为最多 4096 条，并提供缓存指标。
 - DNS/TCP 支持在一条持久连接上连续处理多个查询报文。
+- 权威区域支持 TCP AXFR，来源 CIDR 授权默认关闭；IXFR 请求当前通过完整 AXFR 返回。授权信息随配置备份保存。
 - 管理 API 可配置单管理员密码；登录会话有效期 8 小时，支持来源校验、退出和安全 Cookie。
 - 递归转发增加客户端 CIDR 白名单。默认允许回环地址、RFC1918 私网和 IPv6 ULA；不在白名单内的递归请求返回 REFUSED。权威区域仍能响应公网查询。
 - Actions 验证 Windows、macOS、Linux 的 Python 3.11 / 3.13，构建 Docker Compose 镜像并执行 dnsdist / Recursor 查询检查。
@@ -17,12 +18,13 @@
 ## 部署注意
 
 - 局域网部署应把 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄到真实客户端网段，并在主机防火墙配置相同范围。通过非私网网段访问的递归客户端必须显式加入白名单。
+- 区域传送只有来源 CIDR 控制，没有 TSIG 或传输加密；只给可信从服务器开放，并在主机防火墙或 VPN 限制 TCP DNS 流量。
 - 管理页面默认只映射宿主机回环地址。远程管理应设置至少 12 字符的 `DNS_ALT_ADMIN_PASSWORD`、配置 `DNS_ALT_ALLOWED_HOSTS`，并通过同机 HTTPS 反向代理访问。
 - SQLite 数据保存在持久卷；升级前仍建议从控制台导出配置备份。
 
 ## 产品边界
 
-本版本面向单机递归转发与权威 DNS 替代场景。DNSSEC 验证/签名、AXFR / IXFR、多节点配置下发、用户角色 / SSO 和外部审计尚未实现；集群页仍是静态样例。
+本版本面向单机递归转发与权威 DNS 替代场景。IXFR 增量传送、TSIG、DNSSEC 验证/签名、多节点配置下发、用户角色 / SSO 和外部审计尚未实现；集群页仍是静态样例。
 
 ## 验证
 

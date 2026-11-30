@@ -6,7 +6,7 @@
 
 - 按客户端 IPv4/IPv6 CIDR、域名精确匹配或通配后缀、优先级匹配策略。
 - 策略动作支持固定 A/AAAA、2–16 个 IPv4 地址的 A 多地址轮询、上游转发及域名拦截；轮询策略可选 TCP 或 HTTP GET 健康检查（5–300 秒），故障地址会从答复中摘除，全部故障时回退到下一条匹配策略或默认上游。启动或变更后首次探测完成前，未知目标暂按可用处理。TCP 检查连接端口；HTTP 检查只接受 2xx 状态，不验证 HTTPS、响应内容或业务语义；dnsdist 预览片段不执行此健康检查。拦截可返回 NXDOMAIN 或 REFUSED，拦截决策会写入查询日志；拦截规则由管理员维护，未接入在线威胁情报订阅。
-- 管理单机权威区域和 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；支持 BIND 区域文件导入/导出，自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
+- 管理单机权威区域和 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；支持 BIND 区域文件导入/导出和 TCP AXFR；区域传送默认拒绝，可按区域设置来源 CIDR，IXFR 请求回退为完整 AXFR。自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。
 - 客户端可通过 `/dns-query` 使用 DNS-over-HTTPS，支持 RFC 8484 GET/POST；HTTPS 由同机反向代理终止，转发客户端地址后仍按递归 CIDR 策略检查。
@@ -24,7 +24,9 @@
 - API/控制台仅绑定宿主机回环地址；DNS 也默认只监听本机高位端口。
 - GitHub Actions 覆盖 Windows、macOS、Linux 和 dnsdist/Recursor 集成验证；版本 tag 构建 amd64/arm64 GHCR 镜像并创建 GitHub Release。
 
-本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游和 DoH 客户端入口已接入本机 DNS 查询链路。DNSSEC、AXFR/IXFR、多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理未实现；节点集群页仍为静态样例，不能作为设备运行状态依据。
+本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口和受 CIDR 控制的 TCP AXFR 已接入本机 DNS 查询链路。IXFR 当前回退为完整 AXFR；不支持 TSIG、DNSSEC 验证/签名、多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页仍为静态样例，不能作为设备运行状态依据。
+
+区域传送只验证来源 IP/CIDR，尚无 TSIG 签名或传输加密。仅应向可信从服务器地址开放，并在防火墙/VPN 层限制 TCP DNS 入口；不要把区域传送网段设为公网或整个办公网。
 
 ## Docker Compose 部署
 
@@ -171,9 +173,10 @@ sh ./run.sh
 - `GET /api/config/export`、`POST /api/config/import`：导出/导入 `dns-local-config/v1` 配置。
 - `POST /api/policies`、`PUT /api/policies/{id}`：新增或编辑策略。
 - `POST /api/policies/{id}/enable|disable|delete`：启停或删除策略。
-- `POST /api/zones`：创建权威区域，可选提供 SOA 主名称服务器和负责人名称。
+- `POST /api/zones`：创建权威区域，可选提供 SOA 主名称服务器、负责人名称和传送授权 CIDR。
 - `POST /api/zones/import`：导入包含 SOA/NS 的 BIND 区域文件（最大 1 MB）；仅接受当前支持的六类记录。
 - `GET /api/zones/{id}/export`：导出 BIND 区域文件。
+- `PUT /api/zones/{id}/transfer-acl`：配置 AXFR/IXFR 来源 CIDR；留空时拒绝所有区域传送。当前不支持 TSIG。
 - `POST /api/zones/{id}/records`：新增 A、AAAA、CNAME、MX、NS 或 TXT 记录；`POST /api/zones/{id}/records/{record_id}/delete` 删除记录。
 - `POST /api/zones/{id}/enable|disable|delete`：启停或删除权威区域。
 - `POST /api/upstreams`、`POST /api/upstreams/{name}/delete`：维护上游组。

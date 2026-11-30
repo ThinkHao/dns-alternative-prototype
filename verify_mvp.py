@@ -185,13 +185,17 @@ def _verify_legacy_migration() -> None:
     with sqlite3.connect(server.DB_PATH) as db:
         db.execute("CREATE TABLE policies (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, domain TEXT NOT NULL, network TEXT NOT NULL, line TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 100, action_type TEXT NOT NULL DEFAULT 'answer', target TEXT NOT NULL, ttl INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)")
         db.execute("CREATE TABLE upstream_groups (name TEXT PRIMARY KEY, servers_json TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        db.execute("CREATE TABLE zones (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, serial INTEGER NOT NULL, default_ttl INTEGER NOT NULL DEFAULT 300, status TEXT NOT NULL DEFAULT '启用', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
         stamp = server.now_text()
         db.execute("INSERT INTO upstream_groups(name,servers_json,is_default,created_at,updated_at) VALUES(?,?,?,?,?)", ("legacy-upstream", '[{"address":"192.0.2.53","port":53}]', 0, stamp, stamp))
+        db.execute("INSERT INTO zones(name,serial,default_ttl,status,created_at,updated_at) VALUES(?,?,?,?,?,?)", ("legacy.example.test", 42, 300, "启用", stamp, stamp))
     server.init_db()
     with server.connect() as db:
         stamp = server.now_text()
         legacy_group = db.execute("SELECT transport,tls_server_name FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
         assert tuple(legacy_group) == ("udp", "")
+        legacy_zone = db.execute("SELECT mname,rname,transfer_allow_cidrs FROM zones WHERE name='legacy.example.test'").fetchone()
+        assert tuple(legacy_zone) == ("ns1.legacy.example.test.", "hostmaster.legacy.example.test.", "")
         db.executemany(
             "INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
             [
@@ -498,6 +502,24 @@ def main() -> None:
         zone = next(item for item in created_zone["state"]["zones"] if item["name"] == "hosted.example.test")
         zone_id, initial_serial = zone["id"], zone["serial"]
         assert zone["mname"] == "ns1.hosted.example.test." and zone["rname"] == "dns-admin.hosted.example.test."
+        assert zone["transfer_allow_cidrs"] == ""
+        denied_axfr = dns.query.tcp(dns.message.make_query("hosted.example.test", "AXFR"), "127.0.0.1", port=runtime.port, timeout=2)
+        denied_axfr_udp = dns.query.udp(dns.message.make_query("hosted.example.test", "AXFR"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert denied_axfr.rcode() == dns.rcode.REFUSED and denied_axfr_udp.rcode() == dns.rcode.REFUSED
+        status, _ = _api(base, f"/api/zones/{zone_id}/transfer-acl", {"transfer_allow_cidrs": "invalid-cidr"}, method="PUT")
+        assert status == 400
+        status, _ = _api(base, f"/api/zones/{zone_id}/transfer-acl", {"transfer_allow_cidrs": "0.0.0.0/0"}, method="PUT")
+        assert status == 400
+        status, transfer_acl = _api(base, f"/api/zones/{zone_id}/transfer-acl", {"transfer_allow_cidrs": "127.0.0.1/32"}, method="PUT")
+        assert status == 200
+        zone = next(item for item in transfer_acl["state"]["zones"] if item["id"] == zone_id)
+        assert zone["transfer_allow_cidrs"] == "127.0.0.1/32"
+        denied_remote_transfer = runtime.authoritative_transfer(dns.message.make_query("hosted.example.test", "AXFR").to_wire(), "203.0.113.25")
+        assert denied_remote_transfer and dns.message.from_wire(denied_remote_transfer[0]).rcode() == dns.rcode.REFUSED
+        signed_axfr = dns.message.make_query("hosted.example.test", "AXFR")
+        signed_axfr.use_tsig(tsig_keys, keyname="verify-key.")
+        denied_signed_transfer = runtime.authoritative_transfer(signed_axfr.to_wire(), "127.0.0.1")
+        assert denied_signed_transfer is None or all(dns.message.from_wire(wire).rcode() != dns.rcode.NOERROR or not dns.message.from_wire(wire).answer for wire in denied_signed_transfer)
         assert any(record["owner_label"] == "@" and record["type"] == "NS" for record in zone["records"])
         apex_ns = next(record for record in zone["records"] if record["owner_label"] == "@" and record["type"] == "NS")
         assert apex_ns["value"] == zone["mname"]
@@ -563,10 +585,27 @@ def main() -> None:
         assert {answer.answer[0].rdtype for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb)} == {dns.rdatatype.CAA, dns.rdatatype.PTR, dns.rdatatype.SRV, dns.rdatatype.HTTPS, dns.rdatatype.SVCB}
         assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 8
         assert authority_soa.answer[0][0].mname.to_text() == "ns1.hosted.example.test."
+        large_txt_value = " ".join('"' + ("x" * 250) + '"' for _ in range(16))
+        for index in range(20):
+            status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": f"transfer-{index}", "type": "TXT", "value": large_txt_value, "ttl": 60})
+            assert status == 201
+        axfr_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False))
+        assert len(axfr_messages) > 1
+        axfr_rrsets = [rrset for message in axfr_messages for rrset in message.answer]
+        assert axfr_rrsets[0].rdtype == dns.rdatatype.SOA and axfr_rrsets[-1].rdtype == dns.rdatatype.SOA
+        assert any(rrset.name.to_text() == "www.hosted.example.test." and rrset.rdtype == dns.rdatatype.AAAA for rrset in axfr_rrsets)
+        ixfr_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=initial_serial))
+        ixfr_rrsets = [rrset for message in ixfr_messages for rrset in message.answer]
+        assert ixfr_rrsets[0].rdtype == dns.rdatatype.SOA and ixfr_rrsets[-1].rdtype == dns.rdatatype.SOA
+        assert any(rrset.rdtype == dns.rdatatype.A and rrset.name.to_text() == "www.hosted.example.test." for rrset in ixfr_rrsets)
+        status, exported_config = _api(base, "/api/config/export")
+        assert status == 200 and next(item for item in exported_config["zones"] if item["name"] == "hosted.example.test")["transfer_allow_cidrs"] == "127.0.0.1/32"
         assert nxdomain.rcode() == dns.rcode.NXDOMAIN and nxdomain.flags & dns.flags.AA and nxdomain.authority[0].rdtype == dns.rdatatype.SOA
         assert nodata.rcode() == dns.rcode.NOERROR and not nodata.answer and nodata.authority[0].rdtype == dns.rdatatype.SOA
         status, disabled_zone = _api(base, f"/api/zones/{zone_id}/disable", {})
         assert status == 200
+        disabled_axfr = dns.query.tcp(dns.message.make_query("hosted.example.test", "AXFR"), "127.0.0.1", port=runtime.port, timeout=2)
+        assert disabled_axfr.rcode() == dns.rcode.REFUSED
         disabled_zone_answer = dns.query.udp(dns.message.make_query("alias.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         assert disabled_zone_answer.answer[0][0].address == "203.0.113.8" and not (disabled_zone_answer.flags & dns.flags.AA)
         status, _ = _api(base, f"/api/zones/{zone_id}/enable", {})
@@ -720,6 +759,7 @@ def main() -> None:
 
         status, backup = _api(base, "/api/config/export")
         assert status == 200 and backup["schema_version"] == "dns-local-config/v1" and len(backup["zones"]) == 2
+        assert next(zone for zone in backup["zones"] if zone["name"] == "hosted.example.test")["transfer_allow_cidrs"] == "127.0.0.1/32"
         backup_dot_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-dot")
         assert backup_dot_group["transport"] == "tls" and backup_dot_group["tls_server_name"] == "dns.example.test"
         backup_doh_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-doh")
@@ -729,6 +769,8 @@ def main() -> None:
         assert backup_health_policy["probe_type"] == "http" and backup_health_policy["probe_path"] == "/fail"
         status, imported = _api(base, "/api/config/import", {"config": backup})
         assert status == 200 and imported["imported_policies"] == len(backup["policies"]) and imported["imported_zones"] == 2
+        restored_acl_zone = next(zone for zone in imported["state"]["zones"] if zone["name"] == "hosted.example.test")
+        assert restored_acl_zone["transfer_allow_cidrs"] == "127.0.0.1/32"
         imported_dot_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-dot")
         assert imported_dot_group["transport"] == "tls" and imported_dot_group["tls_server_name"] == "dns.example.test"
         imported_doh_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-doh")
@@ -792,6 +834,7 @@ def main() -> None:
             "ipv4_mapped_v6_cidr_matching": True,
             "ipv6_upstream_forward": True,
             "authoritative_zone_a_aaaa_soa": True,
+            "authoritative_zone_axfr_acl": True,
             "authoritative_cname_and_negative_answers": True,
             "authoritative_caa_ptr_srv_svcb_https": True,
             "client_policy_overrides_zone_data": True,
@@ -832,6 +875,7 @@ def main() -> None:
             "config_backup_restore": True,
             "fresh_database_has_no_demo_policy": True,
             "legacy_demo_policy_migration": True,
+            "legacy_zone_transfer_acl_migration": True,
             "healthcheck_reports_runtime_failure": True,
             "referenced_group_delete_blocked": True,
             "query_logs": len(logs),
