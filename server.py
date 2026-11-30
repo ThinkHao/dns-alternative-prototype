@@ -1363,6 +1363,13 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.import_zone_file(payload)
             if path == "/api/zones":
                 return self.create_zone(payload)
+            if path == "/api/upstreams/test":
+                if RUNTIME is None:
+                    return self.send_json(503, {"error": "DNS 运行时尚未启动。"})
+                if not isinstance(payload, dict):
+                    raise ValueError("上游测试配置必须是 JSON 对象。")
+                upstream = normalize_upstream(payload)
+                return self.send_json(200, RUNTIME.test_upstream_group(upstream))
             if path == "/api/upstreams":
                 return self.save_upstream(payload)
             if path == "/api/preview":

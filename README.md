@@ -10,6 +10,7 @@
 - 管理单机权威区域和 A、AAAA、CAA、CNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；支持 BIND 区域文件导入/导出、TCP AXFR 和基于最近 16 个 serial 快照的 IXFR 增量；区域传送默认拒绝，可按区域同时校验来源 CIDR 与 TSIG HMAC-SHA256。请求 serial 超出保留历史时回退为完整 AXFR。自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。
+- 保存上游组前可从控制台并行测试每个端点，以 `example.com. A` 检查 DNS 响应、RCODE 与延迟；测试不会保存配置。DoH/DoT 测试沿用实际转发时的证书校验，查询结果只反映该测试时刻和探测域名。
 - 客户端可通过 `/dns-query` 使用 DNS-over-HTTPS，支持 RFC 8484 GET/POST；HTTPS 由同机反向代理终止，转发客户端地址后仍按递归 CIDR 策略检查。
 - DNS 使用 UDP/TCP，DNS/TCP 持久连接可连续处理多个查询；日志保留最近 2000 条，控制台按 100 条分页并可跨保留窗口检索。
 - 上游转发缓存正、负响应：正答遵守响应 RR TTL，NXDOMAIN/NODATA 负答按 SOA TTL 与 SOA.MINIMUM 的较小值过期；负答必须包含 SOA，且不缓存 SERVFAIL 或无 SOA 依据的负答。容量最多 4096 条，缓存位于单进程内，重启后清空。
@@ -25,7 +26,7 @@
 - API/控制台仅绑定宿主机回环地址；DNS 也默认只监听本机高位端口。
 - GitHub Actions 覆盖 Windows、macOS、Linux 和 dnsdist/Recursor 集成验证；版本 tag 构建 amd64/arm64 GHCR 镜像并创建 GitHub Release。
 
-本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口、周计划时间策略和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。策略时间使用运行主机的本地时区，只在 Python DNS 运行时生效；dnsdist 预览片段不携带该调度能力。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持 DNSSEC 验证/签名、多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页仍为静态样例，不能作为设备运行状态依据。
+本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口、周计划时间策略和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。策略时间使用运行主机的本地时区，只在 Python DNS 运行时生效；dnsdist 预览片段不携带该调度能力。策略中的“出口线路”目前只是元数据，实际 DNS 目标由上游组决定；未实现网卡绑定或操作系统策略路由。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持 DNSSEC 验证/签名、多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页仍为静态样例，不能作为设备运行状态依据。
 
 区域传送默认拒绝；启用后应使用可信从服务器的固定来源 CIDR，并配置至少 16 字节随机 TSIG 密钥。TSIG 密钥以 Base64 保存在 SQLite 和配置快照中；配置导出 JSON 会包含密钥明文，须按密码材料保护、限制访问并加密异机备份。TSIG 提供消息认证与完整性，不加密 DNS 流量；仍应在防火墙/VPN 层限制 TCP DNS 入口，不要把区域传送网段设为公网或整个办公网。
 
@@ -183,6 +184,7 @@ sh ./run.sh
 - `POST /api/zones/{id}/records`：新增 A、AAAA、CNAME、MX、NS 或 TXT 记录；`POST /api/zones/{id}/records/{record_id}/delete` 删除记录。
 - `POST /api/zones/{id}/enable|disable|delete`：启停或删除权威区域。
 - `POST /api/upstreams`、`POST /api/upstreams/{name}/delete`：维护上游组。
+- `POST /api/upstreams/test`：不保存配置，使用 `example.com. A` 并行验证上游组中的所有端点，返回可达状态、RCODE 和延迟。
 - `POST /api/preview`：结构校验、JSON 与 dnsdist 配置预览。
 - `POST /api/apply`：校验并把待发布策略应用到本机 DNS。
 - `POST /api/rollback`：恢复指定快照，提交 `{ "revision_id": 1 }`。

@@ -594,6 +594,68 @@ class DnsRuntime:
             self._server_offsets[group["name"]] = (offset + 1) % len(servers)
         return servers[offset:] + servers[:offset]
 
+    def _query_upstream(self, query: dns.message.Message, group: dict, server: dict) -> dns.message.Message:
+        if group.get("transport", "udp") == "doh":
+            return dns.query.https(
+                query,
+                where=server["address"],
+                timeout=self.timeout,
+                verify=True,
+                bootstrap_address=server.get("bootstrap_address"),
+            )
+        if group.get("transport", "udp") == "tls":
+            return dns.query.tls(
+                query,
+                where=server["address"],
+                port=server["port"],
+                timeout=self.timeout,
+                server_hostname=group.get("tls_server_name") or server["address"],
+                verify=True,
+            )
+        response, _used_tcp = dns.query.udp_with_fallback(
+            query,
+            where=server["address"],
+            port=server["port"],
+            timeout=self.timeout,
+        )
+        return response
+
+    def test_upstream_group(self, group: dict) -> dict:
+        def check(server: dict) -> dict:
+            started = time.monotonic()
+            label = server["address"] if group["transport"] == "doh" else f'{server["address"]}:{server["port"]}'
+            try:
+                query = dns.message.make_query("example.com.", "A")
+                response = self._query_upstream(query, group, server)
+                rcode = dns.rcode.to_text(response.rcode())
+                answer_count = sum(len(rrset) for rrset in response.answer)
+                ok = response.rcode() == dns.rcode.NXDOMAIN or (
+                    response.rcode() == dns.rcode.NOERROR and answer_count > 0
+                )
+                return {
+                    "server": label,
+                    "ok": ok,
+                    "reachable": True,
+                    "rcode": rcode,
+                    "answer_count": answer_count,
+                    "latency_ms": round((time.monotonic() - started) * 1000, 2),
+                    "error": "" if ok else f"DNS 返回 {rcode}",
+                }
+            except UPSTREAM_QUERY_ERRORS as exc:
+                return {
+                    "server": label,
+                    "ok": False,
+                    "reachable": False,
+                    "rcode": "",
+                    "answer_count": 0,
+                    "latency_ms": round((time.monotonic() - started) * 1000, 2),
+                    "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                }
+
+        with ThreadPoolExecutor(max_workers=min(len(group["servers"]), 8)) as pool:
+            results = list(pool.map(check, group["servers"]))
+        return {"query": "example.com. A", "transport": group["transport"], "ok": all(result["ok"] for result in results), "results": results}
+
     def _ordered_policy_addresses(self, policy: dict) -> list[str]:
         addresses = policy.get("healthy_addresses") or policy["target"].split(",")
         with self._lock:
@@ -774,30 +836,7 @@ class DnsRuntime:
             response = None
             for server in self._ordered_servers(group):
                 try:
-                    if group.get("transport", "udp") == "doh":
-                        response = dns.query.https(
-                            query,
-                            where=server["address"],
-                            timeout=self.timeout,
-                            verify=True,
-                            bootstrap_address=server.get("bootstrap_address"),
-                        )
-                    elif group.get("transport", "udp") == "tls":
-                        response = dns.query.tls(
-                            query,
-                            where=server["address"],
-                            port=server["port"],
-                            timeout=self.timeout,
-                            server_hostname=group.get("tls_server_name") or server["address"],
-                            verify=True,
-                        )
-                    else:
-                        response, _used_tcp = dns.query.udp_with_fallback(
-                            query,
-                            where=server["address"],
-                            port=server["port"],
-                            timeout=self.timeout,
-                        )
+                    response = self._query_upstream(query, group, server)
                     break
                 except UPSTREAM_QUERY_ERRORS:
                     response = None

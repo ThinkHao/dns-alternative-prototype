@@ -148,6 +148,7 @@ def _verify_management_auth(base: str) -> None:
         assert _auth_api(opener, base, "/api/state")[0] == 401
         assert _auth_api(opener, base, "/api/config/export")[0] == 401
         assert _auth_api(opener, base, "/api/logs")[0] == 401
+        assert _auth_api(opener, base, "/api/upstreams/test", {"name": "auth-probe", "servers": ["127.0.0.1"]})[0] == 401
         assert _auth_api(opener, base, "/api/login", {"password": "wrong-password"})[0] == 401
         status, _, _ = _auth_api(opener, base, "/api/login", {"password": server.ADMIN_PASSWORD}, headers={"Origin": base})
         assert status == 200 and len(cookie_jar) == 1
@@ -276,6 +277,8 @@ def main() -> None:
         server.RUNTIME = None
         status, unhealthy = _api(base, "/api/health")
         assert status == 503 and not unhealthy["ok"]
+        status, unavailable_test = _api(base, "/api/upstreams/test", {"name": "runtime-down", "servers": ["127.0.0.1"]})
+        assert status == 503 and "尚未启动" in unavailable_test["error"]
         server.RUNTIME = runtime
         status, health = _api(base, "/api/health")
         assert status == 200 and health["dns_runtime"]["running"]
@@ -285,6 +288,15 @@ def main() -> None:
 
         status, _ = _api(base, "/api/upstreams", {"name": "lab-upstream", "servers": [{"address": "127.0.0.1", "port": mock_port}], "is_default": True})
         assert status == 201
+        status, upstream_test = _api(base, "/api/upstreams/test", {"name": "probe-only", "servers": [{"address": "127.0.0.1", "port": mock_port}]})
+        assert status == 200 and upstream_test["ok"] and upstream_test["query"] == "example.com. A"
+        probe_result = upstream_test["results"][0]
+        assert probe_result["server"] == f"127.0.0.1:{mock_port}"
+        assert probe_result["ok"] and probe_result["reachable"] and probe_result["rcode"] == "NOERROR"
+        assert probe_result["answer_count"] == 1 and probe_result["latency_ms"] >= 0 and not probe_result["error"]
+        assert _api(base, "/api/upstreams/test", ["invalid"])[0] == 400
+        status, upstream_state = _api(base, "/api/state")
+        assert status == 200 and "probe-only" not in {group["name"] for group in upstream_state["upstreams"]}
         status, _ = _api(base, "/api/upstreams", {"name": "ipv6-upstream", "servers": [f"[::1]:{mock_ipv6_port}"]})
         assert status == 201
         status, tls_group_result = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test"})
