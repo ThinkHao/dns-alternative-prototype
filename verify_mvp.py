@@ -77,7 +77,15 @@ def _mock_response(wire: bytes) -> bytes:
     response = dns.message.make_response(query, recursion_available=True)
     if query.question:
         question = query.question[0]
-        if question.rdtype == dns.rdatatype.A:
+        qname = question.name.to_text().lower().rstrip(".")
+        if qname == "missing.example.test":
+            response.set_rcode(dns.rcode.NXDOMAIN)
+            response.authority.append(dns.rrset.from_text("example.test.", 30, "IN", "SOA", "ns.example.test. hostmaster.example.test. 1 3600 600 86400 8"))
+        elif qname == "nodata.example.test":
+            response.authority.append(dns.rrset.from_text("example.test.", 25, "IN", "SOA", "ns.example.test. hostmaster.example.test. 1 3600 600 86400 5"))
+        elif qname == "missing-without-soa.example.test":
+            response.set_rcode(dns.rcode.NXDOMAIN)
+        elif question.rdtype == dns.rdatatype.A:
             response.answer.append(dns.rrset.from_text(question.name, 30, "IN", "A", "203.0.113.8"))
         elif question.rdtype == dns.rdatatype.AAAA:
             response.answer.append(dns.rrset.from_text(question.name, 30, "IN", "AAAA", "2001:db8::8"))
@@ -251,6 +259,35 @@ def main() -> None:
         refreshed_cache = dns.query.udp(cache_second_query, "127.0.0.1", port=runtime.port, timeout=2)
         assert refreshed_cache.answer[0][0].address == "203.0.113.8"
         assert runtime.info()["cache_misses"] == cache_misses_before_expiry + 1
+        missing_query = dns.message.make_query("missing.example.test", "A")
+        missing_first = dns.query.udp(missing_query, "127.0.0.1", port=runtime.port, timeout=2)
+        nodata_query = dns.message.make_query("nodata.example.test", "TXT")
+        nodata_first = dns.query.udp(nodata_query, "127.0.0.1", port=runtime.port, timeout=2)
+        assert missing_first.rcode() == dns.rcode.NXDOMAIN and not missing_first.answer
+        assert nodata_first.rcode() == dns.rcode.NOERROR and not nodata_first.answer
+        time.sleep(1.1)
+        missing_second_query = dns.message.make_query("missing.example.test", "A")
+        missing_second_query.id = (missing_query.id + 1) % 65536
+        missing_second = dns.query.udp(missing_second_query, "127.0.0.1", port=runtime.port, timeout=2)
+        nodata_second = dns.query.udp(dns.message.make_query("nodata.example.test", "TXT"), "127.0.0.1", port=runtime.port, timeout=2)
+        missing_soa = next(rrset for rrset in missing_second.authority if rrset.rdtype == dns.rdatatype.SOA)
+        nodata_soa = next(rrset for rrset in nodata_second.authority if rrset.rdtype == dns.rdatatype.SOA)
+        assert missing_second.id == missing_second_query.id and missing_second.rcode() == dns.rcode.NXDOMAIN
+        assert 0 < missing_soa.ttl <= 7
+        assert nodata_second.rcode() == dns.rcode.NOERROR and 0 < nodata_soa.ttl <= 4
+        missing_key = runtime._cache_key(default_group, missing_query)
+        with runtime._lock:
+            wire, stored_at, _expires_at = runtime._response_cache[missing_key]
+            runtime._response_cache[missing_key] = (wire, stored_at, time.monotonic() - 1)
+        negative_cache_misses = runtime.info()["cache_misses"]
+        negative_refresh = dns.query.udp(missing_second_query, "127.0.0.1", port=runtime.port, timeout=2)
+        assert negative_refresh.rcode() == dns.rcode.NXDOMAIN
+        assert runtime.info()["cache_misses"] == negative_cache_misses + 1
+        no_soa_misses = runtime.info()["cache_misses"]
+        for _ in range(2):
+            no_soa_query = dns.message.make_query("missing-without-soa.example.test", "A")
+            assert dns.query.udp(no_soa_query, "127.0.0.1", port=runtime.port, timeout=2).rcode() == dns.rcode.NXDOMAIN
+        assert runtime.info()["cache_misses"] == no_soa_misses + 2
         tsig_keys = dns.tsigkeyring.from_text({"verify-key.": "c2VjcmV0"})
         signed_query = dns.message.make_query("signed.example.test", "A")
         signed_query.use_tsig(tsig_keys, keyname="verify-key.")
@@ -619,6 +656,9 @@ def main() -> None:
             "upstream_positive_cache_serves_hits": True,
             "upstream_cache_ttl_decrements": True,
             "upstream_cache_expiration_and_query_id_isolation": True,
+            "upstream_nxdomain_negative_cache_uses_soa_ttl": True,
+            "upstream_nodata_negative_cache_uses_soa_ttl": True,
+            "upstream_negative_without_soa_is_not_cached": True,
             "upstream_cache_bypasses_tsig_and_edns_options": True,
             "policy_domain_block_nxdomain_refused": True,
             "aaaa_falls_back": True,

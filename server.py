@@ -443,7 +443,7 @@ def prometheus_metrics() -> str:
         "# HELP dns_alternative_dns_queries_total DNS queries handled since process start.",
         "# TYPE dns_alternative_dns_queries_total counter",
         f'dns_alternative_dns_queries_total {int(runtime.get("query_count", 0))}',
-        "# HELP dns_alternative_cache_hits_total Positive upstream cache hits since process start.",
+        "# HELP dns_alternative_cache_hits_total Upstream response cache hits since process start.",
         "# TYPE dns_alternative_cache_hits_total counter",
         f'dns_alternative_cache_hits_total {int(runtime.get("cache_hits", 0))}',
         "# HELP dns_alternative_cache_misses_total Upstream response cache misses since process start.",

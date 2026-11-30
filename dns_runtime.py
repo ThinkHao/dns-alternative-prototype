@@ -426,7 +426,11 @@ class DnsRuntime:
         return response
 
     def _cache_store(self, key: tuple, response: dns.message.Message) -> None:
-        if self._has_message_signature(response) or response.options or response.rcode() != dns.rcode.NOERROR or response.flags & dns.flags.TC or not response.answer:
+        rcode = response.rcode()
+        has_answer = bool(response.answer)
+        is_positive = rcode == dns.rcode.NOERROR and has_answer
+        is_negative = rcode in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN) and not has_answer
+        if self._has_message_signature(response) or response.options or response.flags & dns.flags.TC or not (is_positive or is_negative):
             return
         rrsets = [
             rrset
@@ -437,9 +441,23 @@ class DnsRuntime:
         if not rrsets:
             return
         ttl = min(rrset.ttl for rrset in rrsets)
+        cached_response = response
+        if is_negative:
+            soa_rrsets = [rrset for rrset in response.authority if rrset.rdtype == dns.rdatatype.SOA]
+            if not soa_rrsets:
+                return
+            soa_ttl = min(
+                min(rrset.ttl, min(rdata.minimum for rdata in rrset))
+                for rrset in soa_rrsets
+            )
+            ttl = min(ttl, soa_ttl)
+            cached_response = dns.message.from_wire(response.to_wire())
+            for rrset in cached_response.authority:
+                if rrset.rdtype == dns.rdatatype.SOA:
+                    rrset.ttl = min(rrset.ttl, ttl)
         if ttl <= 0:
             return
-        wire = response.to_wire()
+        wire = cached_response.to_wire()
         if len(wire) > DNS_CACHE_MAX_RESPONSE_BYTES:
             return
         stored_at = time.monotonic()
