@@ -71,6 +71,7 @@
     .metric:last-child { border-right: 0; }
     .metric-label { color: var(--muted); font-size: 11px; }
     .metric-value { font-size: 21px; letter-spacing: -.5px; font-weight: 680; margin-top: 8px; }
+    .metric-value.good { color: var(--green); }
     .metric-foot { font-size: 10px; margin-top: 3px; color: #8893a1; }
     .metric-foot.good { color: var(--green); }
     .overview-grid { display: grid; grid-template-columns: minmax(0, 1.22fr) minmax(290px, .78fr); gap: 18px; margin-bottom: 20px; }
@@ -92,16 +93,6 @@
     .status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #21a16b; }
     .status.warn::before { background: #db992a; }
     .status.off::before { background: #c8ced7; }
-    .chart-box { padding: 14px 17px 8px; }
-    .chart-summary { display: flex; justify-content: space-between; align-items: flex-start; }
-    .chart-big { font-size: 26px; font-weight: 690; letter-spacing: -1px; }
-    .chart-caption { color: var(--muted); font-size: 10px; margin-top: 4px; }
-    .chart-delta { color: var(--green); background: var(--green-soft); padding: 5px 7px; border-radius: 5px; font-size: 10px; }
-    .chart { width: 100%; height: 100px; margin-top: 7px; overflow: visible; }
-    .chart-grid { stroke: #e8edf2; stroke-width: 1; }
-    .chart-area { fill: url(#fade); }
-    .chart-line { fill: none; stroke: #2b65d9; stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
-    .chart-labels { display: flex; justify-content: space-between; color: #929ca8; font-size: 9px; margin-top: 0; }
     .bottom-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(275px, .8fr); gap: 18px; }
     .policy-list { padding: 2px 17px 8px; }
     .policy-row { display: grid; grid-template-columns: minmax(130px, 1.1fr) minmax(110px, .9fr) minmax(80px, .6fr) auto; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid #f0f2f5; }
@@ -188,31 +179,27 @@
 
       <section class="page" data-view="overview">
         <div class="page-head">
-          <div><h1>运行总览</h1><p class="lead">解析节点、流量趋势与策略命中概况</p></div>
-          <div class="head-right"><span class="state-label"><i></i><span id="runtimeStatus">本机原型 · 模拟状态</span></span><button class="btn" onclick="openPreview()">预览并校验</button></div>
+          <div><h1>运行总览</h1><p class="lead">本机 DNS 监听、查询速率与策略配置状态</p></div>
+          <div class="head-right"><span class="state-label"><i></i><span id="runtimeStatus">等待本机 API</span></span><button class="btn" onclick="loadServerState()">刷新状态</button><button class="btn" onclick="openPreview()">预览并校验</button></div>
         </div>
         <div class="metrics">
-          <div class="metric"><div class="metric-label">样例解析速率</div><div class="metric-value">183,420 <small style="font-size:11px;font-weight:550">QPS</small></div><div class="metric-foot">样例数据 · 最近 1 分钟</div></div>
-          <div class="metric"><div class="metric-label">在线解析节点</div><div class="metric-value">6 <small style="font-size:12px;font-weight:550;color:#8591a0">/ 6</small></div><div class="metric-foot good">所有示例节点健康</div></div>
-          <div class="metric"><div class="metric-label">权威区域</div><div class="metric-value" id="zoneCount">—</div><div class="metric-foot">当前版本未实现权威托管</div></div>
-          <div class="metric"><div class="metric-label">待审核策略</div><div class="metric-value" id="pendingCount">0</div><div class="metric-foot">启用后作用于本机 DNS</div></div>
+          <div class="metric"><div class="metric-label">最近 5 秒平均查询速率</div><div class="metric-value"><span id="overviewQps">—</span> <small style="font-size:11px;font-weight:550">QPS</small></div><div class="metric-foot" id="overviewQpsFoot">等待本机 DNS 采样</div></div>
+          <div class="metric"><div class="metric-label">本机 DNS 服务</div><div class="metric-value" id="overviewDnsStatus">未连接</div><div class="metric-foot" id="overviewDnsEndpoint">—</div></div>
+          <div class="metric"><div class="metric-label">已启用策略</div><div class="metric-value" id="overviewEnabledPolicies">0</div><div class="metric-foot" id="overviewPolicyTotal">共 0 条策略</div></div>
+          <div class="metric"><div class="metric-label">上游组</div><div class="metric-value" id="overviewUpstreamCount">0</div><div class="metric-foot" id="overviewDefaultUpstream">未设置默认上游</div></div>
         </div>
         <div class="overview-grid">
           <section class="section">
-            <div class="section-head"><h2>解析节点</h2><span class="section-meta">样例集群 · 最近更新 18 秒前</span></div>
-            <div class="section-body table-wrap"><table><thead><tr><th>节点</th><th>角色</th><th>地址</th><th>解析速率</th><th>状态</th></tr></thead><tbody id="overviewNodes"></tbody></table></div>
+            <div class="section-head"><h2>本机 DNS 入口</h2><span class="section-meta" id="overviewDnsTransports">—</span></div>
+            <div class="section-body" style="padding:10px 16px">
+              <div class="preview-line"><span>监听地址</span><strong id="overviewListener">—</strong></div>
+              <div class="preview-line"><span>服务状态</span><strong id="overviewListenerStatus">等待 API</strong></div>
+              <div class="preview-line"><span>本次启动已处理查询</span><strong id="overviewQueryCount">—</strong></div>
+            </div>
           </section>
           <section class="section">
-            <div class="section-head"><h2>查询趋势</h2><span class="section-meta">过去 60 分钟</span></div>
-            <div class="chart-box">
-              <div class="chart-summary"><div><div class="chart-big">183.4k</div><div class="chart-caption">平均查询 / 秒 · 样例数据</div></div><div class="chart-delta">+4.8%</div></div>
-              <svg class="chart" viewBox="0 0 420 105" preserveAspectRatio="none" aria-label="示例 DNS 查询趋势">
-                <defs><linearGradient id="fade" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#3c73df" stop-opacity=".16"/><stop offset="1" stop-color="#3c73df" stop-opacity="0"/></linearGradient></defs>
-                <path class="chart-grid" d="M0 20H420M0 52H420M0 84H420"/><path class="chart-area" d="M0 74 L24 68 L48 72 L72 53 L96 59 L120 46 L144 51 L168 37 L192 44 L216 49 L240 31 L264 37 L288 24 L312 34 L336 28 L360 42 L384 32 L408 19 L420 23 L420 100 L0 100Z"/>
-                <path class="chart-line" d="M0 74 L24 68 L48 72 L72 53 L96 59 L120 46 L144 51 L168 37 L192 44 L216 49 L240 31 L264 37 L288 24 L312 34 L336 28 L360 42 L384 32 L408 19 L420 23"/>
-              </svg>
-              <div class="chart-labels"><span>10:00</span><span>10:15</span><span>10:30</span><span>10:45</span><span>11:00</span></div>
-            </div>
+            <div class="section-head"><h2>最近 DNS 查询</h2><span class="section-meta">最近 5 条</span></div>
+            <div class="section-body table-wrap"><table><thead><tr><th>时间</th><th>客户端 / 查询名称</th><th>类型 / 响应</th><th>耗时</th></tr></thead><tbody id="overviewLogs"></tbody></table></div>
           </section>
         </div>
         <div class="bottom-grid">
@@ -225,7 +212,7 @@
             <ul class="event-list" id="overviewEvents"></ul>
           </section>
         </div>
-        <div class="demo-strip"><strong>演示数据</strong><span>图表、节点状态和解析速率均为静态样例，不代表真实设备性能。</span></div>
+        <div class="demo-strip"><strong id="overviewDataLabel">样例数据</strong><span id="overviewDataNote">本机 API 未连接时，页面不显示真实 DNS 运行数据。</span></div>
       </section>
 
       <section class="page hidden" data-view="policies">
@@ -323,6 +310,8 @@
     const state = {
       pending: [],
       revisions: [],
+      dns_runtime: null,
+      recentQps: null,
       events: [
         { text: '样例集群完成状态同步', time: '今天 10:42:16 · 系统' },
         { text: '策略「校园网默认递归」校验通过', time: '今天 10:38:04 · 管理员' },
@@ -352,8 +341,10 @@
         ['11:03:17.615','10.20.5.18','learn.example.edu.cn','A','NOERROR','中国联通','1.7 ms']
       ]
     };
+    let querySamples = [];
     const titles = { overview: '运行总览', policies: '解析策略', upstreams: '上游组', zones: '权威域名', nodes: '节点集群', logs: '查询日志', audit: '变更记录' };
     const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const shortLogTime = value => { const text = String(value); return text.includes('T') ? text.split('T').pop().slice(0, 8) : text.slice(0, 8); };
     const targetLabel = policy => policy.action_type === 'forward' ? `上游组 ${policy.target}` : `A ${policy.target}`;
     function navigate(page) {
       document.querySelectorAll('.nav button').forEach(button => button.classList.toggle('active', button.dataset.page === page));
@@ -362,20 +353,37 @@
       render();
     }
     function render() {
-      const overviewNodes = state.nodes.filter((node, index) => index === 0 || node.name === 'recursor-01' || node.name === 'recursor-02' || node.name === 'auth-01');
-      document.getElementById('overviewNodes').innerHTML = overviewNodes.map(n => `<tr><td class="name">${esc(n.name)}</td><td>${esc(n.role)}</td><td>${esc(n.ip)}</td><td>${esc(n.qps)}${n.qps !== '—' ? ' QPS' : ''}</td><td><span class="status">${esc(n.state)}</span></td></tr>`).join('');
       document.getElementById('nodeTable').innerHTML = state.nodes.map(n => `<tr><td class="name">${esc(n.name)}</td><td>${esc(n.role)}</td><td>${esc(n.ip)}</td><td>原型 0.1</td><td>${esc(n.cpu)}</td><td>${esc(n.mem)}</td><td><span class="status">${esc(n.state)}</span></td></tr>`).join('');
+      const runtime = state.dns_runtime || {};
+      const running = Boolean(runtime.running);
+      const enabledPolicies = state.policies.filter(policy => policy.status === '启用').length;
+      const upstreamList = state.upstreams || [];
+      const defaultUpstream = upstreamList.find(group => group.is_default);
+      document.getElementById('overviewQps').textContent = state.recentQps === null ? '—' : state.recentQps.toFixed(2);
+      document.getElementById('overviewQpsFoot').textContent = !window.apiConnected ? 'API 未连接' : !running ? 'DNS 服务未运行' : state.recentQps === null ? '采样中，约 5 秒后显示' : '最近 5 秒平均';
+      document.getElementById('overviewDnsStatus').textContent = !window.apiConnected ? '未连接' : running ? '运行中' : '已停止';
+      document.getElementById('overviewDnsStatus').className = `metric-value${running ? ' good' : ''}`;
+      document.getElementById('overviewDnsEndpoint').textContent = runtime.endpoint || '—';
+      document.getElementById('overviewEnabledPolicies').textContent = enabledPolicies;
+      document.getElementById('overviewPolicyTotal').textContent = `共 ${state.policies.length} 条策略`;
+      document.getElementById('overviewUpstreamCount').textContent = upstreamList.length;
+      document.getElementById('overviewDefaultUpstream').textContent = defaultUpstream ? `默认：${defaultUpstream.name}` : '未设置默认上游';
+      document.getElementById('overviewListener').textContent = runtime.endpoint || '—';
+      document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? 'API 未连接' : running ? '运行中' : '已停止';
+      document.getElementById('overviewDnsTransports').textContent = window.apiConnected && runtime.transports?.length ? runtime.transports.map(value => value.toUpperCase()).join(' / ') : '—';
+      document.getElementById('overviewQueryCount').textContent = window.apiConnected ? Number(runtime.query_count || 0).toLocaleString('zh-CN') : '—';
+      document.getElementById('overviewLogs').innerHTML = state.logs.length ? state.logs.slice(0, 5).map(row => `<tr><td>${esc(shortLogTime(row[0]))}</td><td class="name">${esc(row[2])}<span class="sub">${esc(row[1])}</span></td><td>${esc(row[3])}<span class="sub">${esc(row[4])} · ${esc(row[5])}</span></td><td>${esc(row[6])}</td></tr>`).join('') : '<tr><td colspan="4" class="empty">暂无查询记录</td></tr>';
+      document.getElementById('overviewDataLabel').textContent = window.apiConnected ? '本机实时数据' : 'API 未连接';
+      document.getElementById('overviewDataNote').textContent = window.apiConnected ? 'QPS 根据本机 DNS 进程计数计算；请求列表来自本机查询日志。' : '当前无法读取 DNS 运行状态，下面的策略和日志仅用于界面预览。';
       document.getElementById('overviewPolicies').innerHTML = state.policies.slice(0, 3).map(p => `<div class="policy-row"><div class="policy-title">${esc(p.name)}</div><div class="policy-match">${esc(p.domain)}<span class="sub">${esc(p.match)}</span></div><div class="policy-target">${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></div><span class="tag">${esc(p.status)}</span></div>`).join('');
       document.getElementById('overviewEvents').innerHTML = state.events.slice(0, 3).map(e => `<li>${esc(e.text)}<span class="event-time">${esc(e.time)}</span></li>`).join('');
       const policyFilter = (document.getElementById('policyFilter')?.value || '').trim().toLowerCase();
       const filtered = state.policies.filter(p => Object.values(p).join(' ').toLowerCase().includes(policyFilter));
       document.getElementById('policyTotal').textContent = `· ${filtered.length} 条`;
       document.getElementById('policyTable').innerHTML = filtered.length ? filtered.map(p => `<tr><td class="name">${esc(p.name)}</td><td>${esc(p.domain)}<span class="sub">${esc(p.match)}</span></td><td>${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></td><td>${esc(p.priority ?? 100)}</td><td>${esc(p.ttl)}</td><td><span class="status ${p.status === '启用' ? '' : 'warn'}">${esc(p.status)}</span></td><td>${window.apiConnected && p.id ? `<button class="row-action" onclick="openPolicyModal(${p.id})">编辑</button> <button class="row-action" onclick="policyAction(${p.id}, '${p.status === '启用' ? 'disable' : 'enable'}')">${p.status === '启用' ? '停用' : '启用'}</button> <button class="row-action" onclick="policyAction(${p.id}, 'delete')">删除</button>` : '<span class="section-meta">静态样例</span>'}</td></tr>`).join('') : '<tr><td colspan="7" class="empty">没有匹配的策略</td></tr>';
-      const upstreamList = state.upstreams || [];
       document.getElementById('upstreamTotal').textContent = `· ${upstreamList.length} 组`;
       document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(group => `<tr><td class="name">${esc(group.name)}</td><td>${group.servers.map(server => `${esc(server.address)}:${esc(server.port)}`).join('<span class="sub">、</span>')}</td><td>${group.is_default ? '<span class="status">默认</span>' : '<span class="section-meta">—</span>'}</td><td><button class="row-action" onclick="editUpstream('${esc(group.name)}')">编辑</button> <button class="row-action" onclick="deleteUpstream('${esc(group.name)}')">删除</button></td></tr>`).join('') : '<tr><td colspan="4" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
       document.getElementById('upstreamOptions').innerHTML = upstreamList.map(group => `<option value="${esc(group.name)}"></option>`).join('');
-      const runtime = state.dns_runtime;
       if (runtime?.endpoint) document.getElementById('dnsEndpointNote').textContent = `本机 DNS 入口 ${runtime.endpoint}（UDP/TCP）；默认上游组需由你配置。`;
       const logFilter = (document.getElementById('logFilter')?.value || '').trim().toLowerCase();
       const logs = state.logs.filter(row => row.join(' ').toLowerCase().includes(logFilter));
@@ -385,7 +393,6 @@
       document.getElementById('pendingCount').textContent = state.pending.length;
       document.getElementById('rollbackButton').disabled = !window.apiConnected || !state.revisions.length;
       document.getElementById('rollbackButton').title = state.revisions.length ? `${state.revisions[0].kind} · ${state.revisions[0].created_at}` : '尚无可回滚快照';
-      document.getElementById('zoneCount').textContent = '—';
     }
     function syncActionFields() {
       const forwarding = document.getElementById('pAction').value === 'forward';
@@ -438,6 +445,15 @@
       state.logs = serverState.logs || [];
       state.events = serverState.events || [];
       state.revisions = serverState.revisions || [];
+      state.dns_runtime = serverState.dns_runtime || {};
+      const sampleTime = performance.now();
+      const queryCount = Number(state.dns_runtime.query_count || 0);
+      if (!state.dns_runtime.running) querySamples = [];
+      if (querySamples.length && queryCount < querySamples[querySamples.length - 1].count) querySamples = [];
+      querySamples = querySamples.filter(sample => sampleTime - sample.time <= 15000);
+      querySamples.push({time:sampleTime, count:queryCount});
+      const baseline = [...querySamples].reverse().find(sample => sampleTime - sample.time >= 5000);
+      state.recentQps = state.dns_runtime.running && baseline ? (queryCount - baseline.count) / ((sampleTime - baseline.time) / 1000) : null;
       window.apiConnected = true;
       state.pending = state.policies.filter(policy => policy.status === '待发布').map(policy => ({
         name: policy.name, domain: policy.domain, network: policy.network, line: policy.line, action_type:policy.action_type, priority:policy.priority,
@@ -454,7 +470,12 @@
         if (!response.ok) throw new Error('本机 API 不可用');
         applyServerState(await response.json());
       } catch (_) {
-        document.getElementById('runtimeStatus').textContent = '本地静态演示 · API 未启动';
+        window.apiConnected = false;
+        state.dns_runtime = null;
+        state.recentQps = null;
+        querySamples = [];
+        document.getElementById('runtimeStatus').textContent = '本机 API 未连接';
+        render();
       }
     }
     async function policyAction(id, action) {
@@ -635,9 +656,10 @@
     document.getElementById('policyFilter').addEventListener('input', render);
     document.getElementById('logFilter').addEventListener('input', render);
     document.getElementById('clock').textContent = new Date().toLocaleString('zh-CN', {hour12:false});
-    render();
     window.apiConnected = false;
+    render();
     loadServerState().then(() => { window.apiConnected = document.getElementById('runtimeStatus').textContent.includes('API 在线'); });
+    window.setInterval(loadServerState, 5000);
   </script>
 </body>
 </html>
