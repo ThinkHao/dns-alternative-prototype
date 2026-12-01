@@ -13,4 +13,4 @@
 - 独立负载客户端、16 并发突发 5,000 次：5,000 成功、0 超时，约 265 QPS，p95 约 80 ms，最大约 173 ms。
 - 20 QPS 持续 5 分钟：6,000 成功、0 错误，p95 约 10 ms；结束后日志队列为 0、写入错误为 0，最近 2,000 条日志可回读。
 - GitHub Actions [46625405179](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/46625405179) 已通过：Windows、macOS、Linux 的 Python 3.11/3.13 矩阵、Compose 构建、dnsdist 和 PowerDNS Recursor smoke。
-- v0.5.1 tag 工作流将构建并发布 `linux/amd64` 与 `linux/arm64` 镜像，并创建 GitHub Release。
+- 发布工作流 [46626091000](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/46626091000) 已成功，`v0.5.1` GitHub Release 和 `linux/amd64`、`linux/arm64` GHCR 镜像均已发布。

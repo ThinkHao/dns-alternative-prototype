@@ -1,6 +1,6 @@
 # 域衡 DNS 替代品
 
-当前发布候选：**v0.5.1**；最新公开版本为 **v0.5.0**。这是一个可独立部署的单机 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP DNS 运行时、配置备份恢复和容器发布工件。
+当前正式版本：**v0.5.1**；最新公开版本为 **v0.5.1**。这是一个可独立部署的单机 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP DNS 运行时、配置备份恢复和容器发布工件。
 
 ## 功能范围
 
@@ -211,7 +211,7 @@ python verify_mvp.py
 
 dnsdist/PowerDNS Recursor 引擎隔离验证由 `verify_dnsdist.py --recursor pdns_recursor` 执行。GitHub Actions 的 `platform-ci.yml` 在 Windows/macOS/Linux 的 Python 3.11 和 3.13 矩阵运行端到端检查，并构建 Compose 镜像、验证 dnsdist/Recursor 实际查询及后端故障恢复。
 
-当前发布候选为 v0.5.1；多平台 Actions 已通过，发布 tag 后会构建 [GitHub Release](https://github.com/ThinkHao/dns-alternative-prototype/releases) 和 GHCR `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，再构建并发布工件。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
+当前正式版为 [v0.5.1](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v0.5.1)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v0.5.1` 已通过发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
 ## 产品参考
 
