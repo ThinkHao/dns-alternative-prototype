@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 import os
@@ -228,6 +229,8 @@ def _verify_legacy_migration() -> None:
 def main() -> None:
     _verify_legacy_migration()
     server.init_db()
+    with server.connect() as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     console_html = (APP_DIR / "index.html").read_text(encoding="utf-8")
     assert "未实现节点注册、心跳监控、配置分发或集群状态同步" in console_html
     assert "recursor-01" not in console_html and "nodeTable" not in console_html
@@ -277,6 +280,9 @@ def main() -> None:
 
     runtime = DnsRuntime(server.DB_PATH, port=0, timeout=1)
     runtime.start()
+    with runtime._connect() as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
     ipv6_runtime = None
     dualstack_runtime = None
     health_tcp = None
@@ -1209,6 +1215,24 @@ def main() -> None:
         assert status == 200 and deleted_imported_zone["state"]["zones"] == []
         no_longer_authoritative = dns.query.udp(dns.message.make_query("alias.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         assert no_longer_authoritative.answer[0][0].address == "203.0.113.8" and not (no_longer_authoritative.flags & dns.flags.AA)
+        status, concurrent_policy = _api(base, "/api/policies", {"name": "并发日志写入验证", "domain": "concurrency.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.73", "priority": 999, "ttl": 30})
+        assert status == 201
+        status, _ = _api(base, f"/api/policies/{concurrent_policy['policy']['id']}/enable", {})
+        assert status == 200
+
+        def query_concurrent_policy(_index: int) -> str:
+            response = dns.query.udp(dns.message.make_query("concurrency.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=3)
+            return response.answer[0][0].address
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            concurrent_answers = list(pool.map(query_concurrent_policy, range(128)))
+        assert concurrent_answers == ["192.0.2.73"] * 128
+        status, concurrent_state = _api(base, "/api/state")
+        assert status == 200
+        concurrent_logs = [row for row in concurrent_state["logs"] if row[2] == "concurrency.example.test"]
+        assert len(concurrent_logs) == 128
+        assert concurrent_state["dns_runtime"]["query_log_queue_depth"] == 0
+        assert concurrent_state["dns_runtime"]["query_log_write_errors"] == 0
         print(json.dumps({
             "result": "PASS",
             "runtime": f"127.0.0.1:{listen_port} UDP/TCP",
@@ -1278,6 +1302,8 @@ def main() -> None:
             "policy_expiry_runtime_preview_apply_edit_and_backup_restore": True,
             "query_log_search_pagination": True,
             "query_analytics_windows_top_domains_clients_and_response_codes": True,
+            "parallel_dns_queries_write_logs_without_lock_errors": True,
+            "asynchronous_query_logs_flush_before_state_read": True,
             "pending_apply_and_rollback": True,
             "config_backup_restore": True,
             "fresh_database_has_no_demo_policy": True,

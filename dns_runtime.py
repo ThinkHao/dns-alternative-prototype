@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import http.client
 import json
+import queue
 import re
 import socket
 import socketserver
@@ -152,6 +153,11 @@ class DnsRuntime:
         self.tcp_server.runtime = self
         self.threads: list[threading.Thread] = []
         self._lock = threading.Lock()
+        self._log_queue: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=10000)
+        self._log_lock = threading.Lock()
+        self._log_accepting = False
+        self._log_thread: threading.Thread | None = None
+        self._query_log_write_errors = 0
         self._response_cache: OrderedDict[tuple, tuple[bytes, float, float]] = OrderedDict()
         self._cache_hits = 0
         self._cache_misses = 0
@@ -168,6 +174,10 @@ class DnsRuntime:
         self._target_health: dict[int, dict[str, bool]] = {}
 
     def start(self) -> None:
+        with self._log_lock:
+            self._log_accepting = True
+            self._log_thread = threading.Thread(target=self._log_loop, name="dns-runtime-log-writer", daemon=True)
+            self._log_thread.start()
         for label, server in (("udp", self.udp_server), ("tcp", self.tcp_server)):
             thread = threading.Thread(target=server.serve_forever, name=f"dns-runtime-{label}", daemon=True)
             thread.start()
@@ -185,6 +195,13 @@ class DnsRuntime:
             thread.join(timeout=2)
         if self._health_thread:
             self._health_thread.join(timeout=2)
+        if self._log_thread and self._log_thread.is_alive():
+            stopped = threading.Event()
+            with self._log_lock:
+                self._log_accepting = False
+                self._log_queue.put(("stop", stopped))
+            stopped.wait(10)
+            self._log_thread.join(timeout=2)
 
     def info(self) -> dict:
         display_host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
@@ -202,6 +219,8 @@ class DnsRuntime:
         except sqlite3.Error:
             policies = []
         with self._lock:
+            result["query_log_queue_depth"] = self._log_queue.qsize()
+            result["query_log_write_errors"] = self._query_log_write_errors
             result["cache_entries"] = len(self._response_cache)
             result["cache_hits"] = self._cache_hits
             result["cache_misses"] = self._cache_misses
@@ -890,14 +909,72 @@ class DnsRuntime:
         return response
 
     def _log(self, client_ip: str, qname: str, qtype: str, action: str, target: str, rcode: str, elapsed_ms: float) -> None:
-        with self._connect() as db:
-            db.execute(
-                "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                (client_ip, qname, qtype, action, target, rcode, round(elapsed_ms, 2), now_text()),
-            )
-            db.execute("DELETE FROM query_logs WHERE id NOT IN (SELECT id FROM query_logs ORDER BY id DESC LIMIT 2000)")
+        values = (client_ip, qname, qtype, action, target, rcode, round(elapsed_ms, 2), now_text())
+        with self._log_lock:
+            accepting = self._log_accepting
+            if accepting:
+                self._log_queue.put(("log", values))
+        if not accepting:
+            self._write_log_batch([values])
         with self._lock:
             self._query_count += 1
+
+    def flush_logs(self, timeout: float = 5.0) -> bool:
+        done = threading.Event()
+        with self._log_lock:
+            if not self._log_accepting:
+                return True
+            self._log_queue.put(("flush", done))
+        return done.wait(timeout)
+
+    def _log_loop(self) -> None:
+        while True:
+            kind, value = self._log_queue.get()
+            if kind == "stop":
+                self._log_queue.task_done()
+                value.set()
+                return
+            if kind == "flush":
+                self._log_queue.task_done()
+                value.set()
+                continue
+
+            batch = [value]
+            control = None
+            deadline = time.monotonic() + 0.005
+            while len(batch) < 64 and time.monotonic() < deadline:
+                try:
+                    next_kind, next_value = self._log_queue.get(timeout=deadline - time.monotonic())
+                except queue.Empty:
+                    break
+                if next_kind == "log":
+                    batch.append(next_value)
+                else:
+                    control = (next_kind, next_value)
+                    break
+
+            self._write_log_batch(batch)
+            for _ in batch:
+                self._log_queue.task_done()
+            if control:
+                control_kind, control_value = control
+                self._log_queue.task_done()
+                control_value.set()
+                if control_kind == "stop":
+                    return
+
+    def _write_log_batch(self, batch: list[tuple]) -> None:
+        try:
+            with self._connect() as db:
+                db.executemany(
+                    "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    batch,
+                )
+                db.execute("DELETE FROM query_logs WHERE id NOT IN (SELECT id FROM query_logs ORDER BY id DESC LIMIT 2000)")
+        except Exception as exc:
+            with self._lock:
+                self._query_log_write_errors += len(batch)
+            print(f"DNS query log batch write failed: {exc}", flush=True)
 
     def answer(self, wire: bytes, client_ip: str) -> bytes | None:
         started = time.monotonic()

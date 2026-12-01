@@ -97,6 +97,7 @@ def connect() -> Iterator[sqlite3.Connection]:
 
 def init_db() -> None:
     with connect() as db:
+        db.execute("PRAGMA journal_mode=WAL")
         db.executescript(
             """
             CREATE TABLE IF NOT EXISTS policies (
@@ -633,6 +634,8 @@ def zone_dict(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
 
 
 def read_state() -> dict:
+    if RUNTIME:
+        RUNTIME.flush_logs()
     with connect() as db:
         policies = [policy_dict(row) for row in db.execute("SELECT * FROM policies ORDER BY id DESC")]
         events = [
@@ -668,6 +671,8 @@ def read_state() -> dict:
 
 
 def query_analytics(hours: int) -> dict:
+    if RUNTIME:
+        RUNTIME.flush_logs()
     now = datetime.now().astimezone()
     cutoff = now - timedelta(hours=hours)
     with connect() as db:
@@ -1582,6 +1587,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(400, {"error": "日志页码必须为 1 至 20 的整数。"})
             if len(query) > 200:
                 return self.send_json(400, {"error": "日志检索词最多 200 个字符。"})
+            if RUNTIME:
+                RUNTIME.flush_logs()
             where = ""
             values: list[object] = []
             if query:
