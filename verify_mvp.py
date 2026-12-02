@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 import os
+import queue
 import socket
 import socketserver
 import sqlite3
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import urllib.error
 import urllib.request
 import http.cookiejar
@@ -35,6 +37,7 @@ import dns.rdatatype
 import dns.rrset
 import dns.tsigkeyring
 
+import dns_runtime
 import server
 from dns_runtime import DnsRuntime
 
@@ -226,7 +229,28 @@ def _verify_legacy_migration() -> None:
     server.DB_PATH = original_path
 
 
+def _verify_log_batch_deadline_race() -> None:
+    runtime = object.__new__(DnsRuntime)
+    runtime._log_queue = queue.Queue()
+    runtime._log_queue.put(("log", ()))
+    stopped = threading.Event()
+    runtime._log_queue.put(("stop", stopped))
+    runtime._write_log_batch = lambda batch: None
+
+    clock_values = iter((0.0, 0.004, 0.006))
+    original_time = dns_runtime.time
+    dns_runtime.time = SimpleNamespace(monotonic=lambda: next(clock_values))
+    try:
+        runtime._log_loop()
+    finally:
+        dns_runtime.time = original_time
+
+    assert stopped.is_set()
+    assert runtime._log_queue.unfinished_tasks == 0
+
+
 def main() -> None:
+    _verify_log_batch_deadline_race()
     _verify_legacy_migration()
     server.init_db()
     with server.connect() as db:
@@ -1306,6 +1330,7 @@ def main() -> None:
             "query_analytics_windows_top_domains_clients_and_response_codes": True,
             "parallel_dns_queries_write_logs_without_lock_errors": True,
             "asynchronous_query_logs_flush_before_state_read": True,
+            "query_log_batch_deadline_race_uses_nonnegative_timeout": True,
             "pending_apply_and_rollback": True,
             "config_backup_restore": True,
             "fresh_database_has_no_demo_policy": True,

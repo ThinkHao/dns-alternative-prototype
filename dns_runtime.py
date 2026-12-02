@@ -944,7 +944,7 @@ class DnsRuntime:
             deadline = time.monotonic() + 0.005
             while len(batch) < 64 and time.monotonic() < deadline:
                 try:
-                    next_kind, next_value = self._log_queue.get(timeout=deadline - time.monotonic())
+                    next_kind, next_value = self._log_queue.get(timeout=max(0.0, deadline - time.monotonic()))
                 except queue.Empty:
                     break
                 if next_kind == "log":
