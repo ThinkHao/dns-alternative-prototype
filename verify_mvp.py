@@ -1191,6 +1191,8 @@ def main() -> None:
             assert response.headers.get_content_type() == "text/plain" and "version=0.0.4" in response.headers.get("Content-Type", "")
         assert "dns_alternative_dns_up 1" in metrics
         assert f"dns_alternative_dns_queries_total {runtime.info()['query_count']}" in metrics
+        assert "dns_alternative_query_log_queue_depth 0" in metrics
+        assert "dns_alternative_query_log_write_errors_total 0" in metrics
         assert "dns_alternative_cache_hits_total " in metrics
         assert "dns_alternative_cache_misses_total " in metrics
         assert "dns_alternative_cache_entries " in metrics
