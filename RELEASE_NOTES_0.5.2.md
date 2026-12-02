@@ -8,5 +8,5 @@
 ## 验证
 
 - 完整 `verify_mvp.py` 验收覆盖新指标及现有 DNS、日志、配置导入导出功能。
-- 提交后运行 Windows、macOS、Linux Python 3.11/3.13、Compose、dnsdist 和 PowerDNS Recursor Actions。
+- GitHub Actions 验收全部通过（run `46793266330`）：Windows、macOS、Linux Python 3.11/3.13、Compose、dnsdist 和 PowerDNS Recursor。
 - tag 发布工作流会构建并发布 `linux/amd64` 与 `linux/arm64` 镜像。
