@@ -4,7 +4,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Container]
-Image=ghcr.io/thinkhao/dns-alternative-prototype:v0.5.3
+Image=ghcr.io/thinkhao/dns-alternative-prototype:v0.5.4
 ContainerName=dns-alternative
 Pull=missing
 Environment=DNS_ALT_API_HOST=0.0.0.0
@@ -12,7 +12,7 @@ Environment=DNS_ALT_API_PORT=8765
 Environment=DNS_ALT_DNS_HOST=0.0.0.0
 Environment=DNS_ALT_DNS_PORT=15300
 Environment=DNS_ALT_DB_PATH=/data/dns-alternative-prototype.sqlite3
-HealthCmd=python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/health', timeout=2)"
+HealthCmd=python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8765/api/health", timeout=2)'
 HealthInterval=30s
 HealthTimeout=3s
 HealthStartPeriod=10s
