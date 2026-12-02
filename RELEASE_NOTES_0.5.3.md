@@ -9,6 +9,7 @@
 
 - Rocky Linux 9.5 / Podman 5.2.2 上完成 v0.5.1 → v0.5.2 → v0.5.1 生命周期验收：API、DNS UDP/TCP、数据卷持久化、升级和回滚均通过，测试使用独立命名卷及回环高位端口。
 - v0.5.2 正式镜像的显式 Podman 健康检查状态为 `healthy`；Quadlet generator dry-run 成功解析健康检查配置。
+- v0.5.3 正式镜像在 Rocky Linux 9.5 / Podman 5.2.2 上健康状态为 `healthy`，API 与 DNS UDP/TCP 均通过；测试端口仅绑定回环地址，容器和专属卷已清理。
 - Compose 发布配置通过 `docker compose config --quiet`。
 - GitHub Actions 全部通过（run `46797787455`）：Windows、macOS、Linux Python 3.11/3.13、Compose、dnsdist 和 PowerDNS Recursor。
-- tag 发布工作流构建并发布 `linux/amd64` 与 `linux/arm64` 镜像。
+- GHCR manifest 已确认包含 `linux/amd64` 与 `linux/arm64` 镜像。
