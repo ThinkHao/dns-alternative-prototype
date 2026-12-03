@@ -1567,16 +1567,20 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_doh_response(wire)
 
     def handle_doh_post(self) -> None:
-        if self.headers.get_content_type().lower() != "application/dns-message":
-            return self.send_json(415, {"error": "DoH POST 的 Content-Type 必须是 application/dns-message。"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             return self.send_json(400, {"error": "Content-Length 格式不正确。"})
-        if length < 1:
-            return self.send_json(400, {"error": "DoH POST 请求内容不能为空。"})
+        if length < 0:
+            return self.send_json(400, {"error": "Content-Length 格式不正确。"})
         if length > DNS_MAX_MESSAGE_BYTES:
             return self.send_json(413, {"error": "DNS 查询报文超过 65535 字节。"})
+        if self.headers.get_content_type().lower() != "application/dns-message":
+            if length and len(self.rfile.read(length)) != length:
+                return self.send_json(400, {"error": "DoH POST 请求内容不完整。"})
+            return self.send_json(415, {"error": "DoH POST 的 Content-Type 必须是 application/dns-message。"})
+        if length < 1:
+            return self.send_json(400, {"error": "DoH POST 请求内容不能为空。"})
         wire = self.rfile.read(length)
         if len(wire) != length:
             return self.send_json(400, {"error": "DoH POST 请求内容不完整。"})
