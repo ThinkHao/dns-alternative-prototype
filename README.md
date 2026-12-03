@@ -13,13 +13,13 @@
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。DoT/DoH 组可选择信任加密上游的 DNSSEC AD 验证标记：本机发送 AD 请求信号，并且只在客户端请求 AD/DO、未设置 CD 时回传上游 AD；明文上游的 AD 始终清除。该选项信任上游验证，不代表本机执行完整 DNSSEC 验签，遵循 [RFC 3655](https://www.rfc-editor.org/rfc/rfc3655.html) 和 [RFC 6840](https://www.rfc-editor.org/rfc/rfc6840.html) 的 AD 位信任与请求语义。
 - 保存上游组前可从控制台并行测试每个端点，以 `example.com. A` 检查 DNS 响应、RCODE 与延迟；测试不会保存配置。DoH/DoT 测试沿用实际转发时的证书校验，查询结果只反映该测试时刻和探测域名。
 - 客户端可通过 `/dns-query` 使用 DNS-over-HTTPS，支持 RFC 8484 GET/POST；HTTPS 由同机反向代理终止，转发客户端地址后仍按递归 CIDR 策略检查。
-- DNS 使用 UDP/TCP，DNS/TCP 持久连接可连续处理多个查询；查询日志由后台批量写入，日志与统计读取会等待积压队列写完，保留最近 2000 条并按 100 条分页。进程异常退出时尚未落盘的查询日志可能丢失，不影响已保存的 DNS 配置。查询分析支持 1/6/24 小时时间窗、热门域名与客户端、响应码和拦截数；统计只基于当前最多 2000 条留存日志。
+- DNS 使用 UDP/TCP，DNS/TCP 持久连接可连续处理多个查询；可选启用客户端 DNS-over-TLS（TLS 1.2 或更新版本，符合 [RFC 7858](https://www.rfc-editor.org/rfc/rfc7858.html) 与 [RFC 8310](https://www.rfc-editor.org/rfc/rfc8310.html) 的基础传输要求），由部署方提供证书和私钥，未配置时不启动 DoT 监听。DNS/TCP 与 DoT 均支持持久连接和多个连续查询；查询日志由后台批量写入，日志与统计读取会等待积压队列写完，保留最近 2000 条并按 100 条分页。进程异常退出时尚未落盘的查询日志可能丢失，不影响已保存的 DNS 配置。查询分析支持 1/6/24 小时时间窗、热门域名与客户端、响应码和拦截数；统计只基于当前最多 2000 条留存日志。
 - 上游转发缓存正、负响应：正答遵守响应 RR TTL，NXDOMAIN/NODATA 负答按 SOA TTL 与 SOA.MINIMUM 的较小值过期；负答必须包含 SOA，且不缓存 SERVFAIL 或无 SOA 依据的负答。容量最多 4096 条，缓存位于单进程内，重启后清空。
 - 运行总览显示当前上游缓存条目，管理员可手动清空缓存；操作仅影响内存缓存并记入审计，不清零累计命中/未命中计数。
 - 递归转发按客户端 CIDR 白名单控制；默认允许回环、RFC1918 私网和 IPv6 ULA，其他来源收到 REFUSED。此限制只作用于递归上游，已配置的权威区域仍可公开应答；可通过 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄为实际客户端网段。
 - 查询日志显示处理动作并导出当前筛选页（最多 100 条）；变更记录导出最近 50 条，格式均为 UTF-8 CSV。
 - 运行总览显示本机 DNS 状态、策略/上游组数量、最近请求和当前 QPS；QPS 按浏览器 5 秒轮询本机进程计数估算，进程重启后计数归零。
-- 提供 `/metrics` Prometheus 文本接口，导出 DNS 运行状态、查询数、查询日志队列深度和写入错误、上游缓存命中/未命中/条目数、策略/权威区域/上游组数量和目标健康状态；不包含域名、客户端地址等高敏感或高基数标签。
+- 提供 `/metrics` Prometheus 文本接口，导出 DNS 运行状态、已启用的 UDP/TCP/DoT 客户端传输方式、查询数、查询日志队列深度和写入错误、上游缓存命中/未命中/条目数、策略/权威区域/上游组数量和目标健康状态；不包含域名、客户端地址等高敏感或高基数标签。
 - Compose 发布配置与 Podman Quadlet 显式检查本机管理 API 健康状态；Quadlet 连续检查失败时会停止容器，由 systemd 按重启策略拉起。
 - 管理 API 默认仅接受回环 Host；可选设置管理员密码启用 8 小时会话。经同机 HTTPS 反向代理访问时，可将其域名加入 Host 白名单。
 - 容器收到 SIGTERM 时会正常关闭 API 与 DNS 服务，便于安全停止和升级。
@@ -29,7 +29,7 @@
 - API/控制台仅绑定宿主机回环地址；DNS 也默认只监听本机高位端口。
 - GitHub Actions 覆盖 Windows、macOS、Linux 和 dnsdist/Recursor 集成验证；版本 tag 构建 amd64/arm64 GHCR 镜像并创建 GitHub Release。
 
-本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口、周计划时间策略和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。策略时间使用运行主机的本地时区，只在 Python DNS 运行时生效；dnsdist 预览片段不携带该调度能力。策略中的“出口线路”目前只是元数据，实际 DNS 目标由上游组决定；未实现网卡绑定或操作系统策略路由。DNSSEC 目前仅可选择信任经 TLS 证书验证的 DoT/DoH 上游 AD 标记；不支持本机完整递归验证或权威区域签名。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页明确显示未实现，不作为运行状态依据。
+本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口、可选 DoT 客户端入口、周计划时间策略和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。策略时间使用运行主机的本地时区，只在 Python DNS 运行时生效；dnsdist 预览片段不携带该调度能力。策略中的“出口线路”目前只是元数据，实际 DNS 目标由上游组决定；未实现网卡绑定或操作系统策略路由。DNSSEC 目前仅可选择信任经 TLS 证书验证的 DoT/DoH 上游 AD 标记；不支持本机完整递归验证或权威区域签名。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页明确显示未实现，不作为运行状态依据。
 
 SOA 的 MNAME、RNAME、默认/负缓存 TTL、refresh、retry、expire 均可编辑；计时字段接受 0 至 4294967295 秒，并由权威查询、负缓存 SOA、AXFR/IXFR 与 BIND 导入导出共用。修改 SOA 设置会递增 serial，并清除该区 IXFR 历史，使旧 serial 请求安全回退完整 AXFR。
 
@@ -60,6 +60,21 @@ DNS_ALT_HOST_DNS_PORT=53
 ```dotenv
 DNS_ALT_ADMIN_PASSWORD=请替换为至少 12 个字符的随机密码
 DNS_ALT_ALLOWED_HOSTS=dns-admin.example.com
+```
+
+需要为客户端开放加密 DNS 时，可选启用 DoT。将证书目录放在仓库旁的 `certs`，确认容器内 UID 10001 能读取证书和私钥，再在 `.env` 设置容器路径；只有证书与私钥都配置后才会启动监听：
+
+```dotenv
+DNS_ALT_DOT_CERT_DIR=./certs
+DNS_ALT_DOT_CERT_FILE=/certs/fullchain.pem
+DNS_ALT_DOT_KEY_FILE=/certs/privkey.pem
+DNS_ALT_DOT_HOST_PORT=853
+```
+
+启用时，启动命令需额外叠加 `compose.dot.yml`，它将宿主机 TCP 853 转发到容器高位端口 8853；基础配置不占用该端口。证书名称应与客户端配置的服务器域名匹配；证书轮换后重启服务。DoT 默认仍绑定 `DNS_ALT_BIND_ADDRESS`（示例为回环地址）；提供给局域网客户端前，应同时把它设为指定网卡地址、收窄递归 CIDR 并验证防火墙规则。
+
+```sh
+docker compose --env-file .env -f compose.release.yml -f compose.dot.yml up -d
 ```
 
 原生运行可将 `DNS_ALT_DNS_HOST` 设为 `::` 并监听 IPv6。Linux Docker 部署可叠加 `compose.ipv6.yml` 启用 Compose 网络的 IPv6，再把 `.env` 中的 `DNS_ALT_DNS_HOST` 和 `DNS_ALT_BIND_ADDRESS` 设为 `::`。Docker 主机必须支持 IPv6；启用后应验证客户端来源地址能被容器保留，否则 IPv6 CIDR 策略无法按预期命中。[Docker Compose IPv6 网络配置](https://docs.docker.com/reference/compose-file/networks/#enable_ipv6)
@@ -105,6 +120,7 @@ docker compose --env-file .env -f compose.release.yml up -d
 
 ```sh
 sudo install -d -o 10001 -g 10001 -m 0700 /var/lib/dns-alternative
+sudo install -d -m 0750 /etc/dns-alternative/certs
 sudo install -D -m 0644 deploy/podman/dns-alternative.container /etc/containers/systemd/dns-alternative.container
 sudo systemctl daemon-reload
 sudo systemctl start dns-alternative.service
@@ -136,7 +152,7 @@ sudo rm /etc/containers/systemd/dns-alternative.container
 sudo systemctl daemon-reload
 ```
 
-当前 Quadlet 配置保持回环监听。Rocky Linux 9.5 / Podman 5.2.2 实测中，桥接模式把 `PublishPort=` 绑定到宿主机内网地址后，客户端仍可访问 15300 端口，尽管 firewalld 的 `--query-port=15300/udp` 和 `--query-port=15300/tcp` 都返回 `no`；改为 host 网络并直接绑定网卡后，客户端查询超时、宿主机本机查询正常。因此不要只改 `PublishPort=` 就把 DNS 暴露到局域网，也不要假设 firewalld 的已开放端口列表会限制 Podman 桥接发布端口。正式启用局域网 DNS 前，必须验证实际流量过滤路径和来源网段规则。管理 API 继续保持回环绑定；在实现认证前不要向局域网或公网开放管理端口。宿主机 53 端口不是默认配置。
+当前 Quadlet 配置保持回环监听。启用 DoT 时，将证书文件放入 `/etc/dns-alternative/certs`，确认容器 UID 10001 有最小读取权限，并取消 Quadlet 中两条 `DNS_ALT_DOT_*_FILE` 环境变量和 TCP 853 `PublishPort=` 注释，映射宿主机 853 到容器 8853。Rocky Linux 9.5 / Podman 5.2.2 实测中，桥接模式把 `PublishPort=` 绑定到宿主机内网地址后，客户端仍可访问 15300 端口，尽管 firewalld 的 `--query-port=15300/udp` 和 `--query-port=15300/tcp` 都返回 `no`；改为 host 网络并直接绑定网卡后，客户端查询超时、宿主机本机查询正常。因此不要只改 `PublishPort=` 就把 DNS 暴露到局域网，也不要假设 firewalld 的已开放端口列表会限制 Podman 桥接发布端口。正式启用局域网 DNS 前，必须验证实际流量过滤路径和来源网段规则。管理 API 继续保持回环绑定；在实现认证前不要向局域网或公网开放管理端口。宿主机 53 端口不是默认配置。
 
 ### 从源码本机构建
 

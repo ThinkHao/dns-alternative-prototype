@@ -10,6 +10,7 @@ import os
 import queue
 import socket
 import socketserver
+import ssl
 import sqlite3
 import struct
 import sys
@@ -33,6 +34,7 @@ os.environ["DNS_ALT_DB_PATH"] = str(Path(TEMP.name) / "verify.sqlite3")
 import dns.message
 import dns.query
 import dns.edns
+import dns.rcode
 import dns.rdatatype
 import dns.rrset
 import dns.tsigkeyring
@@ -131,6 +133,51 @@ def _socket_read_dns_message(connection: socket.socket) -> dns.message.Message:
     return dns.message.from_wire(_socket_read_exactly(connection, length))
 
 
+def _verify_client_dot() -> None:
+    cert_file = APP_DIR / "testdata" / "dot-test-cert.pem"
+    key_file = APP_DIR / "testdata" / "dot-test-key.pem"
+    original_db_path = server.DB_PATH
+    original_runtime = server.RUNTIME
+    runtime = None
+    server.DB_PATH = Path(TEMP.name) / "dot-ingress.sqlite3"
+    try:
+        server.init_db()
+        try:
+            DnsRuntime(server.DB_PATH, port=0, dot_cert_file=str(cert_file))
+        except ValueError as error:
+            assert "同时配置" in str(error)
+        else:
+            raise AssertionError("DoT must reject an incomplete certificate pair")
+        runtime = DnsRuntime(
+            server.DB_PATH,
+            host="127.0.0.1",
+            port=0,
+            dot_host="127.0.0.1",
+            dot_port=0,
+            dot_cert_file=str(cert_file),
+            dot_key_file=str(key_file),
+        )
+        runtime.start()
+        info = runtime.info()
+        assert info["running"] and info["transports"] == ["udp", "tcp", "dot"]
+        assert info["dot_endpoint"].endswith(f":{runtime.dot_port}")
+        server.RUNTIME = runtime
+        assert 'dns_alternative_dns_transport_enabled{transport="dot"} 1' in server.prometheus_metrics()
+        query = dns.message.make_query("dot-ingress.example.test", "A").to_wire()
+        tls_client = ssl._create_unverified_context()
+        with socket.create_connection(("127.0.0.1", runtime.dot_port), timeout=3) as raw:
+            with tls_client.wrap_socket(raw, server_hostname="localhost") as connection:
+                connection.sendall(struct.pack("!H", len(query)) + query)
+                response = _socket_read_dns_message(connection)
+        assert response.flags & dns.flags.QR
+        assert response.rcode() == dns.rcode.SERVFAIL
+    finally:
+        if runtime:
+            runtime.stop()
+        server.RUNTIME = original_runtime
+        server.DB_PATH = original_db_path
+
+
 def _auth_api(opener, base: str, path: str, payload: dict | None = None, method: str | None = None, headers: dict | None = None) -> tuple[int, dict, dict]:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request_headers = {"Content-Type": "application/json"} if data else {}
@@ -208,6 +255,7 @@ def _verify_legacy_migration() -> None:
         db.execute("INSERT INTO upstream_groups(name,servers_json,is_default,created_at,updated_at) VALUES(?,?,?,?,?)", ("legacy-upstream", '[{"address":"192.0.2.53","port":53}]', 0, stamp, stamp))
         db.execute("INSERT INTO zones(name,serial,default_ttl,status,created_at,updated_at) VALUES(?,?,?,?,?,?)", ("legacy.example.test", 42, 300, "启用", stamp, stamp))
     server.init_db()
+    _verify_client_dot()
     with server.connect() as db:
         stamp = server.now_text()
         legacy_group = db.execute("SELECT transport,tls_server_name,trust_dnssec_ad FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
@@ -317,6 +365,7 @@ def main() -> None:
     threading.Thread(target=mock_ipv6.serve_forever, daemon=True).start()
 
     runtime = DnsRuntime(server.DB_PATH, port=0, timeout=1)
+    assert runtime.info()["transports"] == ["udp", "tcp"]
     runtime.start()
     with runtime._connect() as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
@@ -1259,6 +1308,9 @@ def main() -> None:
             metrics = response.read().decode("utf-8")
             assert response.headers.get_content_type() == "text/plain" and "version=0.0.4" in response.headers.get("Content-Type", "")
         assert "dns_alternative_dns_up 1" in metrics
+        assert 'dns_alternative_dns_transport_enabled{transport="udp"} 1' in metrics
+        assert 'dns_alternative_dns_transport_enabled{transport="tcp"} 1' in metrics
+        assert 'dns_alternative_dns_transport_enabled{transport="dot"} 0' in metrics
         assert f"dns_alternative_dns_queries_total {runtime.info()['query_count']}" in metrics
         assert "dns_alternative_query_log_queue_depth 0" in metrics
         assert "dns_alternative_query_log_write_errors_total 0" in metrics
@@ -1307,6 +1359,7 @@ def main() -> None:
         print(json.dumps({
             "result": "PASS",
             "runtime": f"127.0.0.1:{listen_port} UDP/TCP",
+            "client_dns_over_tls_ingress": True,
             "fixed_a_udp_tcp": True,
             "ipv6_client_policy_udp_tcp": True,
             "ipv6_fixed_aaaa_policy": True,

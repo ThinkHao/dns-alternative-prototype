@@ -44,11 +44,19 @@ PORT = int(os.environ.get("DNS_ALT_API_PORT", "8765"))
 API_HOST = os.environ.get("DNS_ALT_API_HOST", "127.0.0.1")
 DNS_HOST = os.environ.get("DNS_ALT_DNS_HOST", "127.0.0.1")
 DNS_PORT = int(os.environ.get("DNS_ALT_DNS_PORT", "15300"))
+DOT_HOST = os.environ.get("DNS_ALT_DOT_HOST", DNS_HOST)
+DOT_PORT = int(os.environ.get("DNS_ALT_DOT_PORT", "8853"))
+DOT_CERT_FILE = os.environ.get("DNS_ALT_DOT_CERT_FILE", "")
+DOT_KEY_FILE = os.environ.get("DNS_ALT_DOT_KEY_FILE", "")
 DNS_MAX_MESSAGE_BYTES = 65_535
 if PORT < 1 or PORT > 65535:
     raise ValueError("DNS_ALT_API_PORT 必须为 1 至 65535。")
 if DNS_PORT < 1024 or DNS_PORT > 65535:
     raise ValueError("DNS_ALT_DNS_PORT 必须为 1024 至 65535 的高位端口。")
+if DOT_PORT < 1024 or DOT_PORT > 65535:
+    raise ValueError("DNS_ALT_DOT_PORT 必须为 1024 至 65535 的高位端口。")
+if bool(DOT_CERT_FILE) != bool(DOT_KEY_FILE):
+    raise ValueError("启用 DNS-over-TLS 时必须同时配置 DNS_ALT_DOT_CERT_FILE 和 DNS_ALT_DOT_KEY_FILE。")
 ALLOWED_LINES = {"教育网", "中国电信", "中国联通", "中国移动", "备用线路", "内网"}
 ZONE_RECORD_TYPES = {"A", "AAAA", "CAA", "CNAME", "DNAME", "HTTPS", "MX", "NS", "PTR", "SRV", "SVCB", "TXT"}
 RUNTIME = None
@@ -715,7 +723,7 @@ def prometheus_metrics() -> str:
         policy_counts = {row["status"]: row["count"] for row in db.execute("SELECT status,COUNT(*) AS count FROM policies GROUP BY status")}
         zone_counts = {row["status"]: row["count"] for row in db.execute("SELECT status,COUNT(*) AS count FROM zones GROUP BY status")}
         upstream_count = db.execute("SELECT COUNT(*) FROM upstream_groups").fetchone()[0]
-    runtime = RUNTIME.info() if RUNTIME else {"running": False, "query_count": 0, "target_health": {}}
+    runtime = RUNTIME.info() if RUNTIME else {"running": False, "query_count": 0, "target_health": {}, "transports": []}
     health = {"healthy": 0, "unhealthy": 0, "unknown": 0}
     for policy in runtime.get("target_health", {}).values():
         for state in health:
@@ -727,6 +735,9 @@ def prometheus_metrics() -> str:
         "# HELP dns_alternative_dns_queries_total DNS queries handled since process start.",
         "# TYPE dns_alternative_dns_queries_total counter",
         f'dns_alternative_dns_queries_total {int(runtime.get("query_count", 0))}',
+        "# HELP dns_alternative_dns_transport_enabled Whether a client DNS transport is enabled.",
+        "# TYPE dns_alternative_dns_transport_enabled gauge",
+        *(f'dns_alternative_dns_transport_enabled{{transport="{transport}"}} {int(transport in runtime.get("transports", []))}' for transport in ("udp", "tcp", "dot")),
         "# HELP dns_alternative_query_log_queue_depth Number of query logs waiting to be written.",
         "# TYPE dns_alternative_query_log_queue_depth gauge",
         f'dns_alternative_query_log_queue_depth {int(runtime.get("query_log_queue_depth", 0))}',
@@ -2185,7 +2196,16 @@ def main() -> None:
     from dns_runtime import DEFAULT_RECURSION_ALLOW_CIDRS, DnsRuntime
     try:
         allow_cidrs = tuple(value.strip() for value in os.environ.get("DNS_ALT_RECURSION_ALLOW_CIDRS", ",".join(DEFAULT_RECURSION_ALLOW_CIDRS)).split(",") if value.strip())
-        RUNTIME = DnsRuntime(DB_PATH, DNS_HOST, DNS_PORT, recursion_allow_cidrs=allow_cidrs)
+        RUNTIME = DnsRuntime(
+            DB_PATH,
+            DNS_HOST,
+            DNS_PORT,
+            recursion_allow_cidrs=allow_cidrs,
+            dot_host=DOT_HOST,
+            dot_port=DOT_PORT,
+            dot_cert_file=DOT_CERT_FILE,
+            dot_key_file=DOT_KEY_FILE,
+        )
         RUNTIME.start()
     except Exception:
         server.server_close()
@@ -2193,6 +2213,8 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sigterm)
     print(f"域衡 DNS MVP 控制台：http://127.0.0.1:{PORT}")
     print(f"DNS 查询入口：{dns_endpoint()}（UDP/TCP）")
+    if RUNTIME.dot_server:
+        print(f"DNS-over-TLS 查询入口：{RUNTIME.info()['dot_endpoint']}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

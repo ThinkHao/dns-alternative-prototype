@@ -1,0 +1,7 @@
+services:
+  dns-alternative:
+    ports:
+      - target: 8853
+        published: "${DNS_ALT_DOT_HOST_PORT:-853}"
+        host_ip: "${DNS_ALT_BIND_ADDRESS:-127.0.0.1}"
+        protocol: tcp

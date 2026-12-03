@@ -66,6 +66,8 @@ jobs:
         run: |
           docker compose config --quiet
           docker compose -f compose.release.yml config --quiet
+          docker compose -f docker-compose.yml -f compose.dot.yml config --quiet
+          docker compose -f compose.release.yml -f compose.dot.yml config --quiet
           docker compose -f docker-compose.yml -f compose.ipv6.yml config --quiet
           docker compose -f compose.release.yml -f compose.ipv6.yml config --quiet
 

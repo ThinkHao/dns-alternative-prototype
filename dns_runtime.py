@@ -9,6 +9,7 @@ import queue
 import re
 import socket
 import socketserver
+import ssl
 import sqlite3
 import struct
 import threading
@@ -76,6 +77,24 @@ class _TCPServer(_AddressFamilyMixin, socketserver.ThreadingTCPServer):
     allow_reuse_address = False
 
 
+class _TLSServer(_TCPServer):
+    def __init__(self, server_address, RequestHandlerClass, tls_context: ssl.SSLContext):
+        self.tls_context = tls_context
+        super().__init__(server_address, RequestHandlerClass)
+
+    def finish_request(self, request, client_address):
+        request.settimeout(10)
+        try:
+            tls_request = self.tls_context.wrap_socket(request, server_side=True)
+        except (OSError, ssl.SSLError):
+            request.close()
+            return
+        try:
+            super().finish_request(tls_request, client_address)
+        finally:
+            tls_request.close()
+
+
 class _UDPHandler(socketserver.BaseRequestHandler):
     def handle(self):
         wire, sock = self.request
@@ -124,7 +143,7 @@ class _TCPHandler(socketserver.StreamRequestHandler):
 
 
 class DnsRuntime:
-    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5, recursion_allow_cidrs: tuple[str, ...] = DEFAULT_RECURSION_ALLOW_CIDRS):
+    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5, recursion_allow_cidrs: tuple[str, ...] = DEFAULT_RECURSION_ALLOW_CIDRS, dot_host: str | None = None, dot_port: int = 8853, dot_cert_file: str = "", dot_key_file: str = ""):
         self.db_path = Path(db_path)
         self.host = host
         self.port = port
@@ -133,6 +152,24 @@ class DnsRuntime:
             self.recursion_allow_networks = tuple(ipaddress.ip_network(value.strip(), strict=False) for value in recursion_allow_cidrs if value.strip())
         except ValueError as exc:
             raise ValueError(f"DNS 递归允许网段无效：{exc}") from exc
+        if bool(dot_cert_file) != bool(dot_key_file):
+            raise ValueError("启用 DNS-over-TLS 时必须同时配置证书和私钥文件。")
+        self.dot_server = None
+        self.dot_host = dot_host or host
+        self.dot_port = dot_port
+        tls_context = None
+        if dot_cert_file and dot_key_file:
+            if dot_port < 0 or dot_port > 65535:
+                raise ValueError("DNS-over-TLS 端口必须为 0 至 65535。")
+            if dot_port != 0 and dot_port == port and self.dot_host == host:
+                raise ValueError("DNS-over-TLS 与普通 DNS/TCP 不能监听同一地址和端口。")
+            tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls_context.options |= ssl.OP_NO_COMPRESSION
+            try:
+                tls_context.load_cert_chain(dot_cert_file, dot_key_file)
+            except (OSError, ssl.SSLError) as exc:
+                raise ValueError(f"DNS-over-TLS 证书或私钥无法加载：{exc}") from exc
         last_error = None
         for _ in range(128 if port == 0 else 1):
             tcp_server = _TCPServer((host, port), _TCPHandler)
@@ -151,6 +188,15 @@ class DnsRuntime:
             raise last_error or OSError("Unable to reserve a shared DNS UDP/TCP port.")
         self.udp_server.runtime = self
         self.tcp_server.runtime = self
+        if tls_context:
+            try:
+                self.dot_server = _TLSServer((self.dot_host, dot_port), _TCPHandler, tls_context)
+                self.dot_server.runtime = self
+                self.dot_port = int(self.dot_server.server_address[1])
+            except OSError:
+                self.udp_server.server_close()
+                self.tcp_server.server_close()
+                raise
         self.threads: list[threading.Thread] = []
         self._lock = threading.Lock()
         self._log_queue: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=10000)
@@ -178,7 +224,10 @@ class DnsRuntime:
             self._log_accepting = True
             self._log_thread = threading.Thread(target=self._log_loop, name="dns-runtime-log-writer", daemon=True)
             self._log_thread.start()
-        for label, server in (("udp", self.udp_server), ("tcp", self.tcp_server)):
+        servers = [("udp", self.udp_server), ("tcp", self.tcp_server)]
+        if self.dot_server:
+            servers.append(("dot", self.dot_server))
+        for label, server in servers:
             thread = threading.Thread(target=server.serve_forever, name=f"dns-runtime-{label}", daemon=True)
             thread.start()
             self.threads.append(thread)
@@ -188,7 +237,9 @@ class DnsRuntime:
 
     def stop(self) -> None:
         self._health_stop.set()
-        for server in (self.udp_server, self.tcp_server):
+        for server in (self.udp_server, self.tcp_server, self.dot_server):
+            if server is None:
+                continue
             server.shutdown()
             server.server_close()
         for thread in self.threads:
@@ -206,13 +257,16 @@ class DnsRuntime:
     def info(self) -> dict:
         display_host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
         result = {
-            "running": len(self.threads) == 2 and all(thread.is_alive() for thread in self.threads),
+            "running": len(self.threads) == (3 if self.dot_server else 2) and all(thread.is_alive() for thread in self.threads),
             "host": self.host,
             "port": self.port,
             "endpoint": f"{display_host}:{self.port}",
-            "transports": ["udp", "tcp"],
+            "transports": ["udp", "tcp"] + (["dot"] if self.dot_server else []),
             "query_count": self._query_count,
         }
+        if self.dot_server:
+            display_dot_host = f"[{self.dot_host}]" if ":" in self.dot_host and not self.dot_host.startswith("[") else self.dot_host
+            result["dot_endpoint"] = f"{display_dot_host}:{self.dot_port}"
         try:
             with self._connect() as db:
                 policies = db.execute("SELECT id,name,domain,target,probe_port,probe_interval,probe_type,probe_path FROM policies WHERE status=? AND action_type='answer_pool' AND probe_port>0", (ACTIVE_STATUS,)).fetchall()
