@@ -827,7 +827,15 @@ class DnsRuntime:
         query_wire = bytearray(query.to_wire())
         query_wire[:2] = b"\x00\x00"
         servers = tuple((server["address"], server["port"], server.get("bootstrap_address", "")) for server in group["servers"])
-        return group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""), servers, bytes(query_wire)
+        return group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""), bool(group.get("trust_dnssec_ad", False)), servers, bytes(query_wire)
+
+    @staticmethod
+    def _echo_dnssec_ok(query: dns.message.Message, response: dns.message.Message) -> None:
+        if query.edns >= 0 and query.ednsflags & dns.flags.DO:
+            if response.edns < 0:
+                response.use_edns(edns=query.edns, payload=query.payload, ednsflags=dns.flags.DO)
+            else:
+                response.ednsflags |= dns.flags.DO
 
     @staticmethod
     def _has_message_signature(message: dns.message.Message) -> bool:
@@ -985,6 +993,10 @@ class DnsRuntime:
                 response.set_rcode(dns.rcode.FORMERR if not query.question else dns.rcode.NOTIMP)
                 return response.to_wire()
 
+            client_requests_dnssec_status = bool(query.flags & dns.flags.AD) or (
+                query.edns >= 0 and bool(query.ednsflags & dns.flags.DO)
+            )
+            client_disables_dnssec = bool(query.flags & dns.flags.CD)
             question = query.question[0]
             qname = question.name.to_text().rstrip(".")
             qtype = dns.rdatatype.to_text(question.rdtype)
@@ -1042,9 +1054,18 @@ class DnsRuntime:
                 self._log(client_ip, qname, qtype, "上游组未配置", group_name or "默认组未设置", "SERVFAIL", (time.monotonic() - started) * 1000)
                 return response.to_wire()
 
+            trust_upstream_ad = bool(group.get("trust_dnssec_ad", False)) and group.get("transport", "udp") in {"tls", "doh"}
+            if trust_upstream_ad:
+                if client_disables_dnssec:
+                    query.flags &= ~dns.flags.AD
+                else:
+                    query.flags |= dns.flags.AD
             cache_key = self._cache_key(group, query)
             cached = self._cache_get(cache_key, query.id) if cache_key is not None else None
             if cached is not None:
+                self._echo_dnssec_ok(query, cached)
+                if not trust_upstream_ad or not client_requests_dnssec_status or client_disables_dnssec:
+                    cached.flags &= ~dns.flags.AD
                 rcode = dns.rcode.to_text(cached.rcode())
                 self._log(client_ip, qname, qtype, "上游缓存命中", route_name, rcode, (time.monotonic() - started) * 1000)
                 return cached.to_wire()
@@ -1064,6 +1085,9 @@ class DnsRuntime:
                 if cache_key is not None:
                     self._cache_store(cache_key, response)
                 self._log(client_ip, qname, qtype, "上游转发", route_name, rcode, (time.monotonic() - started) * 1000)
+            self._echo_dnssec_ok(query, response)
+            if not trust_upstream_ad or not client_requests_dnssec_status or client_disables_dnssec:
+                response.flags &= ~dns.flags.AD
             return response.to_wire()
         except (dns.exception.DNSException, ValueError, struct.error):
             return None

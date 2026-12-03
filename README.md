@@ -1,6 +1,6 @@
 # 域衡 DNS 替代品
 
-当前正式版本：**v0.5.5**。这是一个可独立部署的单机 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP DNS 运行时、配置备份恢复和容器发布工件。
+当前正式版本：**v0.6.0**。这是一个可独立部署的单机 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP DNS 运行时、配置备份恢复和容器发布工件。
 
 ## 功能范围
 
@@ -10,7 +10,7 @@
 - 策略动作支持固定 A/AAAA、2–16 个同类型 IPv4 或 IPv6 地址的 A/AAAA 多地址轮询、上游转发及域名拦截；另可导入本地威胁域名库，支持 IDN、hosts 文本、精确/后缀匹配、客户端 CIDR、优先级例外、预览、同名替换、启停、审计和配置备份恢复。单来源最多 20000 个域名、全部来源合计最多 50000 个。威胁条目同步进入 dnsdist 规则预览。轮询策略可选 TCP 或 HTTP GET 健康检查（5–300 秒），故障地址会从答复中摘除，全部故障时回退到下一条匹配策略或默认上游。启动或变更后首次探测完成前，未知目标暂按可用处理。TCP 检查连接端口；HTTP 检查只接受 2xx 状态，不验证 HTTPS、响应内容或业务语义；dnsdist 预览片段不执行此健康检查。威胁库在变更后最多约 0.5 秒同步到查询运行时；当前仅支持管理员提供的本地清单，不自动连接在线情报订阅。
 - 管理单机权威区域和 A、AAAA、CAA、CNAME、DNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；DNAME 为子域查询返回标准 DNAME 与合成 CNAME；支持 DNS 通配符合成和空非终端 NODATA；子域 NS 委派返回非权威 referral，并附带区内名称服务器的 A/AAAA glue；控制台支持编辑区域记录和 SOA 的 MNAME、RNAME、默认/负缓存 TTL、refresh、retry、expire；支持 BIND 区域文件导入/导出、TCP AXFR 和基于最近 16 个 serial 快照的 IXFR 增量；区域传送默认拒绝，可按区域同时校验来源 CIDR 与 TSIG HMAC-SHA256。请求 serial 超出保留历史时回退为完整 AXFR。自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录或 SOA 设置变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
-- 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。
+- 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。DoT/DoH 组可选择信任加密上游的 DNSSEC AD 验证标记：本机发送 AD 请求信号，并且只在客户端请求 AD/DO、未设置 CD 时回传上游 AD；明文上游的 AD 始终清除。该选项信任上游验证，不代表本机执行完整 DNSSEC 验签，遵循 [RFC 3655](https://www.rfc-editor.org/rfc/rfc3655.html) 和 [RFC 6840](https://www.rfc-editor.org/rfc/rfc6840.html) 的 AD 位信任与请求语义。
 - 保存上游组前可从控制台并行测试每个端点，以 `example.com. A` 检查 DNS 响应、RCODE 与延迟；测试不会保存配置。DoH/DoT 测试沿用实际转发时的证书校验，查询结果只反映该测试时刻和探测域名。
 - 客户端可通过 `/dns-query` 使用 DNS-over-HTTPS，支持 RFC 8484 GET/POST；HTTPS 由同机反向代理终止，转发客户端地址后仍按递归 CIDR 策略检查。
 - DNS 使用 UDP/TCP，DNS/TCP 持久连接可连续处理多个查询；查询日志由后台批量写入，日志与统计读取会等待积压队列写完，保留最近 2000 条并按 100 条分页。进程异常退出时尚未落盘的查询日志可能丢失，不影响已保存的 DNS 配置。查询分析支持 1/6/24 小时时间窗、热门域名与客户端、响应码和拦截数；统计只基于当前最多 2000 条留存日志。
@@ -29,7 +29,7 @@
 - API/控制台仅绑定宿主机回环地址；DNS 也默认只监听本机高位端口。
 - GitHub Actions 覆盖 Windows、macOS、Linux 和 dnsdist/Recursor 集成验证；版本 tag 构建 amd64/arm64 GHCR 镜像并创建 GitHub Release。
 
-本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口、周计划时间策略和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。策略时间使用运行主机的本地时区，只在 Python DNS 运行时生效；dnsdist 预览片段不携带该调度能力。策略中的“出口线路”目前只是元数据，实际 DNS 目标由上游组决定；未实现网卡绑定或操作系统策略路由。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持 DNSSEC 验证/签名、多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页明确显示未实现，不作为运行状态依据。
+本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口、周计划时间策略和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。策略时间使用运行主机的本地时区，只在 Python DNS 运行时生效；dnsdist 预览片段不携带该调度能力。策略中的“出口线路”目前只是元数据，实际 DNS 目标由上游组决定；未实现网卡绑定或操作系统策略路由。DNSSEC 目前仅可选择信任经 TLS 证书验证的 DoT/DoH 上游 AD 标记；不支持本机完整递归验证或权威区域签名。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页明确显示未实现，不作为运行状态依据。
 
 SOA 的 MNAME、RNAME、默认/负缓存 TTL、refresh、retry、expire 均可编辑；计时字段接受 0 至 4294967295 秒，并由权威查询、负缓存 SOA、AXFR/IXFR 与 BIND 导入导出共用。修改 SOA 设置会递增 serial，并清除该区 IXFR 历史，使旧 serial 请求安全回退完整 AXFR。
 
@@ -48,7 +48,7 @@ cp .env.example .env
 编辑 `.env`，至少设置发布版本。要作为局域网 DNS 使用时，再设置 DNS 监听地址和宿主机端口：
 
 ```dotenv
-DNS_ALT_VERSION=v0.5.5
+DNS_ALT_VERSION=v0.6.0
 DNS_ALT_API_PORT=8765
 DNS_ALT_DNS_HOST=0.0.0.0
 DNS_ALT_BIND_ADDRESS=0.0.0.0
@@ -90,7 +90,7 @@ SQLite 位于持久卷 `dns-data`。`docker compose down` 不会删除数据；�
 升级时先在控制台导出配置备份，再指定新版本并拉取：
 
 ```sh
-# 修改 .env 中 DNS_ALT_VERSION，例如改为 v0.5.5
+# 修改 .env 中 DNS_ALT_VERSION，例如改为 v0.6.0
 docker compose --env-file .env -f compose.release.yml pull
 docker compose --env-file .env -f compose.release.yml up -d
 ```
@@ -123,7 +123,7 @@ dig @127.0.0.1 -p 15300 example.com
 升级前先导出配置备份，再把 Quadlet 文件中的 `Image=` 改为目标版本，拉取镜像并重启服务。回退时改回旧版本 tag 并重启；数据目录保持不变：
 
 ```sh
-sudo podman pull ghcr.io/thinkhao/dns-alternative-prototype:v0.5.5
+sudo podman pull ghcr.io/thinkhao/dns-alternative-prototype:v0.6.0
 sudo systemctl daemon-reload
 sudo systemctl restart dns-alternative.service
 ```
@@ -212,7 +212,7 @@ python verify_mvp.py
 
 dnsdist/PowerDNS Recursor 引擎隔离验证由 `verify_dnsdist.py --recursor pdns_recursor` 执行。GitHub Actions 的 `platform-ci.yml` 在 Windows/macOS/Linux 的 Python 3.11 和 3.13 矩阵运行端到端检查，并构建 Compose 镜像、验证 dnsdist/Recursor 实际查询及后端故障恢复。
 
-当前正式版为 [v0.5.5](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v0.5.5)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v0.5.5` 已通过发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
+当前正式版为 [v0.6.0](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v0.6.0)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v0.6.0` 已通过发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
 ## 产品参考
 

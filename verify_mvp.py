@@ -91,6 +91,10 @@ def _mock_response(wire: bytes) -> bytes:
         if qname == "missing.example.test":
             response.set_rcode(dns.rcode.NXDOMAIN)
             response.authority.append(dns.rrset.from_text("example.test.", 30, "IN", "SOA", "ns.example.test. hostmaster.example.test. 1 3600 600 86400 8"))
+        elif qname == "untrusted-ad.example.test":
+            response.flags |= dns.flags.AD
+            if question.rdtype == dns.rdatatype.A:
+                response.answer.append(dns.rrset.from_text(question.name, 30, "IN", "A", "203.0.113.8"))
         elif qname == "nodata.example.test":
             response.authority.append(dns.rrset.from_text("example.test.", 25, "IN", "SOA", "ns.example.test. hostmaster.example.test. 1 3600 600 86400 5"))
         elif qname == "missing-without-soa.example.test":
@@ -206,8 +210,8 @@ def _verify_legacy_migration() -> None:
     server.init_db()
     with server.connect() as db:
         stamp = server.now_text()
-        legacy_group = db.execute("SELECT transport,tls_server_name FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
-        assert tuple(legacy_group) == ("udp", "")
+        legacy_group = db.execute("SELECT transport,tls_server_name,trust_dnssec_ad FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
+        assert tuple(legacy_group) == ("udp", "", 0)
         legacy_zone = db.execute("SELECT mname,rname,soa_refresh,soa_retry,soa_expire,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret FROM zones WHERE name='legacy.example.test'").fetchone()
         assert tuple(legacy_zone) == ("ns1.legacy.example.test.", "hostmaster.legacy.example.test.", 3600, 600, 1209600, "", "", "")
         db.executemany(
@@ -289,6 +293,16 @@ def main() -> None:
     legacy_config = server.normalize_config({"schema_version": "dns-local-config/v1", "policies": [], "upstream_groups": [{"name": "legacy-upstream", "servers": ["192.0.2.53"], "is_default": True}]})
     assert legacy_config["upstream_groups"][0]["transport"] == "udp"
     assert legacy_config["upstream_groups"][0]["servers"] == [{"address": "192.0.2.53", "port": 53}]
+    assert legacy_config["upstream_groups"][0]["trust_dnssec_ad"] is False
+    try:
+        server.normalize_upstream({"name": "plaintext-ad", "servers": ["192.0.2.53"], "trust_dnssec_ad": True})
+    except ValueError as error:
+        assert "证书校验" in str(error)
+    else:
+        raise AssertionError("DNSSEC AD trust must require an authenticated encrypted upstream")
+    trusted_dot = server.normalize_upstream({"name": "trusted-dot", "servers": ["192.0.2.53"], "transport": "tls", "trust_dnssec_ad": True})
+    trusted_doh = server.normalize_upstream({"name": "trusted-doh", "servers": ["https://dns.example.test/dns-query"], "transport": "doh", "trust_dnssec_ad": True})
+    assert trusted_dot["trust_dnssec_ad"] and trusted_doh["trust_dnssec_ad"]
     try:
         server.normalize_upstream({"name": "bad-transport", "transport": "https", "servers": ["8.8.8.8"]})
     except ValueError as error:
@@ -347,17 +361,23 @@ def main() -> None:
         assert status == 200 and "probe-only" not in {group["name"] for group in upstream_state["upstreams"]}
         status, _ = _api(base, "/api/upstreams", {"name": "ipv6-upstream", "servers": [f"[::1]:{mock_ipv6_port}"]})
         assert status == 201
-        status, tls_group_result = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test"})
+        status, tls_group_result = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test", "trust_dnssec_ad": True})
         assert status == 201
         tls_group = next(group for group in tls_group_result["state"]["upstreams"] if group["name"] == "lab-dot")
-        assert tls_group["servers"] == [{"address": "127.0.0.1", "port": 853}] and tls_group["tls_server_name"] == "dns.example.test"
-        status, doh_group_result = _api(base, "/api/upstreams", {"name": "lab-doh", "servers": [{"address": "https://dns.example.test/dns-query", "bootstrap_address": "192.0.2.1"}], "transport": "doh"})
+        assert tls_group["servers"] == [{"address": "127.0.0.1", "port": 853}] and tls_group["tls_server_name"] == "dns.example.test" and tls_group["trust_dnssec_ad"]
+        assert _api(base, "/api/upstreams", {"name": "invalid-plaintext-ad", "servers": ["127.0.0.1"], "trust_dnssec_ad": True})[0] == 400
+        assert _api(base, "/api/upstreams", {"name": "invalid-ad-type", "servers": ["127.0.0.1"], "transport": "tls", "trust_dnssec_ad": "true"})[0] == 400
+        status, doh_group_result = _api(base, "/api/upstreams", {"name": "lab-doh", "servers": [{"address": "https://dns.example.test/dns-query", "bootstrap_address": "192.0.2.1"}], "transport": "doh", "trust_dnssec_ad": True})
         assert status == 201
         doh_group = next(group for group in doh_group_result["state"]["upstreams"] if group["name"] == "lab-doh")
-        assert doh_group["servers"] == [{"address": "https://dns.example.test/dns-query", "port": 443, "bootstrap_address": "192.0.2.1"}]
+        assert doh_group["servers"] == [{"address": "https://dns.example.test/dns-query", "port": 443, "bootstrap_address": "192.0.2.1"}] and doh_group["trust_dnssec_ad"]
         assert runtime._recursion_allowed("127.0.0.1") and runtime._recursion_allowed("::ffff:127.0.0.1")
         assert runtime._recursion_allowed("10.20.30.40") and runtime._recursion_allowed("fd12::10")
         assert not runtime._recursion_allowed("203.0.113.25") and not runtime._recursion_allowed("2001:db8::25")
+        untrusted_ad_query = dns.message.make_query("untrusted-ad.example.test", "A")
+        untrusted_ad_query.flags |= dns.flags.AD
+        untrusted_ad_answer = dns.message.from_wire(runtime.answer(untrusted_ad_query.to_wire(), "127.0.0.1"))
+        assert untrusted_ad_answer.answer[0][0].address == "203.0.113.8" and not (untrusted_ad_answer.flags & dns.flags.AD)
         outside_query = dns.message.make_query("outside.example.test", "A")
         outside_wire = runtime.answer(outside_query.to_wire(), "203.0.113.25")
         outside_answer = dns.message.from_wire(outside_wire)
@@ -426,16 +446,34 @@ def main() -> None:
         tls_calls = []
 
         def mock_tls_query(query, where, timeout, port, server_hostname, verify):
-            tls_calls.append((where, port, server_hostname, verify))
-            return dns.message.from_wire(_mock_response(query.to_wire()))
+            tls_calls.append((where, port, server_hostname, verify, query.flags, query.ednsflags))
+            response = dns.message.from_wire(_mock_response(query.to_wire()))
+            response.flags |= dns.flags.AD
+            return response
 
         dns.query.tls = mock_tls_query
         try:
-            dot_answer = dns.query.udp(dns.message.make_query("dot-route.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+            dot_query = dns.message.make_query("dot-route.example.test", "A")
+            dot_query.flags |= dns.flags.AD
+            dot_answer = dns.query.udp(dot_query, "127.0.0.1", port=runtime.port, timeout=2)
+            dot_silent_answer = dns.query.udp(dns.message.make_query("dot-route.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
+            do_query = dns.message.make_query("dot-route.example.test", "A")
+            do_query.use_edns(edns=0, ednsflags=dns.flags.DO)
+            do_answer = dns.query.udp(do_query, "127.0.0.1", port=runtime.port, timeout=2)
+            cd_query = dns.message.make_query("dot-route.example.test", "A")
+            cd_query.flags |= dns.flags.CD
+            cd_answer = dns.query.udp(cd_query, "127.0.0.1", port=runtime.port, timeout=2)
         finally:
             dns.query.tls = original_tls
-        assert dot_answer.answer[0][0].address == "203.0.113.8"
-        assert tls_calls == [("127.0.0.1", 853, "dns.example.test", True)]
+        assert dot_answer.answer[0][0].address == "203.0.113.8" and (dot_answer.flags & dns.flags.AD)
+        assert not (dot_silent_answer.flags & dns.flags.AD)
+        assert do_answer.ednsflags & dns.flags.DO, f"expected DNSSEC OK response bit, received EDNS={do_answer.edns} flags={do_answer.ednsflags}"
+        assert do_answer.flags & dns.flags.AD, f"expected trusted AD response bit, received flags={do_answer.flags} rcode={do_answer.rcode()} calls={tls_calls}"
+        assert not (cd_answer.flags & dns.flags.AD)
+        assert [call[:4] for call in tls_calls] == [("127.0.0.1", 853, "dns.example.test", True)] * 3
+        assert tls_calls[0][4] & dns.flags.AD
+        assert tls_calls[1][4] & dns.flags.AD and tls_calls[1][5] & dns.flags.DO
+        assert tls_calls[2][4] & dns.flags.CD and not (tls_calls[2][4] & dns.flags.AD)
         status, doh_policy = _api(base, "/api/policies", {"name": "DNS-over-HTTPS 转发验证", "domain": "doh-route.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "forward", "target": "lab-doh", "priority": 910, "ttl": 30})
         assert status == 201
         status, _ = _api(base, f"/api/policies/{doh_policy['policy']['id']}/enable", {})
@@ -447,7 +485,9 @@ def main() -> None:
             https_calls.append((where, verify, bootstrap_address))
             if query.question[0].rdtype == dns.rdatatype.AAAA:
                 raise dns.query.httpx2.ConnectError("simulated upstream outage")
-            return dns.message.from_wire(_mock_response(query.to_wire()))
+            response = dns.message.from_wire(_mock_response(query.to_wire()))
+            response.flags |= dns.flags.AD
+            return response
 
         dns.query.https = mock_https_query
         try:
@@ -455,10 +495,15 @@ def main() -> None:
             doh_upstream_answer = dns.query.udp(doh_upstream_query, "127.0.0.1", port=runtime.port, timeout=2)
             doh_upstream_query_2 = dns.message.make_query("doh-route.example.test", "A")
             doh_upstream_answer_2 = dns.query.udp(doh_upstream_query_2, "127.0.0.1", port=runtime.port, timeout=2)
+            doh_ad_query = dns.message.make_query("doh-route.example.test", "A")
+            doh_ad_query.flags |= dns.flags.AD
+            doh_ad_answer = dns.query.udp(doh_ad_query, "127.0.0.1", port=runtime.port, timeout=2)
             doh_failure_answer = dns.query.udp(dns.message.make_query("doh-route.example.test", "AAAA"), "127.0.0.1", port=runtime.port, timeout=2)
         finally:
             dns.query.https = original_https
         assert doh_upstream_answer.answer[0][0].address == doh_upstream_answer_2.answer[0][0].address == "203.0.113.8"
+        assert not (doh_upstream_answer.flags & dns.flags.AD) and not (doh_upstream_answer_2.flags & dns.flags.AD)
+        assert doh_ad_answer.flags & dns.flags.AD
         assert doh_upstream_answer_2.id == doh_upstream_query_2.id
         assert doh_failure_answer.rcode() == dns.rcode.SERVFAIL
         assert https_calls == [("https://dns.example.test/dns-query", True, "192.0.2.1")] * 2
@@ -1107,9 +1152,9 @@ def main() -> None:
         assert len(backup["domain_blocklists"]) == 1 and backup["domain_blocklists"][0]["domains"] == ["malware.example.test"]
         assert next(zone for zone in backup["zones"] if zone["name"] == "hosted.example.test")["transfer_allow_cidrs"] == "127.0.0.1/32"
         backup_dot_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-dot")
-        assert backup_dot_group["transport"] == "tls" and backup_dot_group["tls_server_name"] == "dns.example.test"
+        assert backup_dot_group["transport"] == "tls" and backup_dot_group["tls_server_name"] == "dns.example.test" and backup_dot_group["trust_dnssec_ad"]
         backup_doh_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-doh")
-        assert backup_doh_group["transport"] == "doh" and backup_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1"
+        assert backup_doh_group["transport"] == "doh" and backup_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1" and backup_doh_group["trust_dnssec_ad"]
         backup_health_policy = next(policy for policy in backup["policies"] if policy["id"] == health_policy_id)
         assert backup_health_policy["probe_port"] > 0 and backup_health_policy["probe_interval"] == 5
         assert backup_health_policy["probe_type"] == "http" and backup_health_policy["probe_path"] == "/fail"
@@ -1134,9 +1179,9 @@ def main() -> None:
         restored_acl_zone = next(zone for zone in imported["state"]["zones"] if zone["name"] == "hosted.example.test")
         assert restored_acl_zone["transfer_allow_cidrs"] == "127.0.0.1/32"
         imported_dot_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-dot")
-        assert imported_dot_group["transport"] == "tls" and imported_dot_group["tls_server_name"] == "dns.example.test"
+        assert imported_dot_group["transport"] == "tls" and imported_dot_group["tls_server_name"] == "dns.example.test" and imported_dot_group["trust_dnssec_ad"]
         imported_doh_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-doh")
-        assert imported_doh_group["transport"] == "doh" and imported_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1"
+        assert imported_doh_group["transport"] == "doh" and imported_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1" and imported_doh_group["trust_dnssec_ad"]
         status, _ = _api(base, f"/api/blocklists/{blocklist_id}/disable", {})
         assert status == 200
         time.sleep(0.55)
@@ -1305,6 +1350,7 @@ def main() -> None:
             "upstream_connectivity_test_is_authenticated_and_read_only": True,
             "upstream_dns_over_tls_uses_verified_hostname": True,
             "upstream_dns_over_https_uses_verified_endpoint_and_cache": True,
+            "dnssec_ad_trust_requires_authenticated_upstream_and_client_opt_in": True,
             "upstream_positive_cache_serves_hits": True,
             "upstream_cache_ttl_decrements": True,
             "upstream_cache_expiration_and_query_id_isolation": True,
