@@ -136,6 +136,8 @@ curl -fsS http://127.0.0.1:8765/api/health
 dig @127.0.0.1 -p 15300 example.com
 ```
 
+应用在容器内使用非特权端口 `15300`，因此不需要以 root 身份运行或授予低端口绑定能力。若要让部署主机本机使用标准 DNS 端口 `53`，先确认该端口未被占用，再在 Quadlet 文件中启用两条可选映射：`127.0.0.1:53:15300/udp` 和 `127.0.0.1:53:15300/tcp`。这样主机侧监听 `127.0.0.1:53`，容器仍监听 `15300`；管理 API 继续只绑定回环地址。该映射不会开放局域网访问。不要把桥接模式的宿主机绑定地址直接改成网卡 IP；局域网部署应使用来源受限的防火墙转发，并从实际客户端验证。
+
 升级前先导出配置备份，再把 Quadlet 文件中的 `Image=` 改为目标版本，拉取镜像并重启服务。回退时改回旧版本 tag 并重启；数据目录保持不变：
 
 ```sh
@@ -226,7 +228,7 @@ python -m pip install -r requirements.txt
 python verify_mvp.py
 ```
 
-dnsdist/PowerDNS Recursor 引擎隔离验证由 `verify_dnsdist.py --recursor pdns_recursor` 执行。GitHub Actions 的 `platform-ci.yml` 在 Windows/macOS/Linux 的 Python 3.11 和 3.13 矩阵运行端到端检查，并构建 Compose 镜像、验证 dnsdist/Recursor 实际查询及后端故障恢复。
+dnsdist/PowerDNS Recursor 引擎隔离验证由 `verify_dnsdist.py --recursor pdns_recursor` 执行。GitHub Actions 的 `platform-ci.yml` 在 Windows/macOS/Linux 的 Python 3.11 和 3.13 矩阵运行端到端检查，并构建 Compose 镜像；Linux 还会将容器发布到宿主机回环 53 端口，分别验证 UDP/TCP 查询。dnsdist/Recursor job 验证实际查询及后端故障恢复。
 
 当前正式版为 [v0.7.1](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v0.7.1)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v0.7.1` 已通过发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 

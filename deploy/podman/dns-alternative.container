@@ -11,6 +11,8 @@ Environment=DNS_ALT_API_HOST=0.0.0.0
 Environment=DNS_ALT_API_PORT=8765
 Environment=DNS_ALT_DNS_HOST=0.0.0.0
 Environment=DNS_ALT_DNS_PORT=15300
+# Before exposing DNS beyond loopback, restrict recursion to the actual client CIDRs.
+# Example: Environment=DNS_ALT_RECURSION_ALLOW_CIDRS=192.0.2.10/32
 # Enable DoT by setting both certificate paths after mounting readable files in /certs.
 # Environment=DNS_ALT_DOT_CERT_FILE=/certs/fullchain.pem
 # Environment=DNS_ALT_DOT_KEY_FILE=/certs/privkey.pem
@@ -24,6 +26,15 @@ HealthOnFailure=kill
 PublishPort=127.0.0.1:8765:8765/tcp
 PublishPort=127.0.0.1:15300:15300/udp
 PublishPort=127.0.0.1:15300:15300/tcp
+# Optional: bind the standard DNS port on host loopback (check that port 53 is free first).
+# The non-root application continues listening on container port 15300.
+# PublishPort=127.0.0.1:53:15300/udp
+# PublishPort=127.0.0.1:53:15300/tcp
+# For a LAN listener, replace 192.0.2.10 with this host's interface address and configure
+# DNS_ALT_RECURSION_ALLOW_CIDRS above. Verify the host firewall path; Podman bridge publishing
+# may bypass firewalld filtering on some systems.
+# PublishPort=192.0.2.10:53:15300/udp
+# PublishPort=192.0.2.10:53:15300/tcp
 # Uncomment to publish DoT on the standard host port after configuring the certificate and key.
 # PublishPort=127.0.0.1:853:8853/tcp
 Volume=/var/lib/dns-alternative:/data:Z

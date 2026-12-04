@@ -62,6 +62,16 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
 
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
       - name: Validate Compose configurations
         run: |
           docker compose config --quiet
@@ -73,6 +83,69 @@ jobs:
 
       - name: Build container image
         run: docker compose build
+
+      - name: Start container with standard DNS port
+        env:
+          DNS_ALT_HOST_DNS_PORT: "53"
+          DNS_ALT_BIND_ADDRESS: 127.0.0.1
+        run: docker compose up -d
+
+      - name: Verify UDP and TCP DNS on host port 53
+        run: |
+          python - <<'PY'
+          import json
+          import time
+          import urllib.request
+
+          import dns.message
+          import dns.query
+          import dns.rcode
+
+          base = "http://127.0.0.1:8765"
+          deadline = time.monotonic() + 45
+          while True:
+              try:
+                  with urllib.request.urlopen(f"{base}/api/health", timeout=2) as response:
+                      if response.status == 200:
+                          break
+              except Exception:
+                  if time.monotonic() >= deadline:
+                      raise
+                  time.sleep(1)
+
+          def post(path, payload):
+              request = urllib.request.Request(
+                  f"{base}{path}",
+                  data=json.dumps(payload).encode(),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(request, timeout=5) as response:
+                  return json.load(response)
+
+          created = post("/api/policies", {
+              "name": "CI host port 53",
+              "domain": "port53.example.test",
+              "network": "0.0.0.0/0",
+              "line": "ci",
+              "action_type": "answer",
+              "target": "192.0.2.53",
+              "priority": 1000,
+              "ttl": 30,
+          })
+          post(f"/api/policies/{created['policy']['id']}/enable", {})
+
+          for transport in (dns.query.udp, dns.query.tcp):
+              query = dns.message.make_query("port53.example.test.", "A")
+              response = transport(query, "127.0.0.1", port=53, timeout=5)
+              assert response.rcode() == dns.rcode.NOERROR, response
+              assert [answer.address for rrset in response.answer for answer in rrset] == ["192.0.2.53"], response
+              print(f"{transport.__name__}: host port 53 returned 192.0.2.53")
+          PY
+
+      - name: Stop container
+        if: always()
+        run: docker compose down
 
   dnsdist-engine:
     name: dnsdist config and runtime smoke
