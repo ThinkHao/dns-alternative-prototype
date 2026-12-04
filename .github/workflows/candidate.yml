@@ -1,6 +1,9 @@
 name: Build DNS Alternative candidate
 
 on:
+  push:
+    tags:
+      - "candidate-*"
   workflow_dispatch:
 
 permissions:
