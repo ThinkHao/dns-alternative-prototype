@@ -1,7 +1,14 @@
 # DNS 数据面选型验证记录（临时决策）
 
 日期：2026-12-05
-状态：**Rocky 测试机 172.20.19.113 当前运行候选 revision 394c365，镜像固定为 `sha256:63f3c31c3e76c51e25b992e2cce6a7c94bc958f178e982a70078ebe4b7a3bd32`；dnsdist 已接管标准 UDP/TCP 53，应用健康、安全静态资源回归及客户端双协议查询通过。正式 v1.0.0 发布准备中**
+状态：**v1.0.0 已正式发布并部署到 Rocky 9.5 测试机；正式镜像 digest 为 `sha256:f93e02e35648f2c3819eba872dcc645101eb7c68bfa623cd9019252b30cc3c69`。dnsdist 通过标准 UDP/TCP 53 提供服务，应用健康、安全静态资源回归及客户端双协议查询通过**
+
+## v1.0.0 正式发布与 Rocky 部署（2026-12-05）
+
+- 正式发布工作流 [47404615136](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47404615136) 成功；主分支跨平台矩阵 [47403970281](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47403970281) 成功。Release `v1.0.0` 已创建，GHCR 发布 amd64/arm64 多架构镜像。
+- Rocky 9.5 测试机由候选 digest `sha256:63f3c31c3e76c51e25b992e2cce6a7c94bc958f178e982a70078ebe4b7a3bd32` 升级到正式 digest `sha256:f93e02e35648f2c3819eba872dcc645101eb7c68bfa623cd9019252b30cc3c69`；Quadlet 备份保存在 `/etc/containers/systemd/dns-alternative.container.backup.pre-v1.0.0`，旧候选镜像保留用于回退。
+- 正式容器健康状态为 `healthy`；dnsdist 继续监听主机 UDP/TCP 53；管理 API 只监听 `127.0.0.1:8765`。回环检查为 health 200、控制台 200、源码路径 404、回环 API 可用。
+- Windows 客户端显式指定测试机为 DNS 服务器后，UDP 与 TCP 查询均获得响应。`example.com A` 返回 `198.18.1.147`，属于保留的基准测试地址范围；这验证了传输链路，但公网递归解析准确性仍需另用确认过的上游验证。未改动本机 Mihomo。
 
 ## 延迟指标候选发布与 Rocky 验证（2026-12-04）
 
