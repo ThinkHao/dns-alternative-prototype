@@ -115,13 +115,13 @@ jobs:
         run: docker rm --force dns-alternative-candidate-local || true
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -129,7 +129,7 @@ jobs:
 
       - name: Build and publish amd64/arm64 candidate
         id: publish
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -152,7 +152,7 @@ jobs:
           sha256sum dns-alternative-candidate-amd64.tar > dns-alternative-candidate-amd64.tar.sha256
 
       - name: Upload offline deployment artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dns-alternative-candidate-amd64
           path: |
