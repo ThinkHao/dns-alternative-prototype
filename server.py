@@ -6,8 +6,10 @@ from __future__ import annotations
 import base64
 import binascii
 from collections import Counter
+import csv
 import hmac
 import ipaddress
+import io
 import json
 import os
 import re
@@ -95,6 +97,13 @@ SESSION_LOCK = threading.Lock()
 
 def now_text() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def csv_safe_cell(value: object) -> str:
+    text = str(value if value is not None else "").replace("\x00", "")
+    if text.lstrip().startswith(("=", "+", "-", "@")):
+        text = "'" + text
+    return text
 
 
 def dns_endpoint() -> str:
@@ -1635,6 +1644,46 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+            return
+        if path == "/api/logs/export":
+            try:
+                params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=2)
+            except ValueError:
+                return self.send_json(400, {"error": "日志导出参数过多。"})
+            query = params.get("q", [""])[0].strip()
+            if len(query) > 200:
+                return self.send_json(400, {"error": "日志检索词最多 200 个字符。"})
+            if RUNTIME:
+                RUNTIME.flush_logs()
+            where = ""
+            values: list[object] = []
+            if query:
+                where = " WHERE client_ip LIKE ? OR qname LIKE ? OR qtype LIKE ? OR action LIKE ? OR target LIKE ? OR rcode LIKE ?"
+                values = [f"%{query}%"] * 6
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="dns-query-logs.csv"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            output = io.StringIO(newline="")
+            writer = csv.writer(output)
+            writer.writerow(["时间", "客户端 IP", "查询名称", "类型", "响应码", "命中线路", "耗时", "处理动作"])
+            self.wfile.write(b"\xef\xbb\xbf" + output.getvalue().encode("utf-8"))
+            output.seek(0)
+            output.truncate(0)
+            with connect() as db:
+                cursor = db.execute(
+                    f"SELECT created_at,client_ip,qname,qtype,rcode,target,latency_ms,action FROM query_logs{where} ORDER BY id DESC",
+                    values,
+                )
+                while rows := cursor.fetchmany(1000):
+                    writer.writerows([[csv_safe_cell(item) for item in row] for row in rows])
+                    self.wfile.write(output.getvalue().encode("utf-8"))
+                    output.seek(0)
+                    output.truncate(0)
             return
         if path == "/api/logs":
             params = parse_qs(parsed.query, keep_blank_values=True)

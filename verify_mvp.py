@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import csv
 import ipaddress
+import io
 import json
 import os
 import queue
@@ -1427,6 +1429,18 @@ def main() -> None:
         assert status == 200 and len(log_page_2["logs"]) == 100 and log_page_2["total"] == log_page_1["total"]
         status, log_match = _api(base, "/api/logs?q=page-test-204.example.test")
         assert status == 200 and log_match["total"] == 1 and log_match["logs"][0][2] == "page-test-204.example.test"
+        with server.connect() as db:
+            db.execute(
+                "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("=1+1", "csv-injection.example.test", "A", "导出转义测试", "192.0.2.22", "NOERROR", 1.25, server.now_text()),
+            )
+        with urllib.request.urlopen(base + "/api/logs/export?q=csv-injection.example.test", timeout=3) as response:
+            exported_csv = response.read().decode("utf-8-sig")
+            assert response.headers.get_content_type() == "text/csv"
+            assert "attachment" in response.headers.get("Content-Disposition", "")
+        exported_rows = list(csv.reader(io.StringIO(exported_csv)))
+        assert exported_rows[0] == ["时间", "客户端 IP", "查询名称", "类型", "响应码", "命中线路", "耗时", "处理动作"]
+        assert len(exported_rows) == 2 and exported_rows[1][1] == "'=1+1"
         status, invalid_log_page = _api(base, "/api/logs?page=0")
         assert status == 400
         status, page_21 = _api(base, "/api/logs?page=21")
@@ -1577,6 +1591,7 @@ def main() -> None:
             "policy_expiry_runtime_preview_apply_edit_and_backup_restore": True,
             "query_log_search_pagination": True,
             "query_log_configurable_retention_and_unlimited_mode": True,
+            "query_log_streamed_csv_export_and_formula_safety": True,
             "query_analytics_windows_top_domains_clients_and_response_codes": True,
             "parallel_dns_queries_write_logs_without_lock_errors": True,
             "asynchronous_query_logs_flush_before_state_read": True,
