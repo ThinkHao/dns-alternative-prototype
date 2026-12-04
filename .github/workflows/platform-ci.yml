@@ -127,7 +127,7 @@ jobs:
               "name": "CI host port 53",
               "domain": "port53.example.test",
               "network": "0.0.0.0/0",
-              "line": "ci",
+              "line": "内网",
               "action_type": "answer",
               "target": "192.0.2.53",
               "priority": 1000,
