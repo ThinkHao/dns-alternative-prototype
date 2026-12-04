@@ -53,20 +53,27 @@ if _HTTPX2:
     UPSTREAM_QUERY_ERRORS += (_HTTPX2.RequestError,)
 
 
-def parse_proxy_v2_header(payload: bytes, expected_protocol: int) -> tuple[str, bytes]:
+def parse_proxy_v2_header(payload: bytes, expected_protocol: int, trusted_peer_ip: str | None = None) -> tuple[str, bytes]:
     if len(payload) < 16 or payload[:12] != PROXY_V2_SIGNATURE:
         raise ValueError("缺少有效的 PROXY v2 头。")
-    if payload[12] != 0x21:
-        raise ValueError("仅接受 PROXY v2 命令。")
+    command = payload[12]
     family_protocol = payload[13]
+    header_length = struct.unpack("!H", payload[14:16])[0]
+    if header_length > 4096 or len(payload) < 16 + header_length:
+        raise ValueError("PROXY v2 头长度无效。")
+    if command == 0x20:
+        if family_protocol != 0 or trusted_peer_ip is None or not ipaddress.ip_address(trusted_peer_ip).is_loopback:
+            raise ValueError("仅接受来自回环来源的 PROXY v2 LOCAL 探测头。")
+        return trusted_peer_ip, payload[16 + header_length:]
+    if command != 0x21:
+        raise ValueError("仅接受 PROXY v2 命令。")
     if family_protocol & 0x0F != expected_protocol:
         raise ValueError("PROXY v2 传输类型与 DNS 连接不匹配。")
     family = family_protocol >> 4
     address_length = {0x1: 12, 0x2: 36}.get(family)
     if address_length is None:
         raise ValueError("仅支持 IPv4 或 IPv6 的 PROXY v2 地址。")
-    header_length = struct.unpack("!H", payload[14:16])[0]
-    if header_length < address_length or header_length > 4096 or len(payload) < 16 + header_length:
+    if header_length < address_length:
         raise ValueError("PROXY v2 头长度无效。")
     source_length = 4 if family == 0x1 else 16
     source_ip = str(ipaddress.ip_address(payload[16:16 + source_length]))
@@ -122,7 +129,7 @@ class _UDPHandler(socketserver.BaseRequestHandler):
         client_ip = self.client_address[0]
         if getattr(self.server, "proxy_protocol", False):
             try:
-                client_ip, wire = parse_proxy_v2_header(wire, 0x2)
+                client_ip, wire = parse_proxy_v2_header(wire, 0x2, client_ip)
             except ValueError:
                 return
         response = self.server.runtime.answer(wire, client_ip)
@@ -141,7 +148,7 @@ class _TCPHandler(socketserver.StreamRequestHandler):
         client_ip = self.client_address[0]
         if getattr(self.server, "proxy_protocol", False):
             fixed_header = self._read_exactly(16)
-            if fixed_header is None or fixed_header[:12] != PROXY_V2_SIGNATURE or fixed_header[12] != 0x21:
+            if fixed_header is None:
                 return
             header_length = struct.unpack("!H", fixed_header[14:16])[0]
             if header_length > 4096:
@@ -150,7 +157,7 @@ class _TCPHandler(socketserver.StreamRequestHandler):
             if address_and_tlvs is None:
                 return
             try:
-                client_ip, payload = parse_proxy_v2_header(fixed_header + address_and_tlvs, 0x1)
+                client_ip, payload = parse_proxy_v2_header(fixed_header + address_and_tlvs, 0x1, client_ip)
             except ValueError:
                 return
             if payload:

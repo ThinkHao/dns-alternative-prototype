@@ -134,6 +134,8 @@ def _verify_proxy_protocol_v2() -> None:
         assert parse_proxy_v2_header(header + b"dns-payload", protocol) == ("198.51.100.42", b"dns-payload")
         v6_header = _proxy_v2_header("2001:db8::42", "::1", protocol)
         assert parse_proxy_v2_header(v6_header + b"dns-payload", protocol) == ("2001:db8::42", b"dns-payload")
+        local_header = dns_runtime.PROXY_V2_SIGNATURE + b"\x20\x00\x00\x00dns-payload"
+        assert parse_proxy_v2_header(local_header, protocol, "127.0.0.1") == ("127.0.0.1", b"dns-payload")
     for invalid, protocol in ((b"not-a-proxy-header", 0x2), (_proxy_v2_header("198.51.100.42", "127.0.0.1", 0x1), 0x2)):
         try:
             parse_proxy_v2_header(invalid, protocol)
@@ -141,6 +143,14 @@ def _verify_proxy_protocol_v2() -> None:
             pass
         else:
             raise AssertionError("malformed or mismatched PROXY v2 header was accepted")
+    local_header = dns_runtime.PROXY_V2_SIGNATURE + b"\x20\x00\x00\x00dns-payload"
+    for peer in (None, "198.51.100.1"):
+        try:
+            parse_proxy_v2_header(local_header, 0x2, peer)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("PROXY v2 LOCAL health checks must be restricted to loopback peers")
 
     runtime = DnsRuntime(server.DB_PATH, host="127.0.0.1", port=0, proxy_protocol=True)
     seen_clients: list[str] = []
@@ -163,9 +173,21 @@ def _verify_proxy_protocol_v2() -> None:
             client.sendall(_proxy_v2_header("198.51.100.42", "127.0.0.1", 0x1) + struct.pack("!H", len(query_wire)) + query_wire)
             response_length = struct.unpack("!H", _socket_read_exactly(client, 2))[0]
             assert dns.message.from_wire(_socket_read_exactly(client, response_length)).question
+
+        local_header = dns_runtime.PROXY_V2_SIGNATURE + b"\x20\x00\x00\x00"
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(2)
+            client.sendto(local_header + query_wire, ("127.0.0.1", runtime.port))
+            response, _address = client.recvfrom(65_535)
+        assert dns.message.from_wire(response).question
+        with socket.create_connection(("127.0.0.1", runtime.port), timeout=2) as client:
+            client.settimeout(2)
+            client.sendall(local_header + struct.pack("!H", len(query_wire)) + query_wire)
+            response_length = struct.unpack("!H", _socket_read_exactly(client, 2))[0]
+            assert dns.message.from_wire(_socket_read_exactly(client, response_length)).question
     finally:
         runtime.stop()
-    assert seen_clients == ["198.51.100.42", "198.51.100.42"]
+    assert seen_clients == ["198.51.100.42", "198.51.100.42", "127.0.0.1", "127.0.0.1"]
 
 
 def _api(base: str, path: str, payload: dict | None = None, method: str | None = None) -> tuple[int, dict]:

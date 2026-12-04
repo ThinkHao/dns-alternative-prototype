@@ -102,7 +102,8 @@ def _run(binary: str) -> None:
                     f'setLocal("127.0.0.1:{port}")',
                     'setACL({"127.0.0.0/8", "::1/128"})',
                     'setProxyProtocolACL({"127.0.0.1/32"})',
-                    f'newServer({{address="127.0.0.1:{backend.port}", useProxyProtocol=true, healthCheckMode="up"}})',
+                    'setVerboseHealthChecks(true)',
+                    f'newServer({{address="127.0.0.1:{backend.port}", useProxyProtocol=true, healthCheckMode="auto", checkInterval=1, checkTimeout=1}})',
                     "",
                 )),
                 encoding="utf-8",
@@ -123,12 +124,18 @@ def _run(binary: str) -> None:
                         break
                     except (OSError, RuntimeError):
                         if time.monotonic() >= deadline:
-                            raise TimeoutError(f"dnsdist PROXY v2 integration timed out:\n{log_path.read_text(encoding='utf-8')}")
+                            raise TimeoutError(f"dnsdist PROXY v2 integration timed out; backend saw {clients}:\n{log_path.read_text(encoding='utf-8')}")
                         time.sleep(0.1)
 
             expected_clients = {("198.51.100.42", "proxy-v2-udp.test."), ("198.51.100.42", "proxy-v2-tcp.test.")}
-            if set(clients) != expected_clients:
+            proxied_clients = {client for client in clients if client[1].startswith("proxy-v2-")}
+            if proxied_clients != expected_clients:
                 raise AssertionError(f"Python backend saw unexpected clients: {clients}")
+            health_deadline = time.monotonic() + 4
+            while not any(client[0] == "127.0.0.1" and client[1] == "a.root-servers.net." for client in clients):
+                if time.monotonic() >= health_deadline:
+                    raise AssertionError(f"dnsdist did not complete a direct loopback health check: {clients}")
+                time.sleep(0.1)
     finally:
         if dnsdist is not None and dnsdist.poll() is None:
             dnsdist.terminate()

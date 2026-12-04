@@ -73,6 +73,8 @@ dns-policy/v1
 - 在坏配置、后端失联、控制面停止及上游不可用时，验证现有有效配置仍工作，并可按版本回退。
 - 以现网忙时峰值和日志保留需求设定性能门槛；产品宣传数据只作参考，不作为验收结果。
 
+PROXY v2 链路已扩展为支持 dnsdist 主动健康检查：DNS 后端仅绑定回环；真实客户端必须通过 PROXY 命令传入地址，来自回环的 PROXY v2 LOCAL 命令作为健康探测处理，并使用回环源 IP。dnsdist 集成验证使用主动 `auto` 健康检查，而不是把后端固定标记为可用。Rocky Linux 9.5、dnsdist 2.1.4 上已隔离验证实际 Python DNS 运行时通过 PROXY v2 UDP/TCP 获取模拟客户端 IP 并按该 IP 答复；随后 172.20.19.113 上主 DNS UDP/TCP 53 查询成功，候选服务仍仅绑定回环 5300。该测试没有切换主 DNS 53 到 dnsdist。
+
 ## 下一阶段
 
 1. 已在本机 dnsdist 2.1.3 + Recursor 5.4.9 完成 loopback-only 配置、查询、健康摘除和恢复验证；GitHub Actions 将持续执行该集成检查。
