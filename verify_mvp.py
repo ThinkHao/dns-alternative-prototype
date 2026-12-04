@@ -112,7 +112,7 @@ def _api(base: str, path: str, payload: dict | None = None, method: str | None =
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(base + path, data=data, headers={"Content-Type": "application/json"} if data else {}, method=method or ("GET" if data is None else "POST"))
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
+        with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
         return error.code, json.loads(error.read().decode("utf-8"))
