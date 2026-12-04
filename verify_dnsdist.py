@@ -310,11 +310,12 @@ def main() -> None:
     transport_groups = [
         {"name": "smoke-default", "servers": [{"address": "127.0.0.1", "port": 5399}], "transport": "udp", "source_address": "127.0.0.1", "is_default": True},
         {"name": "smoke-pool", "servers": [{"address": "127.0.0.1", "port": 5301}], "transport": "udp", "source_address": "127.0.0.1", "is_default": False},
+        {"name": "smoke-ipv6", "servers": [{"address": "::1", "port": 5302}], "transport": "udp", "source_address": "::1", "is_default": False},
         {"name": "smoke-dot", "servers": [{"address": "192.0.2.53", "port": 853}], "transport": "tls", "tls_server_name": "dns.example.test", "source_address": "127.0.0.1", "is_default": False},
         {"name": "smoke-doh", "servers": [{"address": "https://dns.example.test:8443/custom", "port": 8443, "bootstrap_address": "192.0.2.53"}], "transport": "doh", "source_address": "127.0.0.1", "is_default": False},
     ]
     transport_preview = compile_lab_config(_artifact(), transport_groups)
-    if transport_preview["config"].count('source="127.0.0.1"') != len(transport_groups):
+    if transport_preview["config"].count('source="127.0.0.1"') != len(transport_groups) - 1 or transport_preview["config"].count('source="::1"') != 1:
         raise RuntimeError("dnsdist config did not preserve source_address for every backend transport")
     for invalid_source in ("not-an-ip", "2001:db8::1"):
         invalid_groups = [dict(group) for group in transport_groups]
