@@ -1431,7 +1431,7 @@ def main() -> None:
         assert status == 400
         status, page_21 = _api(base, "/api/logs?page=21")
         assert status == 200 and page_21["page"] == 21 and page_21["retained_limit"] == 2000
-        status, excessive_page = _api(base, "/api/logs?page=92233720368547759")
+        status, excessive_page = _api(base, "/api/logs?page=92233720368547760")
         assert status == 400
         saved_log_retention = server.QUERY_LOG_RETENTION_LIMIT
         saved_runtime_log_retention = runtime.query_log_retention_limit
