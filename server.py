@@ -50,6 +50,12 @@ DOT_PORT = int(os.environ.get("DNS_ALT_DOT_PORT", "8853"))
 DOT_CERT_FILE = os.environ.get("DNS_ALT_DOT_CERT_FILE", "")
 DOT_KEY_FILE = os.environ.get("DNS_ALT_DOT_KEY_FILE", "")
 DNS_MAX_MESSAGE_BYTES = 65_535
+try:
+    QUERY_LOG_RETENTION_LIMIT = int(os.environ.get("DNS_ALT_QUERY_LOG_LIMIT", "2000"))
+except ValueError as exc:
+    raise ValueError("DNS_ALT_QUERY_LOG_LIMIT 必须为非负整数；0 表示不自动删除查询日志。") from exc
+if QUERY_LOG_RETENTION_LIMIT < 0:
+    raise ValueError("DNS_ALT_QUERY_LOG_LIMIT 必须为非负整数；0 表示不自动删除查询日志。")
 if PORT < 1 or PORT > 65535:
     raise ValueError("DNS_ALT_API_PORT 必须为 1 至 65535。")
 if DNS_PORT != 53 and not 1024 <= DNS_PORT <= 65535:
@@ -699,28 +705,41 @@ def query_analytics(hours: int) -> dict:
     now = datetime.now().astimezone()
     cutoff = now - timedelta(hours=hours)
     with connect() as db:
-        rows = db.execute("SELECT client_ip,qname,rcode,action,created_at FROM query_logs ORDER BY id DESC LIMIT 2000").fetchall()
-    recent = []
-    for row in rows:
-        try:
-            created_at = datetime.fromisoformat(row["created_at"])
-        except (TypeError, ValueError):
-            continue
-        if created_at.tzinfo is None:
-            created_at = created_at.replace(tzinfo=now.tzinfo)
-        if cutoff <= created_at.astimezone(now.tzinfo) <= now:
-            recent.append(row)
-    domain_counts = Counter(row["qname"] for row in recent)
-    client_counts = Counter(row["client_ip"] for row in recent)
-    response_counts = Counter(row["rcode"] for row in recent)
+        sql = "SELECT client_ip,qname,rcode,action,created_at FROM query_logs ORDER BY id DESC"
+        params: tuple[object, ...] = ()
+        if QUERY_LOG_RETENTION_LIMIT:
+            sql += " LIMIT ?"
+            params = (QUERY_LOG_RETENTION_LIMIT,)
+        cursor = db.execute(sql, params)
+        retained_scanned = 0
+        query_count = 0
+        blocked_count = 0
+        domain_counts: Counter[str] = Counter()
+        client_counts: Counter[str] = Counter()
+        response_counts: Counter[str] = Counter()
+        while rows := cursor.fetchmany(1000):
+            retained_scanned += len(rows)
+            for row in rows:
+                try:
+                    created_at = datetime.fromisoformat(row["created_at"])
+                except (TypeError, ValueError):
+                    continue
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=now.tzinfo)
+                if cutoff <= created_at.astimezone(now.tzinfo) <= now:
+                    query_count += 1
+                    blocked_count += row["action"] in {"策略拦截", "威胁域名拦截", "递归访问控制拒绝"}
+                    domain_counts[row["qname"]] += 1
+                    client_counts[row["client_ip"]] += 1
+                    response_counts[row["rcode"]] += 1
     return {
         "hours": hours,
         "window_start": cutoff.isoformat(timespec="seconds"),
         "window_end": now.isoformat(timespec="seconds"),
-        "retained_limit": 2000,
-        "retained_scanned": len(rows),
-        "query_count": len(recent),
-        "blocked_count": sum(row["action"] in {"策略拦截", "威胁域名拦截", "递归访问控制拒绝"} for row in recent),
+        "retained_limit": QUERY_LOG_RETENTION_LIMIT,
+        "retained_scanned": retained_scanned,
+        "query_count": query_count,
+        "blocked_count": blocked_count,
         "domain_count": len(domain_counts),
         "client_count": len(client_counts),
         "top_domains": [{"name": name, "count": count} for name, count in domain_counts.most_common(8)],
@@ -1623,9 +1642,9 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 page = int(params.get("page", ["1"])[0])
             except ValueError:
-                return self.send_json(400, {"error": "日志页码必须为 1 至 20 的整数。"})
-            if page < 1 or page > 20:
-                return self.send_json(400, {"error": "日志页码必须为 1 至 20 的整数。"})
+                return self.send_json(400, {"error": "日志页码必须为正整数。"})
+            if page < 1:
+                return self.send_json(400, {"error": "日志页码必须为正整数。"})
             if len(query) > 200:
                 return self.send_json(400, {"error": "日志检索词最多 200 个字符。"})
             if RUNTIME:
@@ -1636,11 +1655,13 @@ class Handler(SimpleHTTPRequestHandler):
                 where = " WHERE client_ip LIKE ? OR qname LIKE ? OR qtype LIKE ? OR action LIKE ? OR target LIKE ? OR rcode LIKE ?"
                 values = [f"%{query}%"] * 6
             offset = (page - 1) * 100
+            if offset > 9_223_372_036_854_775_807:
+                return self.send_json(400, {"error": "日志页码超出可查询范围。"})
             with connect() as db:
                 total = db.execute(f"SELECT COUNT(*) FROM query_logs{where}", values).fetchone()[0]
                 rows = db.execute(f"SELECT * FROM query_logs{where} ORDER BY id DESC LIMIT 100 OFFSET ?", (*values, offset)).fetchall()
             logs = [[row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]] for row in rows]
-            return self.send_json(200, {"logs": logs, "total": total, "page": page, "page_size": 100, "retained_limit": 2000})
+            return self.send_json(200, {"logs": logs, "total": total, "page": page, "page_size": 100, "retained_limit": QUERY_LOG_RETENTION_LIMIT})
         if path == "/api/analytics":
             try:
                 params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=4)
@@ -2234,6 +2255,7 @@ def main() -> None:
             dot_cert_file=DOT_CERT_FILE,
             dot_key_file=DOT_KEY_FILE,
             proxy_protocol=DNS_PROXY_PROTOCOL,
+            query_log_retention_limit=QUERY_LOG_RETENTION_LIMIT,
         )
         RUNTIME.start()
     except Exception:

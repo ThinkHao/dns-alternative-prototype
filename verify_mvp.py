@@ -132,6 +132,33 @@ def _verify_tcp_listener_backlog() -> None:
     assert dns_runtime._TCPServer.request_queue_size >= 128
 
 
+def _verify_query_log_retention() -> None:
+    with tempfile.TemporaryDirectory(prefix="dns-log-retention-") as temp_dir:
+        db_path = Path(temp_dir) / "query-logs.sqlite3"
+        db = sqlite3.connect(db_path)
+        try:
+            db.execute("CREATE TABLE query_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, client_ip TEXT, qname TEXT, qtype TEXT, action TEXT, target TEXT, rcode TEXT, latency_ms REAL, created_at TEXT)")
+            db.commit()
+        finally:
+            db.close()
+        runtime = object.__new__(DnsRuntime)
+        runtime.db_path = db_path
+        runtime.query_log_retention_limit = 3
+        runtime._lock = threading.Lock()
+        runtime._query_log_write_errors = 0
+        stamp = server.now_text()
+        batch = [("192.0.2.1", f"retention-{index}.example.test", "A", "测试", "192.0.2.2", "NOERROR", 1.0, stamp) for index in range(5)]
+        runtime._write_log_batch(batch)
+        with runtime._connect() as db:
+            names = [row[0] for row in db.execute("SELECT qname FROM query_logs ORDER BY id")]
+        assert names == ["retention-2.example.test", "retention-3.example.test", "retention-4.example.test"]
+        runtime.query_log_retention_limit = 0
+        runtime._write_log_batch(batch[:2])
+        with runtime._connect() as db:
+            count = db.execute("SELECT COUNT(*) FROM query_logs").fetchone()[0]
+        assert count == 5 and runtime._query_log_write_errors == 0
+
+
 def _verify_proxy_protocol_v2() -> None:
     for protocol in (0x1, 0x2):
         header = _proxy_v2_header("198.51.100.42", "127.0.0.1", protocol)
@@ -390,6 +417,7 @@ def _verify_log_batch_deadline_race() -> None:
 def main() -> None:
     _verify_log_batch_deadline_race()
     _verify_legacy_migration()
+    _verify_query_log_retention()
     server.init_db()
     _verify_tcp_listener_backlog()
     _verify_proxy_protocol_v2()
@@ -1393,7 +1421,7 @@ def main() -> None:
         status, _ = _api(base, "/api/analytics?hours=2")
         assert status == 400
         status, log_page_1 = _api(base, "/api/logs?page=1")
-        assert status == 200 and log_page_1["page_size"] == 100 and len(log_page_1["logs"]) == 100
+        assert status == 200 and log_page_1["page_size"] == 100 and log_page_1["retained_limit"] == 2000 and len(log_page_1["logs"]) == 100
         assert log_page_1["logs"][0][2] == "page-test-204.example.test"
         status, log_page_2 = _api(base, "/api/logs?page=2")
         assert status == 200 and len(log_page_2["logs"]) == 100 and log_page_2["total"] == log_page_1["total"]
@@ -1401,6 +1429,25 @@ def main() -> None:
         assert status == 200 and log_match["total"] == 1 and log_match["logs"][0][2] == "page-test-204.example.test"
         status, invalid_log_page = _api(base, "/api/logs?page=0")
         assert status == 400
+        status, page_21 = _api(base, "/api/logs?page=21")
+        assert status == 200 and page_21["page"] == 21 and page_21["retained_limit"] == 2000
+        status, excessive_page = _api(base, "/api/logs?page=92233720368547759")
+        assert status == 400
+        saved_log_retention = server.QUERY_LOG_RETENTION_LIMIT
+        saved_runtime_log_retention = runtime.query_log_retention_limit
+        try:
+            server.QUERY_LOG_RETENTION_LIMIT = 0
+            runtime.query_log_retention_limit = 0
+            status, unlimited_page = _api(base, "/api/logs?page=21")
+            assert status == 200 and unlimited_page["retained_limit"] == 0
+            status, unlimited_analytics = _api(base, "/api/analytics?hours=24")
+            with server.connect() as db:
+                actual_log_count = db.execute("SELECT COUNT(*) FROM query_logs").fetchone()[0]
+            assert status == 200 and unlimited_analytics["retained_limit"] == 0
+            assert unlimited_analytics["retained_scanned"] == actual_log_count
+        finally:
+            server.QUERY_LOG_RETENTION_LIMIT = saved_log_retention
+            runtime.query_log_retention_limit = saved_runtime_log_retention
 
         with urllib.request.urlopen(base + "/metrics", timeout=3) as response:
             metrics = response.read().decode("utf-8")
@@ -1529,6 +1576,7 @@ def main() -> None:
             "policy_schedule_backup_restore": True,
             "policy_expiry_runtime_preview_apply_edit_and_backup_restore": True,
             "query_log_search_pagination": True,
+            "query_log_configurable_retention_and_unlimited_mode": True,
             "query_analytics_windows_top_domains_clients_and_response_codes": True,
             "parallel_dns_queries_write_logs_without_lock_errors": True,
             "asynchronous_query_logs_flush_before_state_read": True,

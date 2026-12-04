@@ -198,12 +198,15 @@ class _TCPHandler(socketserver.StreamRequestHandler):
 
 
 class DnsRuntime:
-    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5, recursion_allow_cidrs: tuple[str, ...] = DEFAULT_RECURSION_ALLOW_CIDRS, dot_host: str | None = None, dot_port: int = 8853, dot_cert_file: str = "", dot_key_file: str = "", proxy_protocol: bool = False):
+    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5, recursion_allow_cidrs: tuple[str, ...] = DEFAULT_RECURSION_ALLOW_CIDRS, dot_host: str | None = None, dot_port: int = 8853, dot_cert_file: str = "", dot_key_file: str = "", proxy_protocol: bool = False, query_log_retention_limit: int = 2000):
         self.db_path = Path(db_path)
         self.host = host
         self.port = port
         self.timeout = timeout
         self.proxy_protocol = proxy_protocol
+        if query_log_retention_limit < 0:
+            raise ValueError("查询日志留存上限必须为非负整数。")
+        self.query_log_retention_limit = query_log_retention_limit
         if proxy_protocol:
             try:
                 proxy_backend_address = ipaddress.ip_address(host)
@@ -1138,7 +1141,12 @@ class DnsRuntime:
                     "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES(?,?,?,?,?,?,?,?)",
                     batch,
                 )
-                db.execute("DELETE FROM query_logs WHERE id NOT IN (SELECT id FROM query_logs ORDER BY id DESC LIMIT 2000)")
+                if self.query_log_retention_limit:
+                    db.execute(
+                        "DELETE FROM query_logs WHERE id NOT IN "
+                        "(SELECT id FROM query_logs ORDER BY id DESC LIMIT ?)",
+                        (self.query_log_retention_limit,),
+                    )
         except Exception as exc:
             with self._lock:
                 self._query_log_write_errors += len(batch)

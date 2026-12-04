@@ -13,7 +13,7 @@
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。DoT/DoH 组可选择信任加密上游的 DNSSEC AD 验证标记：本机发送 AD 请求信号，并且只在客户端请求 AD/DO、未设置 CD 时回传上游 AD；明文上游的 AD 始终清除。该选项信任上游验证，不代表本机执行完整 DNSSEC 验签，遵循 [RFC 3655](https://www.rfc-editor.org/rfc/rfc3655.html) 和 [RFC 6840](https://www.rfc-editor.org/rfc/rfc6840.html) 的 AD 位信任与请求语义。
 - 保存上游组前可从控制台并行测试每个端点，以 `example.com. A` 检查 DNS 响应、RCODE 与延迟；测试不会保存配置。DoH/DoT 测试沿用实际转发时的证书校验，查询结果只反映该测试时刻和探测域名。
 - 客户端可通过 `/dns-query` 使用 DNS-over-HTTPS，支持 RFC 8484 GET/POST；HTTPS 由同机反向代理终止，转发客户端地址后仍按递归 CIDR 策略检查。
-- DNS 使用 UDP/TCP，DNS/TCP 持久连接可连续处理多个查询；可选启用客户端 DNS-over-TLS（TLS 1.2 或更新版本，符合 [RFC 7858](https://www.rfc-editor.org/rfc/rfc7858.html) 与 [RFC 8310](https://www.rfc-editor.org/rfc/rfc8310.html) 的基础传输要求），由部署方提供证书和私钥，未配置时不启动 DoT 监听。DNS/TCP 与 DoT 均支持持久连接和多个连续查询；查询日志由后台批量写入，日志与统计读取会等待积压队列写完，保留最近 2000 条并按 100 条分页。进程异常退出时尚未落盘的查询日志可能丢失，不影响已保存的 DNS 配置。查询分析支持 1/6/24 小时时间窗、热门域名与客户端、响应码和拦截数；统计只基于当前最多 2000 条留存日志。
+- DNS 使用 UDP/TCP，DNS/TCP 持久连接可连续处理多个查询；可选启用客户端 DNS-over-TLS（TLS 1.2 或更新版本，符合 [RFC 7858](https://www.rfc-editor.org/rfc/rfc7858.html) 与 [RFC 8310](https://www.rfc-editor.org/rfc/rfc8310.html) 的基础传输要求），由部署方提供证书和私钥，未配置时不启动 DoT 监听。DNS/TCP 与 DoT 均支持持久连接和多个连续查询；查询日志由后台批量写入，日志与统计读取会等待积压队列写完，默认保留最近 2000 条并按 100 条分页。`DNS_ALT_QUERY_LOG_LIMIT=0` 可关闭自动清理并保留完整历史；无上限会持续占用数据盘，需由部署方监控磁盘并制定备份/清理策略。进程异常退出时尚未落盘的查询日志可能丢失，不影响已保存的 DNS 配置。查询分析支持 1/6/24 小时时间窗、热门域名与客户端、响应码和拦截数，并扫描配置留存上限内的记录。
 - 上游转发缓存正、负响应：正答遵守响应 RR TTL，NXDOMAIN/NODATA 负答按 SOA TTL 与 SOA.MINIMUM 的较小值过期；负答必须包含 SOA，且不缓存 SERVFAIL 或无 SOA 依据的负答。容量最多 4096 条，缓存位于单进程内，重启后清空。
 - 运行总览显示当前上游缓存条目，管理员可手动清空缓存；操作仅影响内存缓存并记入审计，不清零累计命中/未命中计数。
 - 递归转发按客户端 CIDR 白名单控制；默认允许回环、RFC1918 私网和 IPv6 ULA，其他来源收到 REFUSED。此限制只作用于递归上游，已配置的权威区域仍可公开应答；可通过 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄为实际客户端网段。
@@ -225,15 +225,15 @@ python3 -m venv .venv
 sh ./run.sh
 ```
 
-控制台为 `http://127.0.0.1:8765`，DNS 默认监听 `127.0.0.1:15300` 的 UDP/TCP。原生运行的 SQLite 默认保存在仓库父目录下的 `work/dns-alternative-prototype.sqlite3`。可用 `DNS_ALT_API_PORT`、`DNS_ALT_DNS_HOST`、`DNS_ALT_DNS_PORT`、`DNS_ALT_DB_PATH` 和 `DNS_ALT_RECURSION_ALLOW_CIDRS` 配置。`DNS_ALT_DNS_PROXY_PROTOCOL=true` 可启用 dnsdist 后端 PROXY v2 接收；启用时 DNS 运行时只允许绑定 `127.0.0.1` 或 `::1`。客户端查询必须携带有效 PROXY v2 PROXY 头；来自回环来源的 PROXY v2 LOCAL 头仅用于健康检查，源 IP 记为回环地址。原生运行可配置端口 53，但操作系统必须允许当前进程绑定低端口；默认仍使用高位端口。
+控制台为 `http://127.0.0.1:8765`，DNS 默认监听 `127.0.0.1:15300` 的 UDP/TCP。原生运行的 SQLite 默认保存在仓库父目录下的 `work/dns-alternative-prototype.sqlite3`。可用 `DNS_ALT_API_PORT`、`DNS_ALT_DNS_HOST`、`DNS_ALT_DNS_PORT`、`DNS_ALT_DB_PATH`、`DNS_ALT_RECURSION_ALLOW_CIDRS` 和 `DNS_ALT_QUERY_LOG_LIMIT` 配置。日志上限默认 2000；设为 `0` 表示不自动清理。`DNS_ALT_DNS_PROXY_PROTOCOL=true` 可启用 dnsdist 后端 PROXY v2 接收；启用时 DNS 运行时只允许绑定 `127.0.0.1` 或 `::1`。客户端查询必须携带有效 PROXY v2 PROXY 头；来自回环来源的 PROXY v2 LOCAL 头仅用于健康检查，源 IP 记为回环地址。原生运行可配置端口 53，但操作系统必须允许当前进程绑定低端口；默认仍使用高位端口。
 
 ## 配置接口
 
 管理 API 只接受本机 Host：
 
 - `GET /api/state`：策略、上游、日志、审计和最近快照。
-- `GET /api/logs?q=example.com&page=1`：检索最近保留的 2000 条 DNS 查询日志，按 100 条分页。
-- `GET /api/analytics?hours=1|6|24`：按所选时间窗汇总最近 2000 条留存日志中的查询量、热门域名/客户端、响应码及拦截数。
+- `GET /api/logs?q=example.com&page=1`：检索留存的 DNS 查询日志，按 100 条分页；`retained_limit` 返回配置上限，`0` 表示无上限。
+- `GET /api/analytics?hours=1|6|24`：按所选时间窗汇总留存日志中的查询量、热门域名/客户端、响应码及拦截数；无上限模式会扫描全部日志。
 - `GET /api/health`：API 与 DNS 运行时状态；DNS 未启动时返回 HTTP 503。
 - `POST /api/cache/clear`：清空本机 DNS 运行时的上游响应缓存并写入审计事件；累计命中/未命中计数保留。
 - `GET /metrics`：Prometheus 0.0.4 文本格式的低基数运行指标。
