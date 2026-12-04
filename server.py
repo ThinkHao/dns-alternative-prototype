@@ -2398,8 +2398,8 @@ def main() -> None:
         server.server_close()
         raise
     signal.signal(signal.SIGTERM, _handle_sigterm)
-    print(f"域衡 DNS MVP 控制台：http://127.0.0.1:{PORT}")
-    print(f"DNS 查询入口：{dns_endpoint()}（UDP/TCP）")
+    print(f"DNS Alternative console: http://127.0.0.1:{PORT}")
+    print(f"DNS query endpoint: {dns_endpoint()} (UDP/TCP)")
     if RUNTIME.dot_server:
         print(f"DNS-over-TLS 查询入口：{RUNTIME.info()['dot_endpoint']}")
     try:

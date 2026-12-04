@@ -357,6 +357,7 @@ python deploy/cluster/sync_nodes.py --config deploy/cluster/config-export.json -
 python -m pip install -r requirements.txt
 python verify_mvp.py
 python verify_cluster_sync.py
+python verify_cluster_sync.py --live
 ```
 
 dnsdist/PowerDNS Recursor 引擎隔离验证由 `verify_dnsdist.py --recursor pdns_recursor` 执行。GitHub Actions 的 `platform-ci.yml` 在 Windows/macOS/Linux 的 Python 3.11 和 3.13 矩阵运行端到端检查，并构建 Compose 镜像；Linux 会分别验证宿主机映射到 53 的 UDP/TCP 查询，以及非 root 容器通过 `NET_BIND_SERVICE` 在 host 网络直接绑定 53。dnsdist/Recursor job 验证实际查询及后端故障恢复。

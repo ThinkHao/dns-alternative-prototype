@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import argparse
 import json
 import os
 import socket
@@ -344,12 +345,17 @@ def verify_live_nodes_end_to_end() -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", help="also sync between two isolated local DNS Alternative processes")
+    args = parser.parse_args()
     verify_node_manifest_safety()
     verify_preflight_and_version_gate()
     verify_apply_and_rollback()
     verify_http_cookie_and_origin()
-    verify_live_nodes_end_to_end()
-    print("cluster config sync manifest, session/origin, preflight, rollback, and live-node sync: PASS")
+    if args.live:
+        verify_live_nodes_end_to_end()
+    suffix = ", live-node sync" if args.live else ""
+    print(f"cluster config sync manifest, session/origin, preflight, and rollback{suffix}: PASS")
 
 
 if __name__ == "__main__":
