@@ -44,6 +44,7 @@ PORT = int(os.environ.get("DNS_ALT_API_PORT", "8765"))
 API_HOST = os.environ.get("DNS_ALT_API_HOST", "127.0.0.1")
 DNS_HOST = os.environ.get("DNS_ALT_DNS_HOST", "127.0.0.1")
 DNS_PORT = int(os.environ.get("DNS_ALT_DNS_PORT", "15300"))
+DNS_PROXY_PROTOCOL = os.environ.get("DNS_ALT_DNS_PROXY_PROTOCOL", "").strip().lower() in {"1", "true", "yes", "on"}
 DOT_HOST = os.environ.get("DNS_ALT_DOT_HOST", DNS_HOST)
 DOT_PORT = int(os.environ.get("DNS_ALT_DOT_PORT", "8853"))
 DOT_CERT_FILE = os.environ.get("DNS_ALT_DOT_CERT_FILE", "")
@@ -53,6 +54,13 @@ if PORT < 1 or PORT > 65535:
     raise ValueError("DNS_ALT_API_PORT 必须为 1 至 65535。")
 if DNS_PORT != 53 and not 1024 <= DNS_PORT <= 65535:
     raise ValueError("DNS_ALT_DNS_PORT 必须为标准端口 53 或 1024 至 65535。绑定 53 需要操作系统授予低端口权限。")
+if DNS_PROXY_PROTOCOL:
+    try:
+        proxy_backend_address = ipaddress.ip_address(DNS_HOST)
+    except ValueError as exc:
+        raise ValueError("启用 DNS_ALT_DNS_PROXY_PROTOCOL 时 DNS_ALT_DNS_HOST 必须是回环 IP。") from exc
+    if not proxy_backend_address.is_loopback:
+        raise ValueError("启用 DNS_ALT_DNS_PROXY_PROTOCOL 时 DNS_ALT_DNS_HOST 必须是回环 IP。")
 if DOT_PORT < 1024 or DOT_PORT > 65535:
     raise ValueError("DNS_ALT_DOT_PORT 必须为 1024 至 65535 的高位端口。")
 if bool(DOT_CERT_FILE) != bool(DOT_KEY_FILE):
@@ -2222,6 +2230,7 @@ def main() -> None:
             dot_port=DOT_PORT,
             dot_cert_file=DOT_CERT_FILE,
             dot_key_file=DOT_KEY_FILE,
+            proxy_protocol=DNS_PROXY_PROTOCOL,
         )
         RUNTIME.start()
     except Exception:

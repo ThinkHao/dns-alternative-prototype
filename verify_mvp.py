@@ -41,7 +41,7 @@ import dns.tsigkeyring
 
 import dns_runtime
 import server
-from dns_runtime import DnsRuntime
+from dns_runtime import DnsRuntime, parse_proxy_v2_header
 
 
 class _MockUDPHandler(socketserver.BaseRequestHandler):
@@ -106,6 +106,66 @@ def _mock_response(wire: bytes) -> bytes:
         elif question.rdtype == dns.rdatatype.AAAA:
             response.answer.append(dns.rrset.from_text(question.name, 30, "IN", "AAAA", "2001:db8::8"))
     return response.to_wire()
+
+
+def _proxy_v2_header(source_ip: str, destination_ip: str, protocol: int) -> bytes:
+    source = ipaddress.ip_address(source_ip)
+    destination = ipaddress.ip_address(destination_ip)
+    assert source.version == destination.version
+    family = 0x1 if source.version == 4 else 0x2
+    port_address = struct.pack("!HH", 53000, 5300)
+    address_block = source.packed + destination.packed + port_address
+    return dns_runtime.PROXY_V2_SIGNATURE + b"\x21" + bytes([(family << 4) | protocol]) + struct.pack("!H", len(address_block)) + address_block
+
+
+def _socket_read_exactly(sock: socket.socket, length: int) -> bytes:
+    result = bytearray()
+    while len(result) < length:
+        chunk = sock.recv(length - len(result))
+        if not chunk:
+            raise AssertionError("TCP query ended before the DNS response was complete")
+        result.extend(chunk)
+    return bytes(result)
+
+
+def _verify_proxy_protocol_v2() -> None:
+    for protocol in (0x1, 0x2):
+        header = _proxy_v2_header("198.51.100.42", "127.0.0.1", protocol)
+        assert parse_proxy_v2_header(header + b"dns-payload", protocol) == ("198.51.100.42", b"dns-payload")
+        v6_header = _proxy_v2_header("2001:db8::42", "::1", protocol)
+        assert parse_proxy_v2_header(v6_header + b"dns-payload", protocol) == ("2001:db8::42", b"dns-payload")
+    for invalid, protocol in ((b"not-a-proxy-header", 0x2), (_proxy_v2_header("198.51.100.42", "127.0.0.1", 0x1), 0x2)):
+        try:
+            parse_proxy_v2_header(invalid, protocol)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("malformed or mismatched PROXY v2 header was accepted")
+
+    runtime = DnsRuntime(server.DB_PATH, host="127.0.0.1", port=0, proxy_protocol=True)
+    seen_clients: list[str] = []
+
+    def capture_client(wire: bytes, client_ip: str) -> bytes:
+        seen_clients.append(client_ip)
+        return dns.message.make_response(dns.message.from_wire(wire)).to_wire()
+
+    runtime.answer = capture_client
+    runtime.start()
+    try:
+        query_wire = dns.message.make_query("proxy-v2.example.test", "A").to_wire()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(2)
+            client.sendto(_proxy_v2_header("198.51.100.42", "127.0.0.1", 0x2) + query_wire, ("127.0.0.1", runtime.port))
+            response, _address = client.recvfrom(65_535)
+        assert dns.message.from_wire(response).question
+        with socket.create_connection(("127.0.0.1", runtime.port), timeout=2) as client:
+            client.settimeout(2)
+            client.sendall(_proxy_v2_header("198.51.100.42", "127.0.0.1", 0x1) + struct.pack("!H", len(query_wire)) + query_wire)
+            response_length = struct.unpack("!H", _socket_read_exactly(client, 2))[0]
+            assert dns.message.from_wire(_socket_read_exactly(client, response_length)).question
+    finally:
+        runtime.stop()
+    assert seen_clients == ["198.51.100.42", "198.51.100.42"]
 
 
 def _api(base: str, path: str, payload: dict | None = None, method: str | None = None) -> tuple[int, dict]:
@@ -305,6 +365,13 @@ def main() -> None:
     _verify_log_batch_deadline_race()
     _verify_legacy_migration()
     server.init_db()
+    _verify_proxy_protocol_v2()
+    try:
+        DnsRuntime(server.DB_PATH, host="0.0.0.0", port=0, proxy_protocol=True)
+    except ValueError as error:
+        assert "回环 IP" in str(error)
+    else:
+        raise AssertionError("PROXY protocol backends must not bind a public address")
     with server.connect() as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     console_html = (APP_DIR / "index.html").read_text(encoding="utf-8")
@@ -1444,6 +1511,7 @@ def main() -> None:
             "referenced_group_delete_blocked": True,
             "query_logs": len(logs),
             "dnsdist_preview": preview["dnsdist_lab_preview"]["complete_config"],
+            "proxy_protocol_v2_ipv4_ipv6_udp_tcp_and_loopback_guard": True,
         }, ensure_ascii=False))
     finally:
         http.shutdown()

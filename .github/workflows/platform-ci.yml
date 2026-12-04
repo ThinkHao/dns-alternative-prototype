@@ -170,3 +170,6 @@ jobs:
 
       - name: Verify dnsdist candidate apply and automatic rollback
         run: python verify_dnsdist_deploy.py --dnsdist dnsdist
+
+      - name: Verify dnsdist PROXY v2 client address preservation
+        run: python verify_dnsdist_proxy.py --dnsdist dnsdist

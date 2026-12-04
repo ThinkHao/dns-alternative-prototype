@@ -225,7 +225,7 @@ python3 -m venv .venv
 sh ./run.sh
 ```
 
-控制台为 `http://127.0.0.1:8765`，DNS 默认监听 `127.0.0.1:15300` 的 UDP/TCP。原生运行的 SQLite 默认保存在仓库父目录下的 `work/dns-alternative-prototype.sqlite3`。可用 `DNS_ALT_API_PORT`、`DNS_ALT_DNS_HOST`、`DNS_ALT_DNS_PORT`、`DNS_ALT_DB_PATH` 和 `DNS_ALT_RECURSION_ALLOW_CIDRS` 配置。原生运行可配置端口 53，但操作系统必须允许当前进程绑定低端口；默认仍使用高位端口。
+控制台为 `http://127.0.0.1:8765`，DNS 默认监听 `127.0.0.1:15300` 的 UDP/TCP。原生运行的 SQLite 默认保存在仓库父目录下的 `work/dns-alternative-prototype.sqlite3`。可用 `DNS_ALT_API_PORT`、`DNS_ALT_DNS_HOST`、`DNS_ALT_DNS_PORT`、`DNS_ALT_DB_PATH` 和 `DNS_ALT_RECURSION_ALLOW_CIDRS` 配置。`DNS_ALT_DNS_PROXY_PROTOCOL=true` 可启用 dnsdist 后端 PROXY v2 接收；启用时 DNS 运行时只允许绑定 `127.0.0.1` 或 `::1`，并且只能让受信任的本机 dnsdist 连接该端口。原生运行可配置端口 53，但操作系统必须允许当前进程绑定低端口；默认仍使用高位端口。
 
 ## 配置接口
 

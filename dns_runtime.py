@@ -47,9 +47,30 @@ DEFAULT_RECURSION_ALLOW_CIDRS = (
 DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
 UPSTREAM_QUERY_ERRORS = (dns.exception.DNSException, OSError, ValueError)
+PROXY_V2_SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"
 _HTTPX2 = getattr(dns.query, "httpx2", None)
 if _HTTPX2:
     UPSTREAM_QUERY_ERRORS += (_HTTPX2.RequestError,)
+
+
+def parse_proxy_v2_header(payload: bytes, expected_protocol: int) -> tuple[str, bytes]:
+    if len(payload) < 16 or payload[:12] != PROXY_V2_SIGNATURE:
+        raise ValueError("缺少有效的 PROXY v2 头。")
+    if payload[12] != 0x21:
+        raise ValueError("仅接受 PROXY v2 命令。")
+    family_protocol = payload[13]
+    if family_protocol & 0x0F != expected_protocol:
+        raise ValueError("PROXY v2 传输类型与 DNS 连接不匹配。")
+    family = family_protocol >> 4
+    address_length = {0x1: 12, 0x2: 36}.get(family)
+    if address_length is None:
+        raise ValueError("仅支持 IPv4 或 IPv6 的 PROXY v2 地址。")
+    header_length = struct.unpack("!H", payload[14:16])[0]
+    if header_length < address_length or header_length > 4096 or len(payload) < 16 + header_length:
+        raise ValueError("PROXY v2 头长度无效。")
+    source_length = 4 if family == 0x1 else 16
+    source_ip = str(ipaddress.ip_address(payload[16:16 + source_length]))
+    return source_ip, payload[16 + header_length:]
 
 
 def now_text() -> str:
@@ -98,7 +119,13 @@ class _TLSServer(_TCPServer):
 class _UDPHandler(socketserver.BaseRequestHandler):
     def handle(self):
         wire, sock = self.request
-        response = self.server.runtime.answer(wire, self.client_address[0])
+        client_ip = self.client_address[0]
+        if getattr(self.server, "proxy_protocol", False):
+            try:
+                client_ip, wire = parse_proxy_v2_header(wire, 0x2)
+            except ValueError:
+                return
+        response = self.server.runtime.answer(wire, client_ip)
         if response:
             sock.sendto(response, self.client_address)
 
@@ -111,6 +138,23 @@ class _TCPHandler(socketserver.StreamRequestHandler):
         super().setup()
 
     def handle(self):
+        client_ip = self.client_address[0]
+        if getattr(self.server, "proxy_protocol", False):
+            fixed_header = self._read_exactly(16)
+            if fixed_header is None or fixed_header[:12] != PROXY_V2_SIGNATURE or fixed_header[12] != 0x21:
+                return
+            header_length = struct.unpack("!H", fixed_header[14:16])[0]
+            if header_length > 4096:
+                return
+            address_and_tlvs = self._read_exactly(header_length)
+            if address_and_tlvs is None:
+                return
+            try:
+                client_ip, payload = parse_proxy_v2_header(fixed_header + address_and_tlvs, 0x1)
+            except ValueError:
+                return
+            if payload:
+                return
         while True:
             prefix = self._read_exactly(2)
             if prefix is None:
@@ -121,9 +165,9 @@ class _TCPHandler(socketserver.StreamRequestHandler):
             wire = self._read_exactly(length)
             if wire is None:
                 return
-            responses = self.server.runtime.authoritative_transfer(wire, self.client_address[0])
+            responses = self.server.runtime.authoritative_transfer(wire, client_ip)
             if responses is None:
-                response = self.server.runtime.answer(wire, self.client_address[0])
+                response = self.server.runtime.answer(wire, client_ip)
                 responses = [response] if response else []
             for response in responses:
                 self.wfile.write(struct.pack("!H", len(response)) + response)
@@ -143,11 +187,19 @@ class _TCPHandler(socketserver.StreamRequestHandler):
 
 
 class DnsRuntime:
-    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5, recursion_allow_cidrs: tuple[str, ...] = DEFAULT_RECURSION_ALLOW_CIDRS, dot_host: str | None = None, dot_port: int = 8853, dot_cert_file: str = "", dot_key_file: str = ""):
+    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5, recursion_allow_cidrs: tuple[str, ...] = DEFAULT_RECURSION_ALLOW_CIDRS, dot_host: str | None = None, dot_port: int = 8853, dot_cert_file: str = "", dot_key_file: str = "", proxy_protocol: bool = False):
         self.db_path = Path(db_path)
         self.host = host
         self.port = port
         self.timeout = timeout
+        self.proxy_protocol = proxy_protocol
+        if proxy_protocol:
+            try:
+                proxy_backend_address = ipaddress.ip_address(host)
+            except ValueError as exc:
+                raise ValueError("启用 PROXY 协议时 DNS 后端必须绑定回环 IP。") from exc
+            if not proxy_backend_address.is_loopback:
+                raise ValueError("启用 PROXY 协议时 DNS 后端必须绑定回环 IP。")
         try:
             self.recursion_allow_networks = tuple(ipaddress.ip_network(value.strip(), strict=False) for value in recursion_allow_cidrs if value.strip())
         except ValueError as exc:
@@ -188,6 +240,8 @@ class DnsRuntime:
             raise last_error or OSError("Unable to reserve a shared DNS UDP/TCP port.")
         self.udp_server.runtime = self
         self.tcp_server.runtime = self
+        self.udp_server.proxy_protocol = proxy_protocol
+        self.tcp_server.proxy_protocol = proxy_protocol
         if tls_context:
             try:
                 self.dot_server = _TLSServer((self.dot_host, dot_port), _TCPHandler, tls_context)
@@ -261,6 +315,7 @@ class DnsRuntime:
             "host": self.host,
             "port": self.port,
             "endpoint": f"{display_host}:{self.port}",
+            "proxy_protocol": self.proxy_protocol,
             "transports": ["udp", "tcp"] + (["dot"] if self.dot_server else []),
             "query_count": self._query_count,
         }
