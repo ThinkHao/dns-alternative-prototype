@@ -145,6 +145,22 @@ jobs:
       - name: Inspect published multi-platform manifest
         run: docker buildx imagetools inspect "$CANDIDATE_IMAGE"
 
+      - name: Export amd64 image for offline deployment
+        run: |
+          docker pull --platform linux/amd64 "$CANDIDATE_IMAGE"
+          docker save --output dns-alternative-candidate-amd64.tar "$CANDIDATE_IMAGE"
+          sha256sum dns-alternative-candidate-amd64.tar > dns-alternative-candidate-amd64.tar.sha256
+
+      - name: Upload offline deployment artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dns-alternative-candidate-amd64
+          path: |
+            dns-alternative-candidate-amd64.tar
+            dns-alternative-candidate-amd64.tar.sha256
+          compression-level: 0
+          retention-days: 14
+
   published_image_smoke:
     name: Verify published candidate on direct host port 53
     needs: build_publish

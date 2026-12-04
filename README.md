@@ -279,7 +279,7 @@ python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol both --queries 1
 
 脚本逐协议输出 JSON，包括成功数、RCODE、QPS、P50/P95/P99 和最大延迟。压测会产生实际 DNS 查询并写入查询日志，应先对测试实例运行。
 
-当前正式版为 [v0.8.0](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v0.8.0)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v0.8.0` 已通过发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest。arm64 当前完成构建验证，尚无 arm64 设备的运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
+当前正式版为 [v0.8.0](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v0.8.0)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v0.8.0` 已通过发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 离线镜像包及 SHA256 文件，供无法直连 GHCR 的主机经可信通道导入。arm64 当前完成构建验证，尚无 arm64 设备的运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
 ## 产品参考
 
