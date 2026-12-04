@@ -1,6 +1,6 @@
 # 域衡 DNS 替代品
 
-当前正式版本：**v0.7.1**。这是一个可独立部署的单机 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、配置备份恢复和容器发布工件。
+当前正式版本：**v0.8.0**。这是一个可独立部署的单机 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复和容器发布工件。
 
 ## 功能范围
 
@@ -26,7 +26,7 @@
 - 策略支持新增、编辑、启停、删除和待发布策略校验后应用到本机 DNS。
 - 策略/上游组变更前自动保存配置快照，可回滚；控制台可导入/导出 JSON 配置备份。
 - 默认空配置启动，不预置示例 A 记录或公共 DNS 上游。
-- API/控制台仅绑定宿主机回环地址；DNS 也默认只监听本机高位端口。
+- API/控制台默认仅绑定宿主机回环地址；DNS 默认监听本机高位端口。Linux host-network 部署可在授予低端口能力后让应用直接监听 UDP/TCP 53；Compose/桥接部署继续由宿主机将 53 映射到容器高位端口。
 - GitHub Actions 覆盖 Windows、macOS、Linux 和 dnsdist/Recursor 集成验证；版本 tag 构建 amd64/arm64 GHCR 镜像并创建 GitHub Release。
 
 本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口、可选 DoT 客户端入口、周计划时间策略和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。策略时间使用运行主机的本地时区，只在 Python DNS 运行时生效；dnsdist 预览片段不携带该调度能力。策略中的“出口线路”目前只是元数据，实际 DNS 目标由上游组决定；未实现网卡绑定或操作系统策略路由。DNSSEC 目前仅可选择信任经 TLS 证书验证的 DoT/DoH 上游 AD 标记；不支持本机完整递归验证或权威区域签名。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页明确显示未实现，不作为运行状态依据。
@@ -48,7 +48,7 @@ cp .env.example .env
 编辑 `.env`，至少设置发布版本。要作为局域网 DNS 使用时，再设置 DNS 监听地址和宿主机端口：
 
 ```dotenv
-DNS_ALT_VERSION=v0.7.1
+DNS_ALT_VERSION=v0.8.0
 DNS_ALT_API_PORT=8765
 DNS_ALT_DNS_HOST=0.0.0.0
 DNS_ALT_BIND_ADDRESS=0.0.0.0
@@ -105,7 +105,7 @@ SQLite 位于持久卷 `dns-data`。`docker compose down` 不会删除数据；�
 升级时先在控制台导出配置备份，再指定新版本并拉取：
 
 ```sh
-# 修改 .env 中 DNS_ALT_VERSION，例如改为 v0.7.1
+# 修改 .env 中 DNS_ALT_VERSION，例如改为 v0.8.0
 docker compose --env-file .env -f compose.release.yml pull
 docker compose --env-file .env -f compose.release.yml up -d
 ```
@@ -141,7 +141,7 @@ dig @127.0.0.1 -p 15300 example.com
 升级前先导出配置备份，再把 Quadlet 文件中的 `Image=` 改为目标版本，拉取镜像并重启服务。回退时改回旧版本 tag 并重启；数据目录保持不变：
 
 ```sh
-sudo podman pull ghcr.io/thinkhao/dns-alternative-prototype:v0.7.1
+sudo podman pull ghcr.io/thinkhao/dns-alternative-prototype:v0.8.0
 sudo systemctl daemon-reload
 sudo systemctl restart dns-alternative.service
 ```
@@ -244,7 +244,7 @@ python verify_mvp.py
 
 dnsdist/PowerDNS Recursor 引擎隔离验证由 `verify_dnsdist.py --recursor pdns_recursor` 执行。GitHub Actions 的 `platform-ci.yml` 在 Windows/macOS/Linux 的 Python 3.11 和 3.13 矩阵运行端到端检查，并构建 Compose 镜像；Linux 会分别验证宿主机映射到 53 的 UDP/TCP 查询，以及非 root 容器通过 `NET_BIND_SERVICE` 在 host 网络直接绑定 53。dnsdist/Recursor job 验证实际查询及后端故障恢复。
 
-当前正式版为 [v0.7.1](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v0.7.1)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v0.7.1` 已通过发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
+当前正式版为 [v0.8.0](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v0.8.0)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v0.8.0` 已通过发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
 ## 产品参考
 
