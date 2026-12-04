@@ -51,8 +51,8 @@ DOT_KEY_FILE = os.environ.get("DNS_ALT_DOT_KEY_FILE", "")
 DNS_MAX_MESSAGE_BYTES = 65_535
 if PORT < 1 or PORT > 65535:
     raise ValueError("DNS_ALT_API_PORT 必须为 1 至 65535。")
-if DNS_PORT < 1024 or DNS_PORT > 65535:
-    raise ValueError("DNS_ALT_DNS_PORT 必须为 1024 至 65535 的高位端口。")
+if DNS_PORT != 53 and not 1024 <= DNS_PORT <= 65535:
+    raise ValueError("DNS_ALT_DNS_PORT 必须为标准端口 53 或 1024 至 65535。绑定 53 需要操作系统授予低端口权限。")
 if DOT_PORT < 1024 or DOT_PORT > 65535:
     raise ValueError("DNS_ALT_DOT_PORT 必须为 1024 至 65535 的高位端口。")
 if bool(DOT_CERT_FILE) != bool(DOT_KEY_FILE):

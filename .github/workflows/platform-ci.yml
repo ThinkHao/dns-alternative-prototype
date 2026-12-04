@@ -91,61 +91,35 @@ jobs:
         run: docker compose up -d
 
       - name: Verify UDP and TCP DNS on host port 53
+        run: python verify_container_port53.py
+
+      - name: Capture built image for direct bind check
         run: |
-          python - <<'PY'
-          import json
-          import time
-          import urllib.request
-
-          import dns.message
-          import dns.query
-          import dns.rcode
-
-          base = "http://127.0.0.1:8765"
-          deadline = time.monotonic() + 45
-          while True:
-              try:
-                  with urllib.request.urlopen(f"{base}/api/health", timeout=2) as response:
-                      if response.status == 200:
-                          break
-              except Exception:
-                  if time.monotonic() >= deadline:
-                      raise
-                  time.sleep(1)
-
-          def post(path, payload):
-              request = urllib.request.Request(
-                  f"{base}{path}",
-                  data=json.dumps(payload).encode(),
-                  headers={"Content-Type": "application/json"},
-                  method="POST",
-              )
-              with urllib.request.urlopen(request, timeout=5) as response:
-                  return json.load(response)
-
-          created = post("/api/policies", {
-              "name": "CI host port 53",
-              "domain": "port53.example.test",
-              "network": "0.0.0.0/0",
-              "line": "内网",
-              "action_type": "answer",
-              "target": "192.0.2.53",
-              "priority": 1000,
-              "ttl": 30,
-          })
-          post(f"/api/policies/{created['policy']['id']}/enable", {})
-
-          for transport in (dns.query.udp, dns.query.tcp):
-              query = dns.message.make_query("port53.example.test.", "A")
-              response = transport(query, "127.0.0.1", port=53, timeout=5)
-              assert response.rcode() == dns.rcode.NOERROR, response
-              assert [answer.address for rrset in response.answer for answer in rrset] == ["192.0.2.53"], response
-              print(f"{transport.__name__}: host port 53 returned 192.0.2.53")
-          PY
+          container_id="$(docker compose ps -q dns-alternative)"
+          image_id="$(docker inspect "$container_id" --format '{{.Image}}')"
+          printf 'DNS_ALT_CI_IMAGE=%s\n' "$image_id" >> "$GITHUB_ENV"
 
       - name: Stop container
         if: always()
         run: docker compose down
+
+      - name: Start non-root container binding port 53 directly
+        run: |
+          docker run --detach --name dns-alternative-ci-hostnet \
+            --network host \
+            --cap-add NET_BIND_SERVICE \
+            --env DNS_ALT_API_HOST=127.0.0.1 \
+            --env DNS_ALT_DNS_HOST=127.0.0.1 \
+            --env DNS_ALT_DNS_PORT=53 \
+            --env DNS_ALT_RECURSION_ALLOW_CIDRS=127.0.0.0/8,::1/128 \
+            "$DNS_ALT_CI_IMAGE"
+
+      - name: Verify direct UDP and TCP port 53 bind
+        run: python verify_container_port53.py
+
+      - name: Stop direct bind container
+        if: always()
+        run: docker rm -f dns-alternative-ci-hostnet || true
 
   dnsdist-engine:
     name: dnsdist config and runtime smoke

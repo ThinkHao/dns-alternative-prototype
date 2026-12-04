@@ -136,7 +136,7 @@ curl -fsS http://127.0.0.1:8765/api/health
 dig @127.0.0.1 -p 15300 example.com
 ```
 
-应用在容器内使用非特权端口 `15300`，因此不需要以 root 身份运行或授予低端口绑定能力。若要让部署主机本机使用标准 DNS 端口 `53`，先确认该端口未被占用，再在 Quadlet 文件中启用两条可选映射：`127.0.0.1:53:15300/udp` 和 `127.0.0.1:53:15300/tcp`。这样主机侧监听 `127.0.0.1:53`，容器仍监听 `15300`；管理 API 继续只绑定回环地址。该映射不会开放局域网访问。不要把桥接模式的宿主机绑定地址直接改成网卡 IP；局域网部署应使用来源受限的防火墙转发，并从实际客户端验证。
+容器默认以非 root 用户监听高位端口 `15300`。若只供宿主机使用标准 DNS 端口 `53`，可启用默认 Quadlet 的两条回环映射：`127.0.0.1:53:15300/udp` 和 `127.0.0.1:53:15300/tcp`。Rocky/RHEL 局域网部署请使用 `deploy/podman/dns-alternative-host-network.container` 变体：它让应用直接绑定主机 53，并由 firewalld 的 INPUT 规则过滤来源。桥接模式的 `PublishPort=` 在部分 Podman 系统上会绕过 firewalld，不能用它作为 LAN 来源控制。
 
 升级前先导出配置备份，再把 Quadlet 文件中的 `Image=` 改为目标版本，拉取镜像并重启服务。回退时改回旧版本 tag 并重启；数据目录保持不变：
 
@@ -154,7 +154,21 @@ sudo rm /etc/containers/systemd/dns-alternative.container
 sudo systemctl daemon-reload
 ```
 
-当前 Quadlet 配置保持回环监听。启用 DoT 时，将证书文件放入 `/etc/dns-alternative/certs`，确认容器 UID 10001 有最小读取权限，并取消 Quadlet 中两条 `DNS_ALT_DOT_*_FILE` 环境变量和 TCP 853 `PublishPort=` 注释，映射宿主机 853 到容器 8853。Rocky Linux 9.5 / Podman 5.2.2 实测中，桥接模式把 `PublishPort=` 绑定到宿主机内网地址后，客户端仍可访问 15300 端口，尽管 firewalld 的 `--query-port=15300/udp` 和 `--query-port=15300/tcp` 都返回 `no`；改为 host 网络并直接绑定网卡后，客户端查询超时、宿主机本机查询正常。因此不要只改 `PublishPort=` 就把 DNS 暴露到局域网，也不要假设 firewalld 的已开放端口列表会限制 Podman 桥接发布端口。正式启用局域网 DNS 前，必须验证实际流量过滤路径和来源网段规则。管理 API 继续保持回环绑定；在实现认证前不要向局域网或公网开放管理端口。宿主机 53 端口不是默认配置。
+Rocky Linux 9.5 / Podman 5.2.2 实测中，桥接模式的 `PublishPort=` 会让客户端访问端口，即使 firewalld 未开放对应端口。因此 LAN DNS 必须使用 host-network 变体。安装该变体前停止默认服务并备份原 Quadlet，再将变体安装为 `/etc/containers/systemd/dns-alternative.container`；编辑 `DNS_ALT_DNS_HOST` 为服务网卡地址、将 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄到获准客户端，并只为相同来源添加 firewalld TCP/UDP 53 规则：
+
+```sh
+sudo systemctl stop dns-alternative.service
+sudo cp -a /etc/containers/systemd/dns-alternative.container "/etc/containers/systemd/dns-alternative.container.backup.$(date +%Y%m%d%H%M%S)"
+sudo install -m 0644 deploy/podman/dns-alternative-host-network.container /etc/containers/systemd/dns-alternative.container
+# 编辑上述文件中的 DNS_ALT_DNS_HOST 和 DNS_ALT_RECURSION_ALLOW_CIDRS
+sudo firewall-cmd --permanent --zone=public --add-rich-rule='rule family="ipv4" source address="192.0.2.10/32" port port="53" protocol="udp" accept'
+sudo firewall-cmd --permanent --zone=public --add-rich-rule='rule family="ipv4" source address="192.0.2.10/32" port port="53" protocol="tcp" accept'
+sudo firewall-cmd --reload
+sudo systemctl daemon-reload
+sudo systemctl start dns-alternative.service
+```
+
+把示例 CIDR 替换为服务器实际观察到的客户端来源；若网关做了 NAT，该来源可能代表网关后的整批客户端。host-network 单元只给容器 `CAP_NET_BIND_SERVICE` 以绑定 53，管理 API 固定绑定回环，不使用 `PublishPort=`。需从获准客户端验证 UDP/TCP 查询和拒绝来源；mihomo 等 DNS 接管会影响客户端测试结果。
 
 ### 从源码本机构建
 
@@ -186,7 +200,7 @@ python3 -m venv .venv
 sh ./run.sh
 ```
 
-控制台为 `http://127.0.0.1:8765`，DNS 默认监听 `127.0.0.1:15300` 的 UDP/TCP。原生运行的 SQLite 默认保存在仓库父目录下的 `work/dns-alternative-prototype.sqlite3`。可用 `DNS_ALT_API_PORT`、`DNS_ALT_DNS_HOST`、`DNS_ALT_DNS_PORT`、`DNS_ALT_DB_PATH` 和 `DNS_ALT_RECURSION_ALLOW_CIDRS` 配置；原生 DNS 端口保持在 1024–65535。
+控制台为 `http://127.0.0.1:8765`，DNS 默认监听 `127.0.0.1:15300` 的 UDP/TCP。原生运行的 SQLite 默认保存在仓库父目录下的 `work/dns-alternative-prototype.sqlite3`。可用 `DNS_ALT_API_PORT`、`DNS_ALT_DNS_HOST`、`DNS_ALT_DNS_PORT`、`DNS_ALT_DB_PATH` 和 `DNS_ALT_RECURSION_ALLOW_CIDRS` 配置。原生运行可配置端口 53，但操作系统必须允许当前进程绑定低端口；默认仍使用高位端口。
 
 ## 配置接口
 
@@ -228,7 +242,7 @@ python -m pip install -r requirements.txt
 python verify_mvp.py
 ```
 
-dnsdist/PowerDNS Recursor 引擎隔离验证由 `verify_dnsdist.py --recursor pdns_recursor` 执行。GitHub Actions 的 `platform-ci.yml` 在 Windows/macOS/Linux 的 Python 3.11 和 3.13 矩阵运行端到端检查，并构建 Compose 镜像；Linux 还会将容器发布到宿主机回环 53 端口，分别验证 UDP/TCP 查询。dnsdist/Recursor job 验证实际查询及后端故障恢复。
+dnsdist/PowerDNS Recursor 引擎隔离验证由 `verify_dnsdist.py --recursor pdns_recursor` 执行。GitHub Actions 的 `platform-ci.yml` 在 Windows/macOS/Linux 的 Python 3.11 和 3.13 矩阵运行端到端检查，并构建 Compose 镜像；Linux 会分别验证宿主机映射到 53 的 UDP/TCP 查询，以及非 root 容器通过 `NET_BIND_SERVICE` 在 host 网络直接绑定 53。dnsdist/Recursor job 验证实际查询及后端故障恢复。
 
 当前正式版为 [v0.7.1](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v0.7.1)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v0.7.1` 已通过发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
