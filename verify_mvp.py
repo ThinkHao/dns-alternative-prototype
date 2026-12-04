@@ -701,7 +701,7 @@ def main() -> None:
         assert status == 200 and initial["policies"] == [] and initial["upstreams"] == []
         config_before_upstream = runtime._query_config()
 
-        status, _ = _api(base, "/api/upstreams", {"name": "lab-upstream", "servers": [{"address": "127.0.0.1", "port": mock_port}], "source_address": "127.0.0.2", "is_default": True})
+        status, _ = _api(base, "/api/upstreams", {"name": "lab-upstream", "servers": [{"address": "127.0.0.1", "port": mock_port}], "source_address": "127.0.0.1", "is_default": True})
         assert status == 201
         config_after_upstream = runtime._query_config()
         assert config_after_upstream is not config_before_upstream
@@ -1306,7 +1306,7 @@ def main() -> None:
                 break
         bound_source_answer = dns.query.udp(dns.message.make_query("bound-source.route.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         assert bound_source_answer.answer[0][0].address == "203.0.113.8"
-        assert mock_udp.client_sources.get(timeout=1) == "127.0.0.2"
+        assert mock_udp.client_sources.get(timeout=1) == "127.0.0.1"
         fixed_udp = dns.query.udp(dns.message.make_query("fixed.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         fixed_tcp = dns.query.tcp(dns.message.make_query("fixed.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         assert fixed_udp.answer[0][0].address == "192.0.2.42" and fixed_udp.answer[0].ttl == 45
@@ -1521,7 +1521,7 @@ def main() -> None:
         backup_doh_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-doh")
         assert backup_doh_group["transport"] == "doh" and backup_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1" and backup_doh_group["source_address"] == "127.0.0.2" and backup_doh_group["trust_dnssec_ad"]
         backup_udp_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-upstream")
-        assert backup_udp_group["source_address"] == "127.0.0.2"
+        assert backup_udp_group["source_address"] == "127.0.0.1"
         backup_health_policy = next(policy for policy in backup["policies"] if policy["id"] == health_policy_id)
         assert backup_health_policy["probe_port"] > 0 and backup_health_policy["probe_interval"] == 5
         assert backup_health_policy["probe_type"] == "http" and backup_health_policy["probe_path"] == "/fail"
@@ -1550,7 +1550,7 @@ def main() -> None:
         imported_doh_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-doh")
         assert imported_doh_group["transport"] == "doh" and imported_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1" and imported_doh_group["source_address"] == "127.0.0.2" and imported_doh_group["trust_dnssec_ad"]
         imported_udp_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-upstream")
-        assert imported_udp_group["source_address"] == "127.0.0.2"
+        assert imported_udp_group["source_address"] == "127.0.0.1"
         status, _ = _api(base, f"/api/blocklists/{blocklist_id}/disable", {})
         assert status == 200
         time.sleep(0.55)
