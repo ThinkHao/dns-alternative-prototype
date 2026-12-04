@@ -128,6 +128,10 @@ def _socket_read_exactly(sock: socket.socket, length: int) -> bytes:
     return bytes(result)
 
 
+def _verify_tcp_listener_backlog() -> None:
+    assert dns_runtime._TCPServer.request_queue_size >= 128
+
+
 def _verify_proxy_protocol_v2() -> None:
     for protocol in (0x1, 0x2):
         header = _proxy_v2_header("198.51.100.42", "127.0.0.1", protocol)
@@ -387,6 +391,7 @@ def main() -> None:
     _verify_log_batch_deadline_race()
     _verify_legacy_migration()
     server.init_db()
+    _verify_tcp_listener_backlog()
     _verify_proxy_protocol_v2()
     try:
         DnsRuntime(server.DB_PATH, host="0.0.0.0", port=0, proxy_protocol=True)
@@ -1534,6 +1539,7 @@ def main() -> None:
             "query_logs": len(logs),
             "dnsdist_preview": preview["dnsdist_lab_preview"]["complete_config"],
             "proxy_protocol_v2_ipv4_ipv6_udp_tcp_and_loopback_guard": True,
+            "tcp_listener_backlog": dns_runtime._TCPServer.request_queue_size,
         }, ensure_ascii=False))
     finally:
         http.shutdown()

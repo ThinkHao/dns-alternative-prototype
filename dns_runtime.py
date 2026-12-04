@@ -103,6 +103,7 @@ class _UDPServer(_AddressFamilyMixin, socketserver.ThreadingUDPServer):
 class _TCPServer(_AddressFamilyMixin, socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = False
+    request_queue_size = 128
 
 
 class _TLSServer(_TCPServer):
