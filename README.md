@@ -206,19 +206,18 @@ python3 deploy/dnsdist/render_frontend_config.py \
   --listen-address 192.0.2.53 \
   --client-cidr 192.0.2.0/24 \
   --output /tmp/dns-alternative-53.conf
-sudo install -D -o dnsdist -g dnsdist -m 0644 /tmp/dns-alternative-53.conf \
-  /etc/dnsdist/dns-alternative-53.conf
 sudo install -D -m 0644 deploy/dnsdist/dns-alternative-dnsdist.service \
   /etc/systemd/system/dns-alternative-dnsdist.service
+sudo systemctl daemon-reload
 ```
 
-切换顺序先让应用从 53 移到回环 `15300`，再启动 dnsdist 接管 53。依次回读服务状态，并从获准客户端测试 UDP 和 TCP：
+切换顺序先让应用从 53 移到回环 `15300`，再用事务部署器启动 dnsdist 接管 53。部署器先做配置语法检查、原子替换并备份旧配置，再探测 UDP/TCP；失败时自动恢复旧配置和服务状态。首次切换失败时，应用 Quadlet 仍需按下方步骤人工回退：
 
 ```sh
-sudo dnsdist --check-config --config /etc/dnsdist/dns-alternative-53.conf
-sudo systemctl daemon-reload
 sudo systemctl restart dns-alternative.service
-sudo systemctl enable --now dns-alternative-dnsdist.service
+sudo python3 deploy/dnsdist/apply_frontend.py /tmp/dns-alternative-53.conf \
+  --probe-address 192.0.2.53 --probe-name example.com
+sudo systemctl enable dns-alternative-dnsdist.service
 sudo ss -lunpt | grep ':53'
 dig @192.0.2.53 example.com A
 dig +tcp @192.0.2.53 example.com A
@@ -234,7 +233,7 @@ sudo systemctl daemon-reload
 sudo systemctl restart dns-alternative.service
 ```
 
-dnsdist 前端配置和服务单元可分别保存在 `/etc/dnsdist/dns-alternative-53.conf` 与 `/etc/systemd/system/dns-alternative-dnsdist.service`，回退时一并按现场原状恢复。测试机已验证上述链路的 UDP/TCP 查询、应用后端重启恢复和人工回退；自动化错误注入曾意外仍获得 DNS 答案，因此这里不声称生产前端的故障自动回滚已验证。部署前需在隔离副本中补完该故障注入验收。
+dnsdist 前端配置和服务单元分别保存在 `/etc/dnsdist/dns-alternative-53.conf` 与 `/etc/systemd/system/dns-alternative-dnsdist.service`。自动回退覆盖 dnsdist 配置及该服务；应用 Quadlet 的首次迁移失败仍应按上面的手动步骤恢复。坏后端自动回退已在 Rocky 测试机的隔离 `127.0.0.1:5301` 实例验证，恢复后的 UDP/TCP 查询成功；生产 53 和候选 5300 未被该测试改动。
 
 ### 安全验证 dnsdist 候选配置
 

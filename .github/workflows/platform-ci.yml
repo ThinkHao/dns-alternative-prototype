@@ -189,3 +189,6 @@ jobs:
 
       - name: Verify dnsdist PROXY v2 client address preservation
         run: python verify_dnsdist_proxy.py --dnsdist dnsdist
+
+      - name: Verify production frontend configs with dnsdist
+        run: python verify_dnsdist_frontend.py --dnsdist dnsdist

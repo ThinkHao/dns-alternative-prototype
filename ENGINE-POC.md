@@ -173,4 +173,6 @@ PROXY v2 链路已扩展为支持 dnsdist 主动健康检查：DNS 后端仅绑�
 - `example.com A` 经 53 端口的 UDP、TCP 查询都返回 DNS 答案；Python 后端重启后两种查询均恢复。健康接口回读版本 0.8.0、PROXY v2 已启用、查询日志队列 0、写入错误 0。日志中的源地址与测试机发起查询时的地址相符，表明本次测试场景下 PROXY v2 地址传递有效。
 - 手动回退已实测：停用 dnsdist、还原原 direct-bind Quadlet、重载 systemd 并重启应用后，Python 直接监听 UDP/TCP 53 且查询成功。数据库在线备份和 Quadlet 原件均已保留在测试机部署备份目录。
 - 前端 dnsdist 配置由 `deploy/dnsdist/render_frontend_config.py` 生成；示例拒绝未指定 listener 与全网 `0.0.0.0/0` ACL，支持 IPv4/IPv6 listener。正式单元、host-network 后端 Quadlet、跨平台验证脚本和切换/人工回退说明已加入仓库。
-- 曾尝试通过改错后端端口注入故障来验证部署脚本自动回滚，但请求仍得到答案，故不计为自动回滚通过。现已恢复并复核已知良好配置；自动故障回退仍是 v1.0 发布门槛，不改变测试机当前 53 端口正常服务的结论。
+- 新增 `apply_frontend.py`，只接受配置生成器输出的单 listener、受限 ACL 和 loopback PROXY v2 后端；先检查 dnsdist 语法，再原子替换、备份并验证 UDP/TCP，失败时恢复旧文件、重启并再次探测旧服务。首个完整 Quadlet 切换失败仍需人工还原应用 Quadlet。
+- 在 Rocky Linux 9.5 / Python 3.9.19 / dnsdist 2.1.4 上以独立 systemd 服务和 `127.0.0.1:5301` 做真实故障注入：原后端 `127.0.0.1:15300` 查询成功；再部署指向未监听 `15301` 的语法有效配置，DNS 健康探测失败后自动恢复原文件，SHA256 与部署前相同，旧服务重新 active，回退后的 UDP/TCP 查询再次成功。此次测试未改动生产 53、候选 5300、数据库或防火墙；临时服务和文件均已清理。
+- 隔离部署首次发现 Rocky 系统 Python 3.9 不支持 `Path.write_text(newline=...)`；渲染器已改为兼容写法，并在 3.9.19 上生成配置、通过 dnsdist `--check-config` 和上述事务回退实测。
