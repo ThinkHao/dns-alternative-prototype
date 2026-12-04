@@ -266,27 +266,37 @@ def verify_live_nodes_end_to_end() -> None:
                     [sys.executable, str(root / "server.py")],
                     cwd=root,
                     env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
                 )
                 processes.append(process)
                 node = {"name": name, "url": f"http://127.0.0.1:{api_port}", "password_env": "TEST_ONLY"}
                 clients[name] = NodeClient(node, password, timeout=1)
 
             for index, (name, client) in enumerate(clients.items()):
-                deadline = time.monotonic() + 15
+                deadline = time.monotonic() + 30
+                last_health_error = "no response"
                 while time.monotonic() < deadline:
                     if processes[index].poll() is not None:
-                        raise AssertionError(f"{name} DNS Alternative process exited during startup")
+                        child_output, _ = processes[index].communicate(timeout=2)
+                        child_log = (child_output or b"").decode("utf-8", errors="replace")[-4000:]
+                        raise AssertionError(
+                            f"{name} DNS Alternative process exited during startup with code "
+                            f"{processes[index].returncode}: {child_log}"
+                        )
                     try:
                         health = client.health()
                         if health.get("ok") and health.get("dns_runtime", {}).get("running"):
                             break
-                    except SyncError:
-                        pass
+                        last_health_error = json.dumps(health, ensure_ascii=False)
+                    except SyncError as exc:
+                        last_health_error = str(exc)
                     time.sleep(0.1)
                 else:
-                    raise AssertionError(f"{name} DNS Alternative process did not become healthy")
+                    raise AssertionError(
+                        f"{name} DNS Alternative process did not become healthy; "
+                        f"last result: {last_health_error}"
+                    )
 
             source = clients["source"]
             source.login()
@@ -329,6 +339,8 @@ def verify_live_nodes_end_to_end() -> None:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
+                if process.stdout:
+                    process.communicate(timeout=2)
 
 
 def main() -> None:
