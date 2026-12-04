@@ -1,0 +1,72 @@
+groups:
+  - name: dns-alternative
+    rules:
+      - alert: DNSAlternativeScrapeMissing
+        expr: absent(up{job="dns-alternative"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DNS Alternative metrics target is missing"
+          description: "Prometheus has no scrape target for job dns-alternative."
+
+      - alert: DNSAlternativeDown
+        expr: up{job="dns-alternative"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DNS Alternative is unreachable"
+          description: "The DNS Alternative metrics endpoint has failed scraping for 1 minute."
+
+      - alert: DNSAlternativeUDPListenerDisabled
+        expr: dns_alternative_dns_transport_enabled{job="dns-alternative",transport="udp"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DNS UDP listener is disabled"
+          description: "The required UDP DNS transport is not enabled."
+
+      - alert: DNSAlternativePoolTargetUnhealthy
+        expr: dns_alternative_pool_targets{job="dns-alternative",state="unhealthy"} > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An address-pool target is unhealthy"
+          description: "{{ $value }} monitored address-pool targets are unhealthy."
+
+      - alert: DNSAlternativeWorkerQueueSaturated
+        expr: |
+          (
+            dns_alternative_dns_worker_queue_depth{job="dns-alternative"}
+            /
+            clamp_min(dns_alternative_dns_worker_queue_capacity{job="dns-alternative"}, 1)
+          ) > 0.8
+          and on (job, instance, transport)
+          (dns_alternative_dns_transport_enabled{job="dns-alternative"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "DNS {{ $labels.transport }} worker queue is saturated"
+          description: "The {{ $labels.transport }} worker queue has remained above 80% for 5 minutes."
+
+      - alert: DNSAlternativeWorkerBackpressure
+        expr: increase(dns_alternative_dns_worker_backpressure_events_total{job="dns-alternative"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "DNS requests are waiting for worker capacity"
+          description: "{{ $labels.transport }} has recorded worker backpressure in the last 5 minutes."
+
+      - alert: DNSAlternativeQueryLogWriteErrors
+        expr: increase(dns_alternative_query_log_write_errors_total{job="dns-alternative"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DNS query logs are failing to persist"
+          description: "The query-log writer has recorded persistence errors in the last 5 minutes."

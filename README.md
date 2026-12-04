@@ -101,6 +101,20 @@ docker compose -f compose.release.yml ps
 
 SQLite 位于持久卷 `dns-data`。`docker compose down` 不会删除数据；不要执行 `docker compose down -v`，除非明确要销毁配置与日志。
 
+### Prometheus 监控与告警
+
+**deploy/prometheus/dns-alternative-alerts.yml** 提供服务不可达、UDP 监听关闭、地址池目标故障、DNS 工作队列持续拥塞/背压和查询日志写入错误告警。将规则文件加入 Prometheus 的 rule_files，并配置名为 dns-alternative 的抓取任务；告警通知由 Alertmanager 的接收器负责。
+
+    rule_files:
+      - /etc/prometheus/rules/dns-alternative-alerts.yml
+
+    scrape_configs:
+      - job_name: dns-alternative
+        static_configs:
+          - targets: ["127.0.0.1:8765"]
+
+示例目标要求 Prometheus 与 DNS Alternative 运行在同一主机。默认管理 API 仅绑定回环地址；若通过反向代理或其他方式远程抓取，应继续限制访问来源，不要将未加密的管理端口公开到不可信网络。
+
 ### 升级与回退
 
 升级时先在控制台导出配置备份，再指定新版本并拉取：

@@ -90,6 +90,13 @@ jobs:
           docker compose -f docker-compose.yml -f compose.ipv6.yml config --quiet
           docker compose -f compose.release.yml -f compose.ipv6.yml config --quiet
 
+      - name: Validate Prometheus alert rules
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/deploy/prometheus:/etc/prometheus/rules:ro" \
+            --entrypoint /bin/promtool \
+            prom/prometheus:v3.16.0 \
+            check rules /etc/prometheus/rules/dns-alternative-alerts.yml
       - name: Build container image
         run: docker compose build
 
