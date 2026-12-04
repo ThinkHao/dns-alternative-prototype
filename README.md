@@ -170,6 +170,31 @@ sudo systemctl start dns-alternative.service
 
 把示例 CIDR 替换为服务器实际观察到的客户端来源；若网关做了 NAT，该来源可能代表网关后的整批客户端。host-network 单元只给容器 `CAP_NET_BIND_SERVICE` 以绑定 53，管理 API 固定绑定回环，不使用 `PublishPort=`。需从获准客户端验证 UDP/TCP 查询和拒绝来源；mihomo 等 DNS 接管会影响客户端测试结果。
 
+### 安全验证 dnsdist 候选配置
+
+控制台“下载隔离候选配置”只生成绑定 `127.0.0.1:5300`、ACL 限定回环地址的候选文件。下面的部署器会先运行 `dnsdist --check-config`，备份旧候选文件后再原子替换；随后只启动独立的候选 systemd 单元并查询 `a.root-servers.net A`。语法、启动或查询失败时会恢复旧文件和服务状态。它不会修改 DNS Alternative 的主服务、53 端口或 Mihomo。
+
+先在有 dnsdist、systemd 和 `dig` 的 Linux 测试机安装候选单元；不要启用该单元的开机启动：
+
+```sh
+sudo install -D -m 0644 deploy/dnsdist/dns-alternative-dnsdist-candidate.service /etc/systemd/system/dns-alternative-dnsdist-candidate.service
+sudo systemctl daemon-reload
+```
+
+然后把控制台下载的候选文件传到测试机，执行：
+
+```sh
+sudo python3 deploy/dnsdist/apply_candidate.py dnsdist-local-poc.conf
+sudo systemctl status dns-alternative-dnsdist-candidate.service
+dig @127.0.0.1 -p 5300 a.root-servers.net A
+```
+
+部署器只接受固定回环 listener/ACL，并拒绝候选中的额外 Lua 指令。候选配置仍不会覆盖本地权威区、时间/到期策略或轮询健康检查；它用于隔离引擎验证，不是主服务的升级步骤。测试完成后可停止候选实例：
+
+```sh
+sudo systemctl stop dns-alternative-dnsdist-candidate.service
+```
+
 ### 从源码本机构建
 
 开发或离线部署可用仓库自带的 `docker-compose.yml` 构建源码：

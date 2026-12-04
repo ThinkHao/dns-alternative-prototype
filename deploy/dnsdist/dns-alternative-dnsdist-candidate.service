@@ -1,0 +1,20 @@
+[Unit]
+Description=DNS Alternative isolated dnsdist candidate
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=dnsdist
+Group=dnsdist
+ExecStart=/usr/bin/dnsdist --supervised --disable-syslog --config /etc/dnsdist/dns-alternative-candidate.conf
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/dnsdist/dns-alternative-candidate.conf
+
+[Install]
+WantedBy=multi-user.target

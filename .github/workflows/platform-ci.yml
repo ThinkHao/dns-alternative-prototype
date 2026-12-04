@@ -34,6 +34,9 @@ jobs:
       - name: Run DNS integration checks
         run: python verify_mvp.py
 
+      - name: Verify dnsdist candidate deployment and rollback
+        run: python verify_dnsdist_deploy.py
+
       - name: Check POSIX launcher syntax
         if: runner.os != 'Windows'
         shell: bash
@@ -164,3 +167,6 @@ jobs:
 
       - name: Check generated config and run DNS smoke queries
         run: python verify_dnsdist.py --recursor pdns_recursor
+
+      - name: Verify dnsdist candidate apply and automatic rollback
+        run: python verify_dnsdist_deploy.py --dnsdist dnsdist
