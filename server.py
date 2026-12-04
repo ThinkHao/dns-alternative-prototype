@@ -1824,7 +1824,20 @@ class Handler(SimpleHTTPRequestHandler):
             runtime = RUNTIME.info() if RUNTIME else {"running": False, "endpoint": dns_endpoint()}
             ok = bool(RUNTIME and runtime.get("running"))
             return self.send_json(200 if ok else 503, {"ok": ok, "version": VERSION, "mode": "local-mvp", "dns_runtime": runtime, "dnsdist_connected": False, "production_nodes_connected": False})
+        if path not in {"/", "/index.html"}:
+            return self.send_error(404)
         return super().do_GET()
+
+    def do_HEAD(self):
+        if not self.host_allowed():
+            return self.send_error(403)
+        try:
+            path = urlsplit(self.path).path
+        except ValueError:
+            return self.send_error(400)
+        if path not in {"/", "/index.html"}:
+            return self.send_error(404)
+        return super().do_HEAD()
 
     def do_POST(self):
         if not self.host_allowed():

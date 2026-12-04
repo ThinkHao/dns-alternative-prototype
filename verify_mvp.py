@@ -412,6 +412,15 @@ def _auth_api(opener, base: str, path: str, payload: dict | None = None, method:
         return error.code, json.loads(error.read().decode("utf-8")), dict(error.headers)
 
 
+def _http_status(opener, base: str, path: str, *, method: str = "GET", headers: dict | None = None) -> tuple[int, bytes]:
+    request = urllib.request.Request(base + path, headers=headers or {}, method=method)
+    try:
+        with opener.open(request, timeout=3) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
 def _verify_management_auth(base: str) -> None:
     original_password = server.ADMIN_PASSWORD
     original_hosts = server.ALLOWED_HOSTS
@@ -452,6 +461,16 @@ def _verify_management_auth(base: str) -> None:
         remote_cookie_jar = http.cookiejar.CookieJar()
         remote_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(remote_cookie_jar))
         host = f"dns.example.test:{server.PORT}"
+        remote_headers = {"Host": host}
+        for path in ("/server.py", "/testdata/dot-test-key.pem", "/deploy/cluster/config-export.json"):
+            status, body = _http_status(remote_opener, base, path, headers=remote_headers)
+            assert status == 404, f"unauthenticated static read allowed: {path}"
+            assert b"PRIVATE KEY" not in body
+        status, body = _http_status(remote_opener, base, "/server.py", method="HEAD", headers=remote_headers)
+        assert status == 404 and not body
+        assert _http_status(remote_opener, base, "/", headers=remote_headers)[0] == 200
+        assert _http_status(remote_opener, base, "/index.html", headers=remote_headers)[0] == 200
+        assert _auth_api(remote_opener, base, "/api/config/export", headers=remote_headers)[0] == 401
         status, _, _ = _auth_api(remote_opener, base, "/api/login", {"password": server.ADMIN_PASSWORD}, headers={"Host": host, "Origin": f"https://{host}"})
         assert status == 200
         assert any(cookie.secure and cookie.expires for cookie in remote_cookie_jar)
