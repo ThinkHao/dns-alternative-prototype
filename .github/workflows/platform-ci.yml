@@ -37,6 +37,9 @@ jobs:
       - name: Verify concurrent DNS benchmark client
         run: python verify_benchmark_dns.py
 
+      - name: Verify multi-node config sync and rollback
+        run: python verify_cluster_sync.py
+
       - name: Run DNS integration checks
         run: python verify_mvp.py
 

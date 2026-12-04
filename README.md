@@ -324,6 +324,31 @@ sh ./run.sh
 
 **边界：** `/api/apply` 仅更新本机策略；不会向其他服务器或 dnsdist 进程下发配置。权威记录由本机 DNS 进程读取。认证为单管理员密码和进程内 8 小时会话，不含用户管理、角色权限、SSO 或登录审计；重启服务会使会话失效。Docker Compose 管理端口默认只映射到 `127.0.0.1`。
 
+## 多节点配置发布
+
+`deploy/cluster/sync_nodes.py` 可把主节点导出的 `dns-local-config/v1` 配置发布到独立 DNS 节点。每个节点保留自己的数据库并独立提供 DNS 查询；此工具只同步策略、上游组、权威区域和威胁域名库，不同步查询日志、运行状态或用户会话。控制台集群管理页、节点发现和持续心跳仍未实现。
+
+节点清单只保存名称、HTTPS 管理 URL 和密码环境变量名，不保存密码：
+
+```json
+[
+  {"name":"edge-a","url":"https://dns-a.example.net","password_env":"DNS_EDGE_A_ADMIN_PASSWORD"},
+  {"name":"edge-b","url":"https://dns-b.example.net","password_env":"DNS_EDGE_B_ADMIN_PASSWORD"}
+]
+```
+
+从主节点控制台导出配置到受保护的本地文件，并由凭据管理器注入各节点密码环境变量后，先运行默认预检，再显式发布：
+
+```sh
+# DNS_EDGE_A_ADMIN_PASSWORD / DNS_EDGE_B_ADMIN_PASSWORD 由安全凭据管理器注入
+python deploy/cluster/sync_nodes.py --config deploy/cluster/config-export.json --nodes deploy/cluster/nodes.json
+python deploy/cluster/sync_nodes.py --config deploy/cluster/config-export.json --nodes deploy/cluster/nodes.json --apply
+```
+
+发布前会检查全部目标节点的 DNS 健康状态、应用版本、登录权限和现有配置；任何预检失败都会在写入前停止。发布按节点顺序执行导入、回读比对和健康检查；中途失败时按相反顺序恢复本次已触及节点的原配置，并报告回滚失败节点。回滚快照保存在发布进程内存中，建议同时保留独立配置备份。配置导出可能含 TSIG 密钥，必须按敏感凭据保护，勿提交到版本库。
+
+每个目标都需启用管理员密码与 HTTPS 反向代理，并将管理域名加入 `DNS_ALT_ALLOWED_HOSTS`；代理需保留原 Host 和 Origin。内网 CA 可通过 `--ca-bundle <CA文件>` 指定，仍会校验证书。默认不使用 `HTTP(S)_PROXY` 环境变量；需要通过代理连接时再显式加 `--use-env-proxy`。节点 URL 必须指向 API 根路径，HTTP 仅允许通过 `--allow-loopback-http` 开启的本机自动化测试。
+
 ## 验证和发布
 
 本机端到端检查（会启动临时 IPv4/IPv6 loopback DNS 和 mock 上游，不访问公网 DNS）：
@@ -331,6 +356,7 @@ sh ./run.sh
 ```sh
 python -m pip install -r requirements.txt
 python verify_mvp.py
+python verify_cluster_sync.py
 ```
 
 dnsdist/PowerDNS Recursor 引擎隔离验证由 `verify_dnsdist.py --recursor pdns_recursor` 执行。GitHub Actions 的 `platform-ci.yml` 在 Windows/macOS/Linux 的 Python 3.11 和 3.13 矩阵运行端到端检查，并构建 Compose 镜像；Linux 会分别验证宿主机映射到 53 的 UDP/TCP 查询，以及非 root 容器通过 `NET_BIND_SERVICE` 在 host 网络直接绑定 53。dnsdist/Recursor job 验证实际查询及后端故障恢复。

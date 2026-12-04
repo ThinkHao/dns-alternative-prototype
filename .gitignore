@@ -4,3 +4,5 @@ __pycache__/
 work/
 *.sqlite3
 .env
+deploy/cluster/nodes.json
+deploy/cluster/config-export.json
