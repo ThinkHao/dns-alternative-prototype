@@ -93,26 +93,28 @@ jobs:
       - name: Verify UDP and TCP DNS on host port 53
         run: python verify_container_port53.py
 
-      - name: Capture built image for direct bind check
-        run: |
-          container_id="$(docker compose ps -q dns-alternative)"
-          image_id="$(docker inspect "$container_id" --format '{{.Image}}')"
-          printf 'DNS_ALT_CI_IMAGE=%s\n' "$image_id" >> "$GITHUB_ENV"
-
       - name: Stop container
         if: always()
         run: docker compose down
 
-      - name: Start non-root container binding port 53 directly
+      - name: Install Podman for the host-network deployment check
         run: |
-          docker run --detach --name dns-alternative-ci-hostnet \
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y podman
+
+      - name: Build image for the Podman host-network deployment check
+        run: sudo podman build --tag dns-alternative-ci-hostnet .
+
+      - name: Start non-root Podman container binding port 53 directly
+        run: |
+          sudo podman run --detach --name dns-alternative-ci-hostnet \
             --network host \
-            --cap-add NET_BIND_SERVICE \
+            --cap-add CAP_NET_BIND_SERVICE \
             --env DNS_ALT_API_HOST=127.0.0.1 \
             --env DNS_ALT_DNS_HOST=127.0.0.1 \
             --env DNS_ALT_DNS_PORT=53 \
             --env DNS_ALT_RECURSION_ALLOW_CIDRS=127.0.0.0/8,::1/128 \
-            "$DNS_ALT_CI_IMAGE"
+            dns-alternative-ci-hostnet
 
       - name: Verify direct UDP and TCP port 53 bind
         run: python verify_container_port53.py
@@ -120,12 +122,12 @@ jobs:
       - name: Diagnose direct bind container on failure
         if: failure()
         run: |
-          docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} user={{.Config.User}} cap_add={{json .HostConfig.CapAdd}}' dns-alternative-ci-hostnet || true
-          docker logs --tail 100 dns-alternative-ci-hostnet || true
+          sudo podman inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} user={{.Config.User}} cap_add={{json .HostConfig.CapAdd}}' dns-alternative-ci-hostnet || true
+          sudo podman logs --tail 100 dns-alternative-ci-hostnet || true
 
       - name: Stop direct bind container
         if: always()
-        run: docker rm -f dns-alternative-ci-hostnet || true
+        run: sudo podman rm -f dns-alternative-ci-hostnet || true
 
   dnsdist-engine:
     name: dnsdist config and runtime smoke
