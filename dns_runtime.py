@@ -458,6 +458,7 @@ class DnsRuntime:
             runtimes = tuple(_RUNTIME_REGISTRY.get(self._query_config_registry_key, ()))
         for runtime in runtimes or (self,):
             with runtime._query_config_lock:
+                runtime._query_config_cache = None
                 runtime._query_config_loaded_at = 0.0
             with runtime._blocklist_cache_lock:
                 runtime._blocklist_cache_loaded_at = 0.0

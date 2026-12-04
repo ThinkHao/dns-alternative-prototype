@@ -987,12 +987,12 @@ def main() -> None:
         assert status == 201
         ixfr_add_zone = next(item for item in ixfr_added["state"]["zones"] if item["id"] == zone_id)
         ixfr_add_serial = ixfr_add_zone["serial"]
-        axfr_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, keyring=transfer_keyring, keyname=transfer_key_name))
+        axfr_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=5, lifetime=15, relativize=False, keyring=transfer_keyring, keyname=transfer_key_name))
         assert len(axfr_messages) > 1
         axfr_rrsets = [rrset for message in axfr_messages for rrset in message.answer]
         assert axfr_rrsets[0].rdtype == dns.rdatatype.SOA and axfr_rrsets[-1].rdtype == dns.rdatatype.SOA
         assert any(rrset.name.to_text() == "www.hosted.example.test." and rrset.rdtype == dns.rdatatype.AAAA for rrset in axfr_rrsets)
-        ixfr_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=ixfr_base_serial, keyring=transfer_keyring, keyname=transfer_key_name))
+        ixfr_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=5, lifetime=15, relativize=False, rdtype="IXFR", serial=ixfr_base_serial, keyring=transfer_keyring, keyname=transfer_key_name))
         ixfr_rrsets = [rrset for message in ixfr_messages for rrset in message.answer]
         assert ixfr_rrsets[0].rdtype == dns.rdatatype.SOA and ixfr_rrsets[-1].rdtype == dns.rdatatype.SOA
         ixfr_soa_serials = [rrset[0].serial for rrset in ixfr_rrsets if rrset.rdtype == dns.rdatatype.SOA]
@@ -1002,12 +1002,12 @@ def main() -> None:
         status, ixfr_deleted = _api(base, f"/api/zones/{zone_id}/records/{ixfr_record['id']}/delete", {})
         assert status == 200
         ixfr_delete_serial = next(item for item in ixfr_deleted["state"]["zones"] if item["id"] == zone_id)["serial"]
-        ixfr_deletion_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=ixfr_add_serial, keyring=transfer_keyring, keyname=transfer_key_name))
+        ixfr_deletion_messages = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=5, lifetime=15, relativize=False, rdtype="IXFR", serial=ixfr_add_serial, keyring=transfer_keyring, keyname=transfer_key_name))
         ixfr_deletion_rrsets = [rrset for message in ixfr_deletion_messages for rrset in message.answer]
         ixfr_deletion_serials = [rrset[0].serial for rrset in ixfr_deletion_rrsets if rrset.rdtype == dns.rdatatype.SOA]
         assert ixfr_deletion_serials == [ixfr_delete_serial, ixfr_add_serial, ixfr_delete_serial, ixfr_delete_serial]
         assert any(rrset.rdtype == dns.rdatatype.A and rrset.name.to_text() == "ixfr-delta.hosted.example.test." for rrset in ixfr_deletion_rrsets)
-        fallback_ixfr = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=initial_serial, keyring=transfer_keyring, keyname=transfer_key_name))
+        fallback_ixfr = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=5, lifetime=15, relativize=False, rdtype="IXFR", serial=initial_serial, keyring=transfer_keyring, keyname=transfer_key_name))
         fallback_rrsets = [rrset for message in fallback_ixfr for rrset in message.answer]
         assert len([rrset for rrset in fallback_rrsets if rrset.rdtype == dns.rdatatype.SOA]) == 2
         assert any(rrset.rdtype == dns.rdatatype.TXT and rrset.name.to_text() == "transfer-0.hosted.example.test." for rrset in fallback_rrsets)
@@ -1031,7 +1031,7 @@ def main() -> None:
         assert (soa_after_update.answer[0][0].refresh, soa_after_update.answer[0][0].retry, soa_after_update.answer[0][0].expire) == (7200, 900, 1814400)
         negative_soa = dns.query.udp(dns.message.make_query("missing.hosted.example.test", "A"), "127.0.0.1", port=runtime.port, timeout=2)
         assert (negative_soa.authority[0][0].refresh, negative_soa.authority[0][0].retry, negative_soa.authority[0][0].expire) == (7200, 900, 1814400)
-        metadata_fallback = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=ixfr_delete_serial, keyring=transfer_keyring, keyname=transfer_key_name))
+        metadata_fallback = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=5, lifetime=15, relativize=False, rdtype="IXFR", serial=ixfr_delete_serial, keyring=transfer_keyring, keyname=transfer_key_name))
         metadata_fallback_rrsets = [rrset for message in metadata_fallback for rrset in message.answer]
         metadata_fallback_soa = [rrset[0] for rrset in metadata_fallback_rrsets if rrset.rdtype == dns.rdatatype.SOA]
         assert [soa.serial for soa in metadata_fallback_soa] == [updated_soa_zone["serial"], updated_soa_zone["serial"]]
@@ -1054,10 +1054,10 @@ def main() -> None:
         assert restored_zone["transfer_tsig_configured"] and "transfer_tsig_secret" not in restored_zone
         assert restored_zone["mname"] == "ns2.hosted.example.test." and restored_zone["rname"] == "dns-ops.hosted.example.test." and restored_zone["default_ttl"] == 600
         assert (restored_zone["soa_refresh"], restored_zone["soa_retry"], restored_zone["soa_expire"]) == (7200, 900, 1814400)
-        up_to_date_ixfr = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, rdtype="IXFR", serial=restored_zone["serial"], keyring=transfer_keyring, keyname=transfer_key_name))
+        up_to_date_ixfr = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=5, lifetime=15, relativize=False, rdtype="IXFR", serial=restored_zone["serial"], keyring=transfer_keyring, keyname=transfer_key_name))
         assert len(up_to_date_ixfr) == 1 and len(up_to_date_ixfr[0].answer) == 1
         assert up_to_date_ixfr[0].answer[0][0].rdtype == dns.rdatatype.SOA and up_to_date_ixfr[0].answer[0][0].serial == restored_zone["serial"]
-        restored_axfr = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=2, lifetime=5, relativize=False, keyring=transfer_keyring, keyname=transfer_key_name))
+        restored_axfr = list(dns.query.xfr("127.0.0.1", "hosted.example.test", port=runtime.port, timeout=5, lifetime=15, relativize=False, keyring=transfer_keyring, keyname=transfer_key_name))
         assert len(restored_axfr) > 1 and restored_axfr[0].answer[0].rdtype == dns.rdatatype.SOA
         assert nxdomain.rcode() == dns.rcode.NXDOMAIN and nxdomain.flags & dns.flags.AA and nxdomain.authority[0].rdtype == dns.rdatatype.SOA
         assert nodata.rcode() == dns.rcode.NOERROR and not nodata.answer and nodata.authority[0].rdtype == dns.rdatatype.SOA

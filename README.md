@@ -269,6 +269,14 @@ python verify_mvp.py
 
 dnsdist/PowerDNS Recursor 引擎隔离验证由 `verify_dnsdist.py --recursor pdns_recursor` 执行。GitHub Actions 的 `platform-ci.yml` 在 Windows/macOS/Linux 的 Python 3.11 和 3.13 矩阵运行端到端检查，并构建 Compose 镜像；Linux 会分别验证宿主机映射到 53 的 UDP/TCP 查询，以及非 root 容器通过 `NET_BIND_SERVICE` 在 host 网络直接绑定 53。dnsdist/Recursor job 验证实际查询及后端故障恢复。
 
+在隔离测试实例测量并发 UDP/TCP 数据面时，可运行：
+
+```sh
+python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol both --queries 1000 --concurrency 16 --warmup 12 --name example.com --type A
+```
+
+脚本逐协议输出 JSON，包括成功数、RCODE、QPS、P50/P95/P99 和最大延迟。压测会产生实际 DNS 查询并写入查询日志，应先对测试实例运行。
+
 当前正式版为 [v0.8.0](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v0.8.0)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v0.8.0` 已通过发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
 ## 产品参考
