@@ -43,6 +43,9 @@ jobs:
       - name: Verify dnsdist candidate deployment and rollback
         run: python verify_dnsdist_deploy.py
 
+      - name: Verify dnsdist production frontend config rendering
+        run: python verify_dnsdist_frontend.py
+
       - name: Check POSIX launcher syntax
         if: runner.os != 'Windows'
         shell: bash

@@ -166,3 +166,11 @@ PROXY v2 链路已扩展为支持 dnsdist 主动健康检查：DNS 后端仅绑�
 4. 用相同规则集与流量基准对照 CoreDNS 或其他候选，确认功能覆盖、性能和运维复杂度后再决定架构。
 
 本机 MVP 另含一个 Python 转发运行时，用于验证策略启停、固定 A、上游组、UDP/TCP 与查询日志的行为。它只绑定回环高位端口，不具备生产级性能或完整递归功能。dnsdist PoC 预览并非生产配置：启用的本地权威区、时间/到期策略和地址池健康检查仍由 Python 运行时负责，目标部署还需在隔离 Linux 环境对完整功能与故障回退进行验证。
+
+## Rocky 测试机 dnsdist 前端接管 53（2026-12-05）
+
+- 已将测试机 DNS 路径切换为 dnsdist 2.1.4 监听服务网卡 UDP/TCP 53，Python 后端仅监听 `127.0.0.1:15300` 并启用 PROXY v2；管理 API 仍只绑定 `127.0.0.1:8765`。dnsdist 单元以 `dnsdist` 非 root 用户运行，仅授予 `CAP_NET_BIND_SERVICE`。
+- `example.com A` 经 53 端口的 UDP、TCP 查询都返回 DNS 答案；Python 后端重启后两种查询均恢复。健康接口回读版本 0.8.0、PROXY v2 已启用、查询日志队列 0、写入错误 0。日志中的源地址与测试机发起查询时的地址相符，表明本次测试场景下 PROXY v2 地址传递有效。
+- 手动回退已实测：停用 dnsdist、还原原 direct-bind Quadlet、重载 systemd 并重启应用后，Python 直接监听 UDP/TCP 53 且查询成功。数据库在线备份和 Quadlet 原件均已保留在测试机部署备份目录。
+- 前端 dnsdist 配置由 `deploy/dnsdist/render_frontend_config.py` 生成；示例拒绝未指定 listener 与全网 `0.0.0.0/0` ACL，支持 IPv4/IPv6 listener。正式单元、host-network 后端 Quadlet、跨平台验证脚本和切换/人工回退说明已加入仓库。
+- 曾尝试通过改错后端端口注入故障来验证部署脚本自动回滚，但请求仍得到答案，故不计为自动回滚通过。现已恢复并复核已知良好配置；自动故障回退仍是 v1.0 发布门槛，不改变测试机当前 53 端口正常服务的结论。

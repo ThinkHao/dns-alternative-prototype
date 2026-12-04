@@ -1,0 +1,35 @@
+[Unit]
+Description=DNS Alternative dnsdist backend (host network)
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/thinkhao/dns-alternative-prototype:v0.8.0
+ContainerName=dns-alternative
+Pull=missing
+Network=host
+Environment=DNS_ALT_API_HOST=127.0.0.1
+Environment=DNS_ALT_API_PORT=8765
+Environment=DNS_ALT_DNS_HOST=127.0.0.1
+Environment=DNS_ALT_DNS_PORT=15300
+Environment=DNS_ALT_DNS_PROXY_PROTOCOL=true
+Environment=DNS_ALT_QUERY_LOG_LIMIT=2000
+# Replace with the exact client CIDRs allowed by dnsdist's generated ACL.
+Environment=DNS_ALT_RECURSION_ALLOW_CIDRS=127.0.0.0/8,::1/128,192.0.2.10/32
+Environment=DNS_ALT_DB_PATH=/data/dns-alternative-prototype.sqlite3
+HealthCmd=python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8765/api/health", timeout=2)'
+HealthInterval=30s
+HealthTimeout=3s
+HealthStartPeriod=10s
+HealthRetries=3
+HealthOnFailure=kill
+Volume=/var/lib/dns-alternative:/data:Z
+Volume=/etc/dns-alternative/certs:/certs:ro,Z
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target

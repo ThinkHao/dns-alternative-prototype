@@ -185,6 +185,57 @@ sudo systemctl start dns-alternative.service
 
 把示例 CIDR 替换为服务器实际观察到的客户端来源；若网关做了 NAT，该来源可能代表网关后的整批客户端。host-network 单元只给容器 `CAP_NET_BIND_SERVICE` 以绑定 53，管理 API 固定绑定回环，不使用 `PublishPort=`。需从获准客户端验证 UDP/TCP 查询和拒绝来源；mihomo 等 DNS 接管会影响客户端测试结果。
 
+### dnsdist 前端接管局域网 53 端口
+
+需要 dnsdist 处理标准端口入口、并把真实客户端源地址传给本机 Python DNS 后端时，可使用仓库中的 dnsdist 前端单元和 host-network 后端 Quadlet。该模式仍由 Python 运行时执行 DNS 策略；dnsdist 负责 53 端口监听、PROXY v2 源地址传递和后端探活。已在 Rocky Linux 9.5、Podman 5.2.2、dnsdist 2.1.4 验证。切换时会短暂重启 DNS 服务；先确认维护窗口和现有 UDP/TCP 53 流量。
+
+先备份现有 Quadlet，并准备 dnsdist 2.1.x。确认没有其他 DNS 服务占用目标地址的 53 端口；不要停止或接管由其他应用管理的 dnsdist 服务。将后端 Quadlet 安装到系统目录，并把 `Image=` 改成要部署的发布 tag 或 digest。`DNS_ALT_RECURSION_ALLOW_CIDRS` 必须包含获准客户端网段和服务器自身接口地址；管理 API 仍只监听回环：
+
+```sh
+sudo cp -a /etc/containers/systemd/dns-alternative.container \
+  "/etc/containers/systemd/dns-alternative.container.backup.$(date +%Y%m%d%H%M%S)"
+sudo install -D -m 0644 deploy/podman/dns-alternative-dnsdist-backend.container \
+  /etc/containers/systemd/dns-alternative.container
+sudoedit /etc/containers/systemd/dns-alternative.container
+```
+
+使用目标服务网卡的明确 IPv4 或 IPv6 地址生成 dnsdist listener。为每个允许访问的客户端网络重复 `--client-cidr`；该 ACL 应与后端递归白名单及 firewalld TCP/UDP 53 入站规则一致：
+
+```sh
+python3 deploy/dnsdist/render_frontend_config.py \
+  --listen-address 192.0.2.53 \
+  --client-cidr 192.0.2.0/24 \
+  --output /tmp/dns-alternative-53.conf
+sudo install -D -o dnsdist -g dnsdist -m 0644 /tmp/dns-alternative-53.conf \
+  /etc/dnsdist/dns-alternative-53.conf
+sudo install -D -m 0644 deploy/dnsdist/dns-alternative-dnsdist.service \
+  /etc/systemd/system/dns-alternative-dnsdist.service
+```
+
+切换顺序先让应用从 53 移到回环 `15300`，再启动 dnsdist 接管 53。依次回读服务状态，并从获准客户端测试 UDP 和 TCP：
+
+```sh
+sudo dnsdist --check-config --config /etc/dnsdist/dns-alternative-53.conf
+sudo systemctl daemon-reload
+sudo systemctl restart dns-alternative.service
+sudo systemctl enable --now dns-alternative-dnsdist.service
+sudo ss -lunpt | grep ':53'
+dig @192.0.2.53 example.com A
+dig +tcp @192.0.2.53 example.com A
+```
+
+如需手动回退，先停止 dnsdist，再还原切换前的 Quadlet 并重启应用；原 direct-bind 部署会重新接管 53。恢复旧 Quadlet 后不要保留启用的前端服务：
+
+```sh
+sudo systemctl disable --now dns-alternative-dnsdist.service
+sudo cp -a /etc/containers/systemd/dns-alternative.container.backup.TIMESTAMP \
+  /etc/containers/systemd/dns-alternative.container
+sudo systemctl daemon-reload
+sudo systemctl restart dns-alternative.service
+```
+
+dnsdist 前端配置和服务单元可分别保存在 `/etc/dnsdist/dns-alternative-53.conf` 与 `/etc/systemd/system/dns-alternative-dnsdist.service`，回退时一并按现场原状恢复。测试机已验证上述链路的 UDP/TCP 查询、应用后端重启恢复和人工回退；自动化错误注入曾意外仍获得 DNS 答案，因此这里不声称生产前端的故障自动回滚已验证。部署前需在隔离副本中补完该故障注入验收。
+
 ### 安全验证 dnsdist 候选配置
 
 控制台“下载隔离候选配置”只生成绑定 `127.0.0.1:5300`、ACL 限定回环地址的候选文件。下面的部署器会先运行 `dnsdist --check-config`，备份旧候选文件后再原子替换；随后只启动独立的候选 systemd 单元并查询 `a.root-servers.net A`，最多等待 60 秒以覆盖进程启动时间。语法、启动或查询失败时会恢复旧文件和服务状态。它不会修改 DNS Alternative 的主服务、53 端口或 Mihomo。
