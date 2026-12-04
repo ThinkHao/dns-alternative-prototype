@@ -52,6 +52,13 @@ class _MockUDPHandler(socketserver.BaseRequestHandler):
         sock.sendto(_mock_response(wire), self.client_address)
 
 
+class _BlockingUDPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        payload, sock = self.request
+        self.server.release_requests.wait(5)
+        sock.sendto(payload, self.client_address)
+
+
 class _UDPServer(socketserver.ThreadingUDPServer):
     daemon_threads = True
     allow_reuse_address = False
@@ -108,6 +115,43 @@ def _mock_response(wire: bytes) -> bytes:
         elif question.rdtype == dns.rdatatype.AAAA:
             response.answer.append(dns.rrset.from_text(question.name, 30, "IN", "AAAA", "2001:db8::8"))
     return response.to_wire()
+
+
+def _verify_udp_worker_pool() -> None:
+    udp = dns_runtime._UDPServer(("127.0.0.1", 0), _BlockingUDPHandler, worker_count=2, queue_size=2)
+    udp.release_requests = threading.Event()
+    serve_thread = threading.Thread(target=udp.serve_forever, daemon=True)
+    serve_thread.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            for index in range(12):
+                client.sendto(str(index).encode("ascii"), udp.server_address)
+            deadline = time.monotonic() + 3
+            stats = udp.stats()
+            while stats["in_flight"] < stats["capacity"] and time.monotonic() < deadline:
+                time.sleep(0.01)
+                stats = udp.stats()
+            assert stats == {
+                "workers": 2,
+                "active": 2,
+                "queued": 2,
+                "in_flight": 4,
+                "queue_capacity": 2,
+                "capacity": 4,
+            }
+            udp.release_requests.set()
+            client.settimeout(5)
+            responses = set()
+            while len(responses) < 12:
+                response, _ = client.recvfrom(64)
+                responses.add(response)
+            assert responses == {str(index).encode("ascii") for index in range(12)}
+    finally:
+        udp.release_requests.set()
+        udp.shutdown()
+        udp.server_close()
+        serve_thread.join(timeout=3)
+    assert not serve_thread.is_alive()
 
 
 def _proxy_v2_header(source_ip: str, destination_ip: str, protocol: int) -> bytes:
@@ -421,6 +465,7 @@ def main() -> None:
     _verify_legacy_migration()
     _verify_query_log_retention()
     server.init_db()
+    _verify_udp_worker_pool()
     _verify_tcp_listener_backlog()
     _verify_proxy_protocol_v2()
     try:
@@ -1471,6 +1516,10 @@ def main() -> None:
         assert 'dns_alternative_dns_transport_enabled{transport="tcp"} 1' in metrics
         assert 'dns_alternative_dns_transport_enabled{transport="dot"} 0' in metrics
         assert f"dns_alternative_dns_queries_total {runtime.info()['query_count']}" in metrics
+        assert f"dns_alternative_udp_workers {dns_runtime.UDP_WORKER_COUNT}" in metrics
+        assert "dns_alternative_udp_active 0" in metrics
+        assert "dns_alternative_udp_queue_depth 0" in metrics
+        assert f"dns_alternative_udp_queue_capacity {dns_runtime.UDP_QUEUE_SIZE}" in metrics
         assert "dns_alternative_query_log_queue_depth 0" in metrics
         assert "dns_alternative_query_log_write_errors_total 0" in metrics
         assert "dns_alternative_cache_hits_total " in metrics
@@ -1520,6 +1569,9 @@ def main() -> None:
         assert len(concurrent_logs) == 128
         assert concurrent_state["dns_runtime"]["query_log_queue_depth"] == 0
         assert concurrent_state["dns_runtime"]["query_log_write_errors"] == 0
+        assert concurrent_state["dns_runtime"]["udp_in_flight"] == 0
+        assert concurrent_state["dns_runtime"]["udp_workers"] == dns_runtime.UDP_WORKER_COUNT
+        assert concurrent_state["dns_runtime"]["udp_capacity"] == dns_runtime.UDP_WORKER_COUNT + dns_runtime.UDP_QUEUE_SIZE
         print(json.dumps({
             "result": "PASS",
             "runtime": f"127.0.0.1:{listen_port} UDP/TCP",
@@ -1557,6 +1609,7 @@ def main() -> None:
             "http_health_check_uses_get_path_and_2xx_status": True,
             "http_non_2xx_marks_target_unhealthy": True,
             "prometheus_metrics_endpoint": True,
+            "udp_bounded_worker_pool_and_saturation_backpressure": True,
             "management_api_optional_password_auth": True,
             "management_api_session_logout_and_secure_cookie": True,
             "management_api_origin_and_remote_host_controls": True,
