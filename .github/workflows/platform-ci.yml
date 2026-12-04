@@ -34,6 +34,9 @@ jobs:
       - name: Check DNS benchmark command
         run: python benchmark_dns.py --help
 
+      - name: Verify concurrent DNS benchmark client
+        run: python verify_benchmark_dns.py
+
       - name: Run DNS integration checks
         run: python verify_mvp.py
 
