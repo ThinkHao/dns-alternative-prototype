@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 import dns.message
 import dns.rdatatype
@@ -17,12 +18,29 @@ import server
 from dns_runtime import DnsRuntime
 
 
+def available_dns_port() -> int:
+    for _ in range(128):
+        tcp_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            tcp_socket.bind(("127.0.0.1", 0))
+            port = int(tcp_socket.getsockname()[1])
+            udp_socket.bind(("127.0.0.1", port))
+            return port
+        except OSError:
+            continue
+        finally:
+            tcp_socket.close()
+            udp_socket.close()
+    raise OSError("Unable to reserve a shared DNS UDP/TCP test port.")
+
+
 def main() -> None:
     original_db_path = server.DB_PATH
     with tempfile.TemporaryDirectory() as temp_dir:
         server.DB_PATH = Path(temp_dir) / "benchmark.sqlite3"
         server.init_db()
-        runtime = DnsRuntime(server.DB_PATH, host="127.0.0.1", port=0)
+        runtime = DnsRuntime(server.DB_PATH, host="127.0.0.1", port=available_dns_port())
 
         def answer(wire: bytes, _client_ip: str, transport: str = "udp") -> bytes:
             query = dns.message.from_wire(wire)
