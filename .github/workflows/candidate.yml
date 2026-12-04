@@ -14,12 +14,13 @@ concurrency:
   group: dns-alternative-candidate-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CANDIDATE_IMAGE: ghcr.io/thinkhao/dns-alternative-prototype:candidate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
 jobs:
-  candidate:
-    name: Verify and publish multi-platform candidate
+  engine_checks:
+    name: DNS and dnsdist release checks
     runs-on: ubuntu-24.04
-    env:
-      CANDIDATE_IMAGE: ghcr.io/thinkhao/dns-alternative-prototype:candidate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Check out selected commit
         uses: actions/checkout@v7
@@ -36,10 +37,8 @@ jobs:
       - name: Install Python dependencies
         run: python -m pip install --disable-pip-version-check -r requirements.txt
 
-      - name: Verify DNS runtime and deployment rollback
-        run: |
-          python verify_mvp.py
-          python verify_dnsdist_deploy.py
+      - name: Verify DNS runtime
+        run: python verify_mvp.py
 
       - name: Install dnsdist 2.1 and Recursor 5.4
         shell: bash
@@ -57,11 +56,33 @@ jobs:
       - name: Stop package default DNS services
         run: sudo systemctl stop dnsdist pdns-recursor || true
 
-      - name: Verify dnsdist configuration, runtime, and PROXY v2
+      - name: Verify dnsdist configuration, runtime, deployment, and PROXY v2
         run: |
           python verify_dnsdist.py --recursor pdns_recursor
           python verify_dnsdist_deploy.py --dnsdist dnsdist
           python verify_dnsdist_proxy.py --dnsdist dnsdist
+
+  build_publish:
+    name: Build and publish multi-platform candidate
+    needs: engine_checks
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - name: Check out selected commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
 
       - name: Validate release Compose configuration
         run: docker compose -f compose.release.yml config --quiet
@@ -69,18 +90,25 @@ jobs:
       - name: Build local image for the port 53 smoke test
         run: docker build --tag dns-alternative-candidate-local .
 
-      - name: Start local image on host UDP/TCP 53
+      - name: Start local image with UDP/TCP host port 53
         run: |
           docker run --detach --name dns-alternative-candidate-local \
-            --network host \
-            --cap-add CAP_NET_BIND_SERVICE \
-            --env DNS_ALT_API_HOST=127.0.0.1 \
+            --publish 127.0.0.1:8765:8765/tcp \
+            --publish 127.0.0.1:53:15300/udp \
+            --publish 127.0.0.1:53:15300/tcp \
+            --env DNS_ALT_API_HOST=0.0.0.0 \
             --env DNS_ALT_API_PORT=8765 \
-            --env DNS_ALT_DNS_HOST=127.0.0.1 \
-            --env DNS_ALT_DNS_PORT=53 \
+            --env DNS_ALT_DNS_HOST=0.0.0.0 \
+            --env DNS_ALT_DNS_PORT=15300 \
             --env DNS_ALT_RECURSION_ALLOW_CIDRS=127.0.0.0/8,::1/128 \
             dns-alternative-candidate-local
           python verify_container_port53.py
+
+      - name: Diagnose local image on failure
+        if: failure()
+        run: |
+          docker ps --all
+          docker logs --tail 100 dns-alternative-candidate-local || true
 
       - name: Stop local image
         if: always()
@@ -114,12 +142,38 @@ jobs:
           cache-from: type=gha,scope=dns-alternative-candidate
           cache-to: type=gha,mode=max,scope=dns-alternative-candidate
 
-      - name: Pull and verify the published amd64 candidate on UDP/TCP 53
+      - name: Inspect published multi-platform manifest
+        run: docker buildx imagetools inspect "$CANDIDATE_IMAGE"
+
+  published_image_smoke:
+    name: Verify published candidate on direct host port 53
+    needs: build_publish
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out selected commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies and Podman
         run: |
-          docker pull "$CANDIDATE_IMAGE"
-          revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$CANDIDATE_IMAGE")
+          python -m pip install --disable-pip-version-check -r requirements.txt
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y podman
+
+      - name: Pull and start the published candidate on host UDP/TCP 53
+        run: |
+          sudo podman pull "$CANDIDATE_IMAGE"
+          revision=$(sudo podman image inspect --format '{{ index .Labels "org.opencontainers.image.revision" }}' "$CANDIDATE_IMAGE")
           test "$revision" = "$GITHUB_SHA"
-          docker run --detach --name dns-alternative-candidate-published \
+          sudo podman run --detach --name dns-alternative-candidate-published \
             --network host \
             --cap-add CAP_NET_BIND_SERVICE \
             --env DNS_ALT_API_HOST=127.0.0.1 \
@@ -132,15 +186,17 @@ jobs:
 
       - name: Diagnose published candidate on failure
         if: failure()
-        run: docker logs --tail 100 dns-alternative-candidate-published || true
+        run: |
+          sudo podman ps --all
+          sudo podman logs --tail 100 dns-alternative-candidate-published || true
 
       - name: Stop published candidate
         if: always()
-        run: docker rm --force dns-alternative-candidate-published || true
+        run: sudo podman rm --force dns-alternative-candidate-published || true
 
       - name: Record candidate artifact
         env:
-          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+          IMAGE_DIGEST: ${{ needs.build_publish.outputs.digest }}
         run: |
           {
             echo "## Candidate image"
@@ -149,5 +205,5 @@ jobs:
             echo "- Digest: \`$IMAGE_DIGEST\`"
             echo "- Source revision: \`$GITHUB_SHA\`"
             echo "- Platforms: linux/amd64, linux/arm64"
-            echo "- Published amd64 image: UDP/TCP port 53 smoke passed"
+            echo "- Published amd64 image: direct UDP/TCP port 53 smoke passed"
           } >> "$GITHUB_STEP_SUMMARY"
