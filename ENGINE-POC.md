@@ -3,6 +3,14 @@
 日期：2026-11-25
 状态：**PowerDNS dnsdist 2.1.3 + Recursor 5.4.9 已通过本机合成权威区、健康检测、故障摘除和恢复验证；尚未接入真实递归上游或做性能验证**
 
+## v0.8.0 发布与端口 53 部署验证（2026-12-04）
+
+- v0.8.0 已发布 amd64/arm64 镜像；[main CI](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47295030200)、[tag CI](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47295355258) 和 [release workflow](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47295355310) 均成功。
+- Rocky Linux 9.5 / Podman 5.2.2 测试机已运行 v0.8.0 host-network Quadlet。`ss` 显示应用直接绑定 `172.20.19.113:53` UDP/TCP；管理 API 只监听 `127.0.0.1:8765`；健康接口返回 `mode=local-mvp`。
+- 在主机 53 端口执行 UDP/TCP 策略查询均返回预期 `192.0.2.53`；随后已停用并删除临时测试策略。一次真实递归查询 `example.com A` 返回 NOERROR；当时运行指标为查询日志队列 0、写入错误 0。
+- firewalld 永久规则仅允许观测到的网关来源 `172.20.19.1/32` 访问 UDP/TCP 53。客户端仍经 Mihomo 接管 DNS，因此外部客户端到服务器的独立网络路径尚未验证；没有调整 Mihomo 或客户端路由。
+- 升级前已备份 0.7.1 Quadlet 和 `/var/lib/dns-alternative` 数据目录，备份目录为 `/root/dns-alternative-v0.7.1-backup-20261204161634`。旧的 0.7.1 桥接部署现已替换为 0.8.0 host-network 部署。
+
 ## 目前建议验证的组合
 
 **dnsdist + PowerDNS Recursor** 作为递归策略 PoC 的首选：dnsdist 接收客户端请求，按客户端源网段和查询域名选择后端池；每个池再指向相应的 Recursor 集群。PowerDNS Authoritative 单独承担权威区域服务与区域 API 管理，不放进递归上游池。
