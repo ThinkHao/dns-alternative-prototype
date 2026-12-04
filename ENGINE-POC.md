@@ -1,14 +1,22 @@
 # DNS 数据面选型验证记录（临时决策）
 
-日期：2026-11-25
-状态：**Rocky 测试机 53 端口运行 Actions 构建的 GHCR 候选 revision f506137（digest 固定），UDP/TCP 已实测通过；dnsdist 源地址配置已在 2.1.3 与 2.1.4 检查通过，含 IPv4/IPv6 同族组合，但 dnsdist 仍未接管产品 53 端口。正式版本仍为 v0.8.0，候选镜像不是正式版本**
+日期：2026-12-04
+状态：**Rocky 测试机 53 端口当前运行离线导入的 Actions 候选 revision ade2279，UDP/TCP 已验证，迁移后回滚至旧镜像并再次切回候选均成功；dnsdist 仍未接管产品 53 端口。正式版本仍为 v0.8.0，候选镜像不是正式版本**
 
 ## 当前主分支：上游组线路标签关联（2026-12-04）
 
 - 上游组新增可选 `egress_line`，SQLite 旧库通过默认空字符串迁移；旧 JSON 备份仍可导入。转发策略创建、编辑、状态回读、配置快照和回滚均以所选上游组的非空标签为准。
 - 编辑已标记的上游组线路时，事务会同步所有引用该组的转发策略，并记录快照和审计事件。控制台编辑转发策略时继承上游组标签，显示上游组源 IP；未标记组仍支持旧式策略标签。
-- Windows 本机完整 `verify_mvp.py` 回归通过，覆盖旧配置兼容、标签校验、策略继承、修改同步和快照往返。跨平台 Actions 与 Rocky 部署验证待本次提交后执行。
+- Windows 本机完整 `verify_mvp.py` 回归通过，覆盖旧配置兼容、标签校验、策略继承、修改同步和快照往返；内联 JavaScript `node --check` 通过。主分支 [Actions run 47350114940](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47350114940) 全部通过 Windows/macOS/Ubuntu、Python 3.11/3.13、dnsdist/Recursor 和 Compose/Podman 53 端口检查。
 - 该字段只关联策略与上游组的运维标签。上游组决定转发服务器和源 IP；物理接口选择、策略路由及回程路由仍由宿主机网络配置决定。
+
+## Rocky 测试机离线候选升级与回滚（2026-12-04）
+
+- [候选 Actions run 47351416576](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47351416576) 的运行时/dnsdist 检查、多架构构建、amd64/arm64 manifest 检查及已发布镜像直绑 UDP/TCP 53 检查全部成功。GHCR index digest 为 `sha256:02f9821496be005c93d8abb56206946ee684c5e549afe5dcee7a38fd1213074f`，amd64 manifest 为 `sha256:56e03242f86176ebb6df534bf32ecab6fb003c457c2b827683cbe70ce4617ca8`，arm64 manifest 为 `sha256:bf939b0ea81d1b33c19e235a645ea284d3ec91df5e9bb81df92779c78593d135`。
+- 新候选工作流产出 131,225,088 字节 amd64 `docker save` tar 及 SHA256 文件，Actions 工件保留 14 天。Windows 本机实算 SHA256 `43c25eeaba729adb321686134fd645a23939070398d750d62eff7588a78cad73` 与 tar 内摘要一致；经 SSH 传到 Rocky 后 `sha256sum -c` 成功。未启动 Docker Desktop，也未修改或断开 Mihomo。
+- 升级前 `/var/lib/dns-alternative/deploy-backups/dns-alternative-pre-ade2279.sqlite3` 完整性为 `ok`，含 1 个既有上游组；旧表尚无 `egress_line` 列。SQLite 备份 SHA256 为 `0aa26a74570c9aaadb7f4c8351756f3cba22c32ee770a0453bc51e822653594e`；Quadlet 备份 `/var/lib/dns-alternative/deploy-backups/dns-alternative.container.pre-ade2279` 的 SHA256 为 `38342314192779fc45a9d82512f2427a1b02c027d12fa8c573bcf04700c417be`。
+- 先将备份数据库克隆到隔离容器，以 `127.0.0.1:15301` UDP/TCP 和 `127.0.0.1:8766` API 验证候选启动、自动迁移和真实上游解析。随后测试机主服务升级到本地导入镜像 `localhost/dns-alternative:candidate-ade2279`，数据库成功新增 `egress_line`，完整性仍为 `ok`，原 1 个上游组保留；管理健康接口正常，`172.20.19.113:53` UDP/TCP 均解析 `example.com A`，监听地址仍为服务网卡 `172.20.19.113`，API 仍只绑定 `127.0.0.1:8765`。
+- 实际将 Quadlet 回滚到原 GHCR digest（revision `f506137`），旧版健康检查和 UDP/TCP `example.com` 查询均成功，且旧代码可读新增列后的数据库，完整性为 `ok`。随后已将测试机切回候选 `ade2279`；当前容器健康状态为 healthy，UDP/TCP 53 查询成功。正式版本号仍为 v0.8.0。
 
 ## v0.8.0 发布与端口 53 部署验证（2026-12-04）
 
