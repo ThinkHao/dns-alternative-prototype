@@ -117,6 +117,12 @@ jobs:
       - name: Verify direct UDP and TCP port 53 bind
         run: python verify_container_port53.py
 
+      - name: Diagnose direct bind container on failure
+        if: failure()
+        run: |
+          docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} user={{.Config.User}} cap_add={{json .HostConfig.CapAdd}}' dns-alternative-ci-hostnet || true
+          docker logs --tail 100 dns-alternative-ci-hostnet || true
+
       - name: Stop direct bind container
         if: always()
         run: docker rm -f dns-alternative-ci-hostnet || true
