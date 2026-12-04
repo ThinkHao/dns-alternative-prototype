@@ -103,7 +103,10 @@ def connect() -> Iterator[sqlite3.Connection]:
     db.row_factory = sqlite3.Row
     try:
         yield db
+        config_changed = db.total_changes > 0
         db.commit()
+        if config_changed and RUNTIME is not None:
+            RUNTIME.invalidate_query_config()
     except Exception:
         db.rollback()
         raise

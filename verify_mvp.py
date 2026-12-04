@@ -490,9 +490,13 @@ def main() -> None:
         _verify_management_auth(base)
         status, initial = _api(base, "/api/state")
         assert status == 200 and initial["policies"] == [] and initial["upstreams"] == []
+        config_before_upstream = runtime._query_config()
 
         status, _ = _api(base, "/api/upstreams", {"name": "lab-upstream", "servers": [{"address": "127.0.0.1", "port": mock_port}], "is_default": True})
         assert status == 201
+        config_after_upstream = runtime._query_config()
+        assert config_after_upstream is not config_before_upstream
+        assert runtime._get_group()["name"] == "lab-upstream"
         status, upstream_test = _api(base, "/api/upstreams/test", {"name": "probe-only", "servers": [{"address": "127.0.0.1", "port": mock_port}]})
         assert status == 200 and upstream_test["ok"] and upstream_test["query"] == "example.com. A"
         probe_result = upstream_test["results"][0]

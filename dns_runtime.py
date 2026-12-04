@@ -14,6 +14,7 @@ import sqlite3
 import struct
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -51,6 +52,8 @@ PROXY_V2_SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"
 _HTTPX2 = getattr(dns.query, "httpx2", None)
 if _HTTPX2:
     UPSTREAM_QUERY_ERRORS += (_HTTPX2.RequestError,)
+_RUNTIME_REGISTRY_LOCK = threading.Lock()
+_RUNTIME_REGISTRY: dict[str, weakref.WeakSet] = {}
 
 
 def parse_proxy_v2_header(payload: bytes, expected_protocol: int, trusted_peer_ip: str | None = None) -> tuple[str, bytes]:
@@ -271,6 +274,9 @@ class DnsRuntime:
         self._cache_misses = 0
         self._server_offsets: dict[str, int] = {}
         self._policy_offsets: dict[int, int] = {}
+        self._query_config_lock = threading.Lock()
+        self._query_config_loaded_at = 0.0
+        self._query_config_cache: dict | None = None
         self._blocklist_cache_lock = threading.Lock()
         self._blocklist_cache_loaded_at = 0.0
         self._blocklist_cache: list[dict] = []
@@ -280,6 +286,9 @@ class DnsRuntime:
         self._health_checked_at: dict[int, float] = {}
         self._health_configs: dict[int, tuple[str, int, int]] = {}
         self._target_health: dict[int, dict[str, bool]] = {}
+        self._query_config_registry_key = str(self.db_path.expanduser().resolve())
+        with _RUNTIME_REGISTRY_LOCK:
+            _RUNTIME_REGISTRY.setdefault(self._query_config_registry_key, weakref.WeakSet()).add(self)
 
     def start(self) -> None:
         with self._log_lock:
@@ -444,6 +453,46 @@ class DnsRuntime:
         finally:
             db.close()
 
+    def invalidate_query_config(self) -> None:
+        with _RUNTIME_REGISTRY_LOCK:
+            runtimes = tuple(_RUNTIME_REGISTRY.get(self._query_config_registry_key, ()))
+        for runtime in runtimes or (self,):
+            with runtime._query_config_lock:
+                runtime._query_config_loaded_at = 0.0
+            with runtime._blocklist_cache_lock:
+                runtime._blocklist_cache_loaded_at = 0.0
+
+    def _query_config(self) -> dict:
+        now = time.monotonic()
+        with self._query_config_lock:
+            if self._query_config_cache is not None and now - self._query_config_loaded_at < 1.0:
+                return self._query_config_cache
+            with self._connect() as db:
+                policies = [dict(row) for row in db.execute("SELECT * FROM policies WHERE status=?", (ACTIVE_STATUS,))]
+                zones = [dict(row) for row in db.execute("SELECT * FROM zones WHERE status='启用'")]
+                records_by_zone: dict[int, list[dict]] = {}
+                for row in db.execute(
+                    "SELECT zone_records.* FROM zone_records JOIN zones ON zones.id=zone_records.zone_id WHERE zones.status='启用'"
+                ):
+                    records_by_zone.setdefault(row["zone_id"], []).append(dict(row))
+                for zone in zones:
+                    zone["records"] = records_by_zone.get(zone["id"], [])
+                groups: dict[str, dict] = {}
+                default_group = None
+                for row in db.execute("SELECT * FROM upstream_groups"):
+                    group = {**dict(row), "servers": json.loads(row["servers_json"])}
+                    groups[group["name"]] = group
+                    if group["is_default"]:
+                        default_group = group
+            self._query_config_cache = {
+                "policies": policies,
+                "zones": zones,
+                "groups": groups,
+                "default_group": default_group,
+            }
+            self._query_config_loaded_at = time.monotonic()
+            return self._query_config_cache
+
     @staticmethod
     def _schedule_is_active(schedule_json: str, now: datetime) -> bool:
         if not schedule_json:
@@ -489,8 +538,7 @@ class DnsRuntime:
         qname = qname.rstrip(".").encode("idna").decode("ascii").lower()
         local_now = now or datetime.now().astimezone()
         candidates = []
-        with self._connect() as db:
-            rows = db.execute("SELECT * FROM policies WHERE status=?", (ACTIVE_STATUS,)).fetchall()
+        rows = self._query_config()["policies"]
         for row in rows:
             if not self._schedule_is_active(row["schedule_json"], local_now):
                 continue
@@ -564,13 +612,11 @@ class DnsRuntime:
 
     def _matching_zone(self, qname: str) -> dict | None:
         normalized = qname.rstrip(".").lower()
-        with self._connect() as db:
-            zones = [dict(row) for row in db.execute("SELECT * FROM zones WHERE status='启用'")]
-            matches = [zone for zone in zones if normalized == zone["name"] or normalized.endswith("." + zone["name"])]
-            if not matches:
-                return None
-            zone = max(matches, key=lambda item: len(item["name"].split(".")))
-            zone["records"] = [dict(row) for row in db.execute("SELECT * FROM zone_records WHERE zone_id=?", (zone["id"],))]
+        zones = self._query_config()["zones"]
+        matches = [zone for zone in zones if normalized == zone["name"] or normalized.endswith("." + zone["name"])]
+        if not matches:
+            return None
+        zone = max(matches, key=lambda item: len(item["name"].split(".")))
         return zone
 
     @staticmethod
@@ -850,14 +896,10 @@ class DnsRuntime:
         return selected
 
     def _get_group(self, name: str | None = None) -> dict | None:
-        with self._connect() as db:
-            if name is None:
-                row = db.execute("SELECT * FROM upstream_groups WHERE is_default=1 LIMIT 1").fetchone()
-            else:
-                row = db.execute("SELECT * FROM upstream_groups WHERE name=?", (name,)).fetchone()
-        if row is None:
-            return None
-        return {**dict(row), "servers": json.loads(row["servers_json"])}
+        config = self._query_config()
+        if name is None:
+            return config["default_group"]
+        return config["groups"].get(name)
 
     def _ordered_servers(self, group: dict) -> list[dict]:
         servers = group["servers"]
