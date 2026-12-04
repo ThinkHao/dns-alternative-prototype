@@ -6,16 +6,19 @@ from __future__ import annotations
 import copy
 import json
 import os
+import socket
 import sys
+import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
 sys.path.insert(0, str(Path(__file__).parent / "deploy" / "cluster"))
 
-from sync_nodes import NodeClient, SyncError, load_nodes, synchronize
+from sync_nodes import NodeClient, SyncError, config_body, load_nodes, synchronize
 
 
 VERSION = "0.8.0"
@@ -216,12 +219,125 @@ def verify_http_cookie_and_origin() -> None:
         thread.join(timeout=2)
 
 
+def _free_port(used: set[int], *, udp: bool = False) -> int:
+    for _ in range(128):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+            tcp.bind(("127.0.0.1", 0))
+            port = int(tcp.getsockname()[1])
+        if port in used:
+            continue
+        if udp:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+                    datagram.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        used.add(port)
+        return port
+    raise OSError("could not reserve isolated loopback ports")
+
+
+def verify_live_nodes_end_to_end() -> None:
+    root = Path(__file__).resolve().parent
+    password = "cluster-sync-integration-password"
+    used_ports: set[int] = set()
+    processes: list[subprocess.Popen] = []
+    clients: dict[str, NodeClient] = {}
+    with tempfile.TemporaryDirectory() as directory:
+        try:
+            for name in ("source", "target"):
+                api_port = _free_port(used_ports)
+                dns_port = _free_port(used_ports, udp=True)
+                env = os.environ.copy()
+                env.update({
+                    "DNS_ALT_API_HOST": "127.0.0.1",
+                    "DNS_ALT_API_PORT": str(api_port),
+                    "DNS_ALT_DNS_HOST": "127.0.0.1",
+                    "DNS_ALT_DNS_PORT": str(dns_port),
+                    "DNS_ALT_DB_PATH": str(Path(directory) / f"{name}.sqlite3"),
+                    "DNS_ALT_ADMIN_PASSWORD": password,
+                    "DNS_ALT_VERSION": VERSION,
+                })
+                env.pop("DNS_ALT_ALLOWED_HOSTS", None)
+                env.pop("DNS_ALT_DNS_PROXY_PROTOCOL", None)
+                env.pop("DNS_ALT_DOT_CERT_FILE", None)
+                env.pop("DNS_ALT_DOT_KEY_FILE", None)
+                process = subprocess.Popen(
+                    [sys.executable, str(root / "server.py")],
+                    cwd=root,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                processes.append(process)
+                node = {"name": name, "url": f"http://127.0.0.1:{api_port}", "password_env": "TEST_ONLY"}
+                clients[name] = NodeClient(node, password, timeout=1)
+
+            for index, (name, client) in enumerate(clients.items()):
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if processes[index].poll() is not None:
+                        raise AssertionError(f"{name} DNS Alternative process exited during startup")
+                    try:
+                        health = client.health()
+                        if health.get("ok") and health.get("dns_runtime", {}).get("running"):
+                            break
+                    except SyncError:
+                        pass
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError(f"{name} DNS Alternative process did not become healthy")
+
+            source = clients["source"]
+            source.login()
+            source.import_config({
+                "schema_version": "dns-local-config/v1",
+                "policies": [{
+                    "name": "cluster-sync-integration",
+                    "domain": "cluster-sync.example.test",
+                    "network": "127.0.0.0/8",
+                    "line": "内网",
+                    "priority": 100,
+                    "action_type": "answer",
+                    "target": "192.0.2.53",
+                    "ttl": 60,
+                    "status": "启用",
+                }],
+                "upstream_groups": [],
+                "zones": [],
+                "domain_blocklists": [],
+            })
+            desired = config_body(source.export_config())
+            report = synchronize(
+                desired,
+                VERSION,
+                [{"name": "target"}],
+                lambda _node: clients["target"],
+                apply=True,
+            )
+            assert report["ok"] is True
+            target_state = clients["target"]._request("GET", "/api/state")
+            assert any(policy["name"] == "cluster-sync-integration" for policy in target_state["policies"])
+            assert config_body(clients["target"].export_config()) == desired
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.terminate()
+            for process in processes:
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+
 def main() -> None:
     verify_node_manifest_safety()
     verify_preflight_and_version_gate()
     verify_apply_and_rollback()
     verify_http_cookie_and_origin()
-    print("cluster config sync manifest safety, session/origin, preflight, and rollback: PASS")
+    verify_live_nodes_end_to_end()
+    print("cluster config sync manifest, session/origin, preflight, rollback, and live-node sync: PASS")
 
 
 if __name__ == "__main__":
