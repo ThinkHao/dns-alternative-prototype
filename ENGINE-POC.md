@@ -8,6 +8,7 @@
 - v0.8.0 已发布 amd64/arm64 镜像；[main CI](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47295030200)、[tag CI](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47295355258) 和 [release workflow](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47295355310) 均成功。
 - Rocky Linux 9.5 / Podman 5.2.2 测试机已运行 v0.8.0 host-network Quadlet。`ss` 显示应用直接绑定 `172.20.19.113:53` UDP/TCP；管理 API 只监听 `127.0.0.1:8765`；健康接口返回 `mode=local-mvp`。
 - 在主机 53 端口执行 UDP/TCP 策略查询均返回预期 `192.0.2.53`；随后已停用并删除临时测试策略。一次真实递归查询 `example.com A` 返回 NOERROR；当时运行指标为查询日志队列 0、写入错误 0。
+- v0.8.0 host-network 端口 53 固定 A 单规则 UDP 基线：20.01 QPS 持续 60 秒，1200/1200 成功，0 错误；P50 7.03 ms、P95 10.11 ms、P99 13.15 ms、最大 139.48 ms。结束时日志队列 0、写入错误 0；该结果只代表本次单机 Python MVP 测试，不是 dnsdist/Recursor 容量结论或产品承诺。
 - firewalld 永久规则仅允许观测到的网关来源 `172.20.19.1/32` 访问 UDP/TCP 53。客户端仍经 Mihomo 接管 DNS，因此外部客户端到服务器的独立网络路径尚未验证；没有调整 Mihomo 或客户端路由。
 - 升级前已备份 0.7.1 Quadlet 和 `/var/lib/dns-alternative` 数据目录，备份目录为 `/root/dns-alternative-v0.7.1-backup-20261204161634`。旧的 0.7.1 桥接部署现已替换为 0.8.0 host-network 部署。
 
