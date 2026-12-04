@@ -8,6 +8,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import secrets
 import time
 
 import dns.message
@@ -41,14 +42,23 @@ def _request(server: str, port: int, name: str, rdtype: int, protocol: str, time
 
 def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
     query_type = dns.rdatatype.from_text(args.type)
+    run_id = secrets.token_hex(4)
+
+    def query_name(index: int, *, warmup: bool = False) -> str:
+        if not args.unique_names:
+            return args.name
+        suffix = args.name.rstrip(".")
+        label = f"bench-{run_id}-{'w' if warmup else 'q'}{index}"
+        return f"{label}.{suffix}"
+
     warmup_failures = sum(
-        _request(args.server, args.port, args.name, query_type, protocol, args.timeout)[2] is not None
-        for _ in range(args.warmup)
+        _request(args.server, args.port, query_name(index, warmup=True), query_type, protocol, args.timeout)[2] is not None
+        for index in range(args.warmup)
     )
     started = time.perf_counter()
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         samples = list(pool.map(
-            lambda _index: _request(args.server, args.port, args.name, query_type, protocol, args.timeout),
+            lambda index: _request(args.server, args.port, query_name(index), query_type, protocol, args.timeout),
             range(args.queries),
         ))
     duration = time.perf_counter() - started
@@ -67,6 +77,7 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         "query": f"{args.name} {args.type.upper()}",
         "queries": args.queries,
         "concurrency": args.concurrency,
+        "unique_names": args.unique_names,
         "warmup_failures": warmup_failures,
         "success": sum(sample[2] is None for sample in samples),
         "errors": dict(errors),
@@ -89,6 +100,7 @@ def main() -> int:
     parser.add_argument("--concurrency", type=_positive_int, default=16)
     parser.add_argument("--warmup", type=int, default=12)
     parser.add_argument("--name", default="example.com", help="DNS name to query")
+    parser.add_argument("--unique-names", action="store_true", help="use a unique subdomain for every query to reduce cache hits")
     parser.add_argument("--type", default="A", help="DNS record type")
     parser.add_argument("--timeout", type=float, default=3.0)
     args = parser.parse_args()

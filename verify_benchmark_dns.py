@@ -41,9 +41,11 @@ def main() -> None:
         server.DB_PATH = Path(temp_dir) / "benchmark.sqlite3"
         server.init_db()
         runtime = DnsRuntime(server.DB_PATH, host="127.0.0.1", port=available_dns_port())
+        observed_names: list[str] = []
 
         def answer(wire: bytes, _client_ip: str, transport: str = "udp") -> bytes:
             query = dns.message.from_wire(wire)
+            observed_names.append(query.question[0].name.to_text())
             response = dns.message.make_response(query)
             if query.question[0].rdtype == dns.rdatatype.A:
                 response.answer.append(dns.rrset.from_text(query.question[0].name, 30, "IN", "A", "192.0.2.10"))
@@ -63,6 +65,7 @@ def main() -> None:
                     "--concurrency", "4",
                     "--warmup", "2",
                     "--name", "bench.example.test",
+                    "--unique-names",
                     "--type", "A",
                 ],
                 capture_output=True,
@@ -77,8 +80,11 @@ def main() -> None:
         reports = [json.loads(line) for line in result.stdout.splitlines()]
         assert len(reports) == 2
         assert {report["protocol"] for report in reports} == {"UDP", "TCP"}
+        assert all(report["unique_names"] for report in reports)
         assert all(report["success"] == 32 and not report["errors"] for report in reports)
         assert all(report["rcode_counts"] == {"NOERROR": 32} for report in reports)
+        assert len(observed_names) == 68
+        assert len(set(observed_names)) == len(observed_names)
         print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True}, ensure_ascii=False))
 
 
