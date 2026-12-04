@@ -16,6 +16,10 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import dns.message
+import dns.query
+import dns.rdatatype
+
 
 sys.path.insert(0, str(Path(__file__).parent / "deploy" / "cluster"))
 
@@ -244,6 +248,7 @@ def verify_live_nodes_end_to_end() -> None:
     used_ports: set[int] = set()
     processes: list[subprocess.Popen] = []
     clients: dict[str, NodeClient] = {}
+    dns_ports: dict[str, int] = {}
     with tempfile.TemporaryDirectory() as directory:
         try:
             for name in ("source", "target"):
@@ -271,6 +276,7 @@ def verify_live_nodes_end_to_end() -> None:
                     stderr=subprocess.STDOUT,
                 )
                 processes.append(process)
+                dns_ports[name] = dns_port
                 node = {"name": name, "url": f"http://127.0.0.1:{api_port}", "password_env": "TEST_ONLY"}
                 clients[name] = NodeClient(node, password, timeout=1)
 
@@ -330,6 +336,10 @@ def verify_live_nodes_end_to_end() -> None:
             target_state = clients["target"]._request("GET", "/api/state")
             assert any(policy["name"] == "cluster-sync-integration" for policy in target_state["policies"])
             assert config_body(clients["target"].export_config()) == desired
+            query = dns.message.make_query("cluster-sync.example.test", dns.rdatatype.A)
+            answer = dns.query.udp(query, "127.0.0.1", port=dns_ports["target"], timeout=3)
+            addresses = [record.address for rrset in answer.answer for record in rrset]
+            assert addresses == ["192.0.2.53"], addresses
         finally:
             for process in processes:
                 if process.poll() is None:
@@ -354,7 +364,7 @@ def main() -> None:
     verify_http_cookie_and_origin()
     if args.live:
         verify_live_nodes_end_to_end()
-    suffix = ", live-node sync" if args.live else ""
+    suffix = ", live-node sync and DNS data plane" if args.live else ""
     print(f"cluster config sync manifest, session/origin, preflight, and rollback{suffix}: PASS")
 
 
