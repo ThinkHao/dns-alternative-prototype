@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import ipaddress
 import http.client
 import json
@@ -47,6 +48,8 @@ DEFAULT_RECURSION_ALLOW_CIDRS = (
 )
 DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
+DNS_QUERY_DURATION_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
+DNS_QUERY_DURATION_TRANSPORTS = ("udp", "tcp", "dot", "doh")
 UDP_WORKER_COUNT = 32
 UDP_QUEUE_SIZE = 256
 TCP_WORKER_COUNT = 32
@@ -264,7 +267,7 @@ class _UDPHandler(socketserver.BaseRequestHandler):
                 client_ip, wire = parse_proxy_v2_header(wire, 0x2, client_ip)
             except ValueError:
                 return
-        response = self.server.runtime.answer(wire, client_ip)
+        response = self.server.runtime.answer(wire, client_ip, transport="udp")
         if response:
             sock.sendto(response, self.client_address)
 
@@ -278,6 +281,7 @@ class _TCPHandler(socketserver.StreamRequestHandler):
 
     def handle(self):
         client_ip = self.client_address[0]
+        transport = getattr(self.server, "transport", "tcp")
         if getattr(self.server, "proxy_protocol", False):
             fixed_header = self._read_exactly(16)
             if fixed_header is None:
@@ -304,10 +308,13 @@ class _TCPHandler(socketserver.StreamRequestHandler):
             wire = self._read_exactly(length)
             if wire is None:
                 return
+            transfer_started = time.monotonic()
             responses = self.server.runtime.authoritative_transfer(wire, client_ip)
             if responses is None:
-                response = self.server.runtime.answer(wire, client_ip)
+                response = self.server.runtime.answer(wire, client_ip, transport=transport)
                 responses = [response] if response else []
+            else:
+                self.server.runtime._record_query_duration(transport, time.monotonic() - transfer_started)
             for response in responses:
                 self.wfile.write(struct.pack("!H", len(response)) + response)
                 self.wfile.flush()
@@ -382,12 +389,15 @@ class DnsRuntime:
             raise last_error or OSError("Unable to reserve a shared DNS UDP/TCP port.")
         self.udp_server.runtime = self
         self.tcp_server.runtime = self
+        self.udp_server.transport = "udp"
+        self.tcp_server.transport = "tcp"
         self.udp_server.proxy_protocol = proxy_protocol
         self.tcp_server.proxy_protocol = proxy_protocol
         if tls_context:
             try:
                 self.dot_server = _TLSServer((self.dot_host, dot_port), _TCPHandler, tls_context)
                 self.dot_server.runtime = self
+                self.dot_server.transport = "dot"
                 self.dot_port = int(self.dot_server.server_address[1])
             except OSError:
                 self.udp_server.server_close()
@@ -412,6 +422,9 @@ class DnsRuntime:
         self._blocklist_cache_loaded_at = 0.0
         self._blocklist_cache: list[dict] = []
         self._query_count = 0
+        self._query_duration_lock = threading.Lock()
+        self._query_duration_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_QUERY_DURATION_TRANSPORTS}
+        self._query_duration_sums = {transport: 0.0 for transport in DNS_QUERY_DURATION_TRANSPORTS}
         self._health_stop = threading.Event()
         self._health_thread: threading.Thread | None = None
         self._health_checked_at: dict[int, float] = {}
@@ -528,6 +541,32 @@ class DnsRuntime:
                 return True
         except OSError:
             return False
+
+    def _record_query_duration(self, transport: str, duration: float) -> None:
+        if transport not in self._query_duration_bins:
+            return
+        value = max(0.0, duration)
+        bucket = bisect.bisect_left(DNS_QUERY_DURATION_BUCKETS, value)
+        with self._query_duration_lock:
+            self._query_duration_bins[transport][bucket] += 1
+            self._query_duration_sums[transport] += value
+
+    def query_duration_stats(self) -> dict[str, dict]:
+        with self._query_duration_lock:
+            stats = {}
+            for transport, bins in self._query_duration_bins.items():
+                cumulative = []
+                count = 0
+                for bucket_count in bins[:-1]:
+                    count += bucket_count
+                    cumulative.append(count)
+                count += bins[-1]
+                stats[transport] = {
+                    "buckets": cumulative,
+                    "count": count,
+                    "sum": self._query_duration_sums[transport],
+                }
+            return stats
 
     def _health_loop(self) -> None:
         while not self._health_stop.is_set():
@@ -1291,7 +1330,14 @@ class DnsRuntime:
                 self._query_log_write_errors += len(batch)
             print(f"DNS query log batch write failed: {exc}", flush=True)
 
-    def answer(self, wire: bytes, client_ip: str) -> bytes | None:
+    def answer(self, wire: bytes, client_ip: str, transport: str = "udp") -> bytes | None:
+        started = time.monotonic()
+        try:
+            return self._answer(wire, client_ip)
+        finally:
+            self._record_query_duration(transport, time.monotonic() - started)
+
+    def _answer(self, wire: bytes, client_ip: str) -> bytes | None:
         started = time.monotonic()
         try:
             query = dns.message.from_wire(wire)

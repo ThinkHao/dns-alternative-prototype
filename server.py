@@ -36,6 +36,7 @@ import dns.rdatatype
 import dns.zone
 
 from dnsdist_compiler import compile_fragment, compile_lab_config
+from dns_runtime import DNS_QUERY_DURATION_BUCKETS, DNS_QUERY_DURATION_TRANSPORTS
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -784,6 +785,15 @@ def prometheus_metrics() -> str:
         zone_counts = {row["status"]: row["count"] for row in db.execute("SELECT status,COUNT(*) AS count FROM zones GROUP BY status")}
         upstream_count = db.execute("SELECT COUNT(*) FROM upstream_groups").fetchone()[0]
     runtime = RUNTIME.info() if RUNTIME else {"running": False, "query_count": 0, "target_health": {}, "transports": []}
+    duration_stats = RUNTIME.query_duration_stats() if RUNTIME else {}
+    duration_lines = []
+    for transport in DNS_QUERY_DURATION_TRANSPORTS:
+        stats = duration_stats.get(transport, {"buckets": [], "count": 0, "sum": 0.0})
+        for bound, count in zip(DNS_QUERY_DURATION_BUCKETS, stats["buckets"]):
+            duration_lines.append(f'dns_alternative_dns_query_duration_seconds_bucket{{transport="{transport}",le="{bound:g}"}} {count}')
+        duration_lines.append(f'dns_alternative_dns_query_duration_seconds_bucket{{transport="{transport}",le="+Inf"}} {stats["count"]}')
+        duration_lines.append(f'dns_alternative_dns_query_duration_seconds_sum{{transport="{transport}"}} {stats["sum"]:.9g}')
+        duration_lines.append(f'dns_alternative_dns_query_duration_seconds_count{{transport="{transport}"}} {stats["count"]}')
     health = {"healthy": 0, "unhealthy": 0, "unknown": 0}
     for policy in runtime.get("target_health", {}).values():
         for state in health:
@@ -795,6 +805,9 @@ def prometheus_metrics() -> str:
         "# HELP dns_alternative_dns_queries_total DNS queries handled since process start.",
         "# TYPE dns_alternative_dns_queries_total counter",
         f'dns_alternative_dns_queries_total {int(runtime.get("query_count", 0))}',
+        "# HELP dns_alternative_dns_query_duration_seconds DNS query processing time inside the server.",
+        "# TYPE dns_alternative_dns_query_duration_seconds histogram",
+        *duration_lines,
         "# HELP dns_alternative_dns_worker_threads Configured DNS request worker threads.",
         "# TYPE dns_alternative_dns_worker_threads gauge",
         *(f'dns_alternative_dns_worker_threads{{transport="{transport}"}} {int(runtime.get(f"{transport}_workers", 0))}' for transport in ("udp", "tcp", "dot")),
@@ -1639,7 +1652,7 @@ class Handler(SimpleHTTPRequestHandler):
         client_ip = self.doh_client_ip()
         if client_ip is None:
             return self.send_json(400, {"error": "同机反向代理必须提供单个有效的 X-Forwarded-For 客户端地址。"})
-        response = RUNTIME.answer(wire, client_ip)
+        response = RUNTIME.answer(wire, client_ip, transport="doh")
         if not response:
             return self.send_json(400, {"error": "DNS 查询报文无法处理。"})
         self.send_response(200)

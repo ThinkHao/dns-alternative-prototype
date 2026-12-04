@@ -295,7 +295,7 @@ def _verify_proxy_protocol_v2() -> None:
     runtime = DnsRuntime(server.DB_PATH, host="127.0.0.1", port=0, proxy_protocol=True)
     seen_clients: list[str] = []
 
-    def capture_client(wire: bytes, client_ip: str) -> bytes:
+    def capture_client(wire: bytes, client_ip: str, transport: str = "udp") -> bytes:
         seen_clients.append(client_ip)
         return dns.message.make_response(dns.message.from_wire(wire)).to_wire()
 
@@ -1688,6 +1688,14 @@ def main() -> None:
         assert 'dns_alternative_dns_transport_enabled{transport="tcp"} 1' in metrics
         assert 'dns_alternative_dns_transport_enabled{transport="dot"} 0' in metrics
         assert f"dns_alternative_dns_queries_total {runtime.info()['query_count']}" in metrics
+        assert "# TYPE dns_alternative_dns_query_duration_seconds histogram" in metrics
+        for transport in ("udp", "tcp", "dot", "doh"):
+            assert f'dns_alternative_dns_query_duration_seconds_bucket{{transport="{transport}",le="+Inf"}}' in metrics
+            assert f'dns_alternative_dns_query_duration_seconds_count{{transport="{transport}"}}' in metrics
+        udp_latency_count = next(line for line in metrics.splitlines() if line.startswith('dns_alternative_dns_query_duration_seconds_count{transport="udp"} '))
+        tcp_latency_count = next(line for line in metrics.splitlines() if line.startswith('dns_alternative_dns_query_duration_seconds_count{transport="tcp"} '))
+        assert int(udp_latency_count.rsplit(" ", 1)[1]) > 0
+        assert int(tcp_latency_count.rsplit(" ", 1)[1]) > 0
         assert f'dns_alternative_dns_worker_threads{{transport="udp"}} {dns_runtime.UDP_WORKER_COUNT}' in metrics
         assert f'dns_alternative_dns_worker_threads{{transport="tcp"}} {dns_runtime.TCP_WORKER_COUNT}' in metrics
         assert 'dns_alternative_dns_worker_threads{transport="dot"} 0' in metrics
@@ -1789,6 +1797,7 @@ def main() -> None:
             "http_health_check_uses_get_path_and_2xx_status": True,
             "http_non_2xx_marks_target_unhealthy": True,
             "prometheus_metrics_endpoint": True,
+            "prometheus_query_latency_histogram_by_transport": True,
             "udp_bounded_worker_pool_and_saturation_backpressure": True,
             "tcp_bounded_worker_pool_and_connection_backpressure": True,
             "tcp_bounded_worker_pool_stops_idle_sessions_cleanly": True,

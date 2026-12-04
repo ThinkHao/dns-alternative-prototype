@@ -62,6 +62,21 @@ groups:
           summary: "DNS requests are waiting for worker capacity"
           description: "{{ $labels.transport }} has recorded worker backpressure in the last 5 minutes."
 
+      - alert: DNSAlternativeDNSQueryLatencyP95High
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (job, instance, transport, le) (
+              rate(dns_alternative_dns_query_duration_seconds_bucket{job="dns-alternative"}[5m])
+            )
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "DNS {{ $labels.transport }} P95 processing latency is high"
+          description: "Server-side DNS query P95 has stayed above 500 ms for 5 minutes."
+
       - alert: DNSAlternativeQueryLogWriteErrors
         expr: increase(dns_alternative_query_log_write_errors_total{job="dns-alternative"}[5m]) > 0
         for: 1m

@@ -20,7 +20,7 @@
 - 查询日志显示处理动作，可按当前搜索条件流式导出全部留存记录为 UTF-8 CSV；表格仍按 100 条分页。变更记录导出最近 50 条。
 - 运行总览显示本机 DNS 状态、策略/上游组数量、最近请求和当前 QPS；QPS 按浏览器 5 秒轮询本机进程计数估算，进程重启后计数归零。
 - DNS 数据面使用固定工作线程和有界排队，UDP 默认 32 个工作线程、256 个排队位，TCP/DoT 各默认 32 个工作线程、128 个排队位；突发时由接收/accept 循环施加背压，避免为每个数据包或连接创建线程。运行状态和 `/metrics` 可按传输方式查看工作线程数、正在处理数、排队数及队列容量。
-- 提供 `/metrics` Prometheus 文本接口，导出 DNS 运行状态、已启用的 UDP/TCP/DoT 客户端传输方式、查询数、各 DNS 工作池水位、背压等待次数和累计时长、查询日志队列深度和写入错误、上游缓存命中/未命中/条目数、策略/权威区域/上游组数量和目标健康状态；不包含域名、客户端地址等高敏感或高基数标签。
+- 提供 `/metrics` Prometheus 文本接口，导出 DNS 运行状态、已启用的 UDP/TCP/DoT 客户端传输方式、查询数、各 DNS 工作池水位、背压等待次数和累计时长、查询日志队列深度和写入错误、按 UDP/TCP/DoT/DoH 区分的 DNS 服务端处理延迟直方图、上游缓存命中/未命中/条目数、策略/权威区域/上游组数量和目标健康状态；不包含域名、客户端地址等高敏感或高基数标签。
 - Compose 发布配置与 Podman Quadlet 显式检查本机管理 API 健康状态；Quadlet 连续检查失败时会停止容器，由 systemd 按重启策略拉起。
 - 管理 API 默认仅接受回环 Host；可选设置管理员密码启用 8 小时会话。经同机 HTTPS 反向代理访问时，可将其域名加入 Host 白名单。
 - 容器收到 SIGTERM 时会正常关闭 API 与 DNS 服务，便于安全停止和升级。
@@ -103,7 +103,7 @@ SQLite 位于持久卷 `dns-data`。`docker compose down` 不会删除数据；�
 
 ### Prometheus 监控与告警
 
-**deploy/prometheus/dns-alternative-alerts.yml** 提供服务不可达、UDP 监听关闭、地址池目标故障、DNS 工作队列持续拥塞/背压和查询日志写入错误告警。将规则文件加入 Prometheus 的 rule_files，并配置名为 dns-alternative 的抓取任务；告警通知由 Alertmanager 的接收器负责。
+**deploy/prometheus/dns-alternative-alerts.yml** 提供服务不可达、UDP 监听关闭、地址池目标故障、DNS 工作队列持续拥塞/背压、P95 服务端处理延迟超过 500 ms 和查询日志写入错误告警；延迟阈值可按业务目标调整。将规则文件加入 Prometheus 的 rule_files，并配置名为 dns-alternative 的抓取任务；告警通知由 Alertmanager 的接收器负责。
 
     rule_files:
       - /etc/prometheus/rules/dns-alternative-alerts.yml
