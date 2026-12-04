@@ -199,6 +199,7 @@ def _backend_statement(group: dict, server: dict, default: bool) -> str:
     transport = str(group.get("transport", "udp")).lower()
     address = str(server.get("address", ""))
     port = server.get("port", 53)
+    backend_address = address
     fields = [f"address={lua_string(_backend_address(address, port))}"] if transport != "doh" else []
     if not default:
         fields.append(f"pool={lua_string(str(group['name']))}")
@@ -215,6 +216,7 @@ def _backend_statement(group: dict, server: dict, default: bool) -> str:
         bootstrap = str(server.get("bootstrap_address", "")).strip() or host
         doh_port = endpoint.port or 443
         fields[0] = f"address={lua_string(_backend_address(bootstrap, doh_port))}"
+        backend_address = bootstrap
         fields.extend([
             "tls=\"openssl\"",
             f"subjectName={lua_string(host)}",
@@ -223,6 +225,16 @@ def _backend_statement(group: dict, server: dict, default: bool) -> str:
         ])
     elif transport != "udp":
         raise ValueError(f"上游组「{group.get('name', '')}」使用了不支持的传输方式。")
+    source_address = str(group.get("source_address", "")).strip()
+    if source_address:
+        try:
+            source_ip = ipaddress.ip_address(source_address)
+            backend_ip = ipaddress.ip_address(backend_address)
+        except ValueError:
+            raise ValueError(f"dnsdist 上游组「{group.get('name', '')}」的源地址或后端地址无效。")
+        if source_ip.version != backend_ip.version:
+            raise ValueError(f"dnsdist 上游组「{group.get('name', '')}」的源地址与后端地址必须使用相同 IP 地址族。")
+        fields.append(f"source={lua_string(str(source_ip))}")
     return "newServer({" + ", ".join(fields) + "})"
 
 

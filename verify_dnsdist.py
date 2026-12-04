@@ -307,12 +307,23 @@ def main() -> None:
     parser.add_argument("--recursor", help="Optionally use real pdns_recursor upstreams instead of mock servers")
     args = parser.parse_args()
 
-    transport_preview = compile_lab_config(_artifact(), [
-        {"name": "smoke-default", "servers": [{"address": "127.0.0.1", "port": 5399}], "transport": "udp", "is_default": True},
-        {"name": "smoke-pool", "servers": [{"address": "127.0.0.1", "port": 5301}], "transport": "udp", "is_default": False},
-        {"name": "smoke-dot", "servers": [{"address": "192.0.2.53", "port": 853}], "transport": "tls", "tls_server_name": "dns.example.test", "is_default": False},
-        {"name": "smoke-doh", "servers": [{"address": "https://dns.example.test:8443/custom", "port": 8443, "bootstrap_address": "192.0.2.53"}], "transport": "doh", "is_default": False},
-    ])
+    transport_groups = [
+        {"name": "smoke-default", "servers": [{"address": "127.0.0.1", "port": 5399}], "transport": "udp", "source_address": "127.0.0.1", "is_default": True},
+        {"name": "smoke-pool", "servers": [{"address": "127.0.0.1", "port": 5301}], "transport": "udp", "source_address": "127.0.0.1", "is_default": False},
+        {"name": "smoke-dot", "servers": [{"address": "192.0.2.53", "port": 853}], "transport": "tls", "tls_server_name": "dns.example.test", "source_address": "127.0.0.1", "is_default": False},
+        {"name": "smoke-doh", "servers": [{"address": "https://dns.example.test:8443/custom", "port": 8443, "bootstrap_address": "192.0.2.53"}], "transport": "doh", "source_address": "127.0.0.1", "is_default": False},
+    ]
+    transport_preview = compile_lab_config(_artifact(), transport_groups)
+    if transport_preview["config"].count('source="127.0.0.1"') != len(transport_groups):
+        raise RuntimeError("dnsdist config did not preserve source_address for every backend transport")
+    for invalid_source in ("not-an-ip", "2001:db8::1"):
+        invalid_groups = [dict(group) for group in transport_groups]
+        invalid_groups[0]["source_address"] = invalid_source
+        try:
+            compile_lab_config(_artifact(), invalid_groups)
+        except ValueError:
+            continue
+        raise RuntimeError(f"dnsdist compiler accepted invalid source address {invalid_source!r}")
     with tempfile.TemporaryDirectory(prefix="dnsdist-transport-check-") as temp_dir:
         config_path = Path(temp_dir) / "dnsdist.conf"
         config_path.write_text(transport_preview["config"], encoding="utf-8")
@@ -325,11 +336,11 @@ def main() -> None:
         )
         if check.returncode:
             raise RuntimeError(f"dnsdist UDP/DoT/DoH backend config check failed:\n{check.stdout}{check.stderr}")
-    print("dnsdist configured UDP/DoT/DoH backend syntax: PASS")
+    print("dnsdist configured UDP/DoT/DoH backends and source-address validation: PASS")
 
     result = compile_lab_config(_artifact(), [
-        {"name": "smoke-default", "servers": [{"address": "127.0.0.1", "port": 5399}], "transport": "udp", "is_default": True},
-        {"name": "smoke-pool", "servers": [{"address": "127.0.0.1", "port": 5301}], "transport": "udp", "is_default": False},
+        {"name": "smoke-default", "servers": [{"address": "127.0.0.1", "port": 5399}], "transport": "udp", "source_address": "127.0.0.1", "is_default": True},
+        {"name": "smoke-pool", "servers": [{"address": "127.0.0.1", "port": 5301}], "transport": "udp", "source_address": "127.0.0.1", "is_default": False},
     ])
     template_ports: dict[str, int] = {}
     for old_port in ("5300", "5399", "5301"):
@@ -349,10 +360,10 @@ def main() -> None:
         extra_ports[name] = port
         used_ports.add(port)
 
-    default_entry = f'local dns_alternative_default_backend_1 = newServer({{address="127.0.0.1:{template_ports["5399"]}"}})'
-    pool_entry = f'newServer({{address="127.0.0.1:{template_ports["5301"]}", pool="smoke-pool"}})'
-    default_server = f'local dns_alternative_default_backend_1 = newServer({{address="127.0.0.1:{template_ports["5399"]}", name="smoke-default", checkName="health.test.", checkType="A", checkInterval=1, checkTimeout=500}})'
-    pool_server = f'newServer({{address="127.0.0.1:{template_ports["5301"]}", pool="smoke-pool", name="smoke-good", checkName="health.test.", checkType="A", checkInterval=1, checkTimeout=500}})'
+    default_entry = f'local dns_alternative_default_backend_1 = newServer({{address="127.0.0.1:{template_ports["5399"]}", source="127.0.0.1"}})'
+    pool_entry = f'newServer({{address="127.0.0.1:{template_ports["5301"]}", pool="smoke-pool", source="127.0.0.1"}})'
+    default_server = f'local dns_alternative_default_backend_1 = newServer({{address="127.0.0.1:{template_ports["5399"]}", source="127.0.0.1", name="smoke-default", checkName="health.test.", checkType="A", checkInterval=1, checkTimeout=500}})'
+    pool_server = f'newServer({{address="127.0.0.1:{template_ports["5301"]}", pool="smoke-pool", source="127.0.0.1", name="smoke-good", checkName="health.test.", checkType="A", checkInterval=1, checkTimeout=500}})'
     if default_entry not in config or pool_entry not in config:
         raise RuntimeError("dnsdist test config did not contain the expected backend declarations")
     config = config.replace(default_entry, default_server, 1).replace(pool_entry, pool_server, 1)
