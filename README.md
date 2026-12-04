@@ -7,7 +7,7 @@
 - 按客户端 IPv4/IPv6 CIDR、域名精确匹配或通配后缀、优先级匹配策略。
 - 策略可选按周一至周日和服务器本地时间窗口生效，包含起始时刻、不包含结束时刻，并支持跨午夜；关闭时间条件时全天生效。时间窗口由本机 Python DNS 运行时执行，dnsdist 预览会提示并排除这类策略，避免被误当作全天规则。
 - 策略可选设置到期日，到期日当天仍有效，服务器本地日期进入次日后停止命中并从发布预览排除；留空表示长期有效。到期日及其编辑记录可通过配置快照和审计事件追溯，修改到期日可恢复。dnsdist 规则片段不支持到期调度，因此所有带到期日的策略都不会导出到该片段，仅由本机 Python DNS 运行时执行。
-- 策略动作支持固定 A/AAAA、2–16 个同类型 IPv4 或 IPv6 地址的 A/AAAA 多地址轮询、上游转发及域名拦截；另可导入本地威胁域名库，支持 IDN、hosts 文本、精确/后缀匹配、客户端 CIDR、优先级例外、预览、同名替换、启停、审计和配置备份恢复。单来源最多 20000 个域名、全部来源合计最多 50000 个。威胁条目同步进入 dnsdist 规则预览。轮询策略可选 TCP 或 HTTP GET 健康检查（5–300 秒），故障地址会从答复中摘除，全部故障时回退到下一条匹配策略或默认上游。启动或变更后首次探测完成前，未知目标暂按可用处理。TCP 检查连接端口；HTTP 检查只接受 2xx 状态，不验证 HTTPS、响应内容或业务语义；dnsdist 预览片段不执行此健康检查。威胁库在变更后最多约 0.5 秒同步到查询运行时；当前仅支持管理员提供的本地清单，不自动连接在线情报订阅。
+- 策略动作支持固定 A/AAAA、2–16 个同类型 IPv4 或 IPv6 地址的 A/AAAA 多地址轮询、上游转发及域名拦截；可导入本地威胁域名库，或使用 `deploy/feeds/update_feeds.py` 拉取纯文本在线情报。威胁库支持 IDN、hosts 文本、精确/后缀匹配、客户端 CIDR、优先级、预览、同名替换、启停、审计和配置备份恢复。单来源最多 20000 个域名、全部来源合计最多 50000 个。威胁条目同步进入 dnsdist 规则预览。轮询策略可选 TCP 或 HTTP GET 健康检查（5–300 秒），故障地址会从答复中摘除，全部故障时回退到下一条匹配策略或默认上游。启动或变更后首次探测完成前，未知目标暂按可用处理。TCP 检查连接端口；HTTP 检查只接受 2xx 状态，不验证 HTTPS、响应内容或业务语义；dnsdist 预览片段不执行此健康检查。威胁库变更后最多约 0.5 秒同步到查询运行时；在线情报由运维方显式执行拉取命令或配置外部定时器，应用内置定时调度尚未实现。
 - 管理单机权威区域和 A、AAAA、CAA、CNAME、DNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；DNAME 为子域查询返回标准 DNAME 与合成 CNAME；支持 DNS 通配符合成和空非终端 NODATA；子域 NS 委派返回非权威 referral，并附带区内名称服务器的 A/AAAA glue；控制台支持编辑区域记录和 SOA 的 MNAME、RNAME、默认/负缓存 TTL、refresh、retry、expire；支持 BIND 区域文件导入/导出、TCP AXFR 和基于最近 16 个 serial 快照的 IXFR 增量；区域传送默认拒绝，可按区域同时校验来源 CIDR 与 TSIG HMAC-SHA256。请求 serial 超出保留历史时回退为完整 AXFR。自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录或 SOA 设置变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。DoT/DoH 组可选择信任加密上游的 DNSSEC AD 验证标记：本机发送 AD 请求信号，并且只在客户端请求 AD/DO、未设置 CD 时回传上游 AD；明文上游的 AD 始终清除。该选项信任上游验证，不代表本机执行完整 DNSSEC 验签，遵循 [RFC 3655](https://www.rfc-editor.org/rfc/rfc3655.html) 和 [RFC 6840](https://www.rfc-editor.org/rfc/rfc6840.html) 的 AD 位信任与请求语义。
@@ -349,6 +349,27 @@ python deploy/cluster/sync_nodes.py --config deploy/cluster/config-export.json -
 
 每个目标都需启用管理员密码与 HTTPS 反向代理，并将管理域名加入 `DNS_ALT_ALLOWED_HOSTS`；代理需保留原 Host 和 Origin。内网 CA 可通过 `--ca-bundle <CA文件>` 指定，仍会校验证书。默认不使用 `HTTP(S)_PROXY` 环境变量；需要通过代理连接时再显式加 `--use-env-proxy`。节点 URL 必须指向 API 根路径，HTTP 仅允许通过 `--allow-loopback-http` 开启的本机自动化测试。
 
+## 在线威胁情报拉取
+
+`deploy/feeds/update_feeds.py` 支持多个 UTF-8 纯文本域名/hosts 清单；源 URL 和目标节点默认都要求 HTTPS、校验证书且不跟随重定向。清单示例：
+
+```json
+{
+  "schema_version": "dns-threat-feeds/v1",
+  "feeds": [
+    {"name":"vendor-feed","url":"https://intel.example.net/domains.txt","match_mode":"suffix","client_networks":["192.168.0.0/16"],"priority":700,"status":"启用"}
+  ]
+}
+```
+
+密码由凭据管理器注入环境变量。默认命令只拉取并预览；全部源通过解析、目标 API 预览和 50000 域名总量检查后，加 `--apply` 才会发布。每个来源按名称替换，清单中未列出的现有来源会保留；发布后回读校验，失败时恢复发布前完整配置。为了保证自动回滚，若当前配置快照超出节点 API 的 1 MiB 导入上限，命令会在写入前拒绝发布。清单最多 64 KiB，源文件单个最多 1 MB；URL 不支持凭据和查询串；应用不会内置定时器，更新周期需由运维方用 Cron 或 systemd timer 调度。
+
+```sh
+# DNS_ALT_ADMIN_PASSWORD 由安全凭据管理器注入
+python deploy/feeds/update_feeds.py --manifest deploy/feeds/feeds.json --node-url https://dns.example.net --password-env DNS_ALT_ADMIN_PASSWORD
+python deploy/feeds/update_feeds.py --manifest deploy/feeds/feeds.json --node-url https://dns.example.net --password-env DNS_ALT_ADMIN_PASSWORD --apply
+```
+
 ## 验证和发布
 
 本机端到端检查（会启动临时 IPv4/IPv6 loopback DNS 和 mock 上游，不访问公网 DNS）：
@@ -357,6 +378,7 @@ python deploy/cluster/sync_nodes.py --config deploy/cluster/config-export.json -
 python -m pip install -r requirements.txt
 python verify_mvp.py
 python verify_cluster_sync.py
+python verify_feed_sync.py
 python verify_cluster_sync.py --live
 ```
 

@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import socket
+import ssl
 import sys
 import subprocess
 import tempfile
@@ -18,6 +19,7 @@ from pathlib import Path
 
 import dns.message
 import dns.query
+import dns.rcode
 import dns.rdatatype
 
 
@@ -88,6 +90,27 @@ def verify_preflight_and_version_gate() -> None:
     else:
         raise AssertionError("version mismatch was not rejected")
     assert old_version.state == config("192.0.2.3")
+
+
+def verify_rollback_snapshot_size_gate() -> None:
+    events: list[str] = []
+    large = config("192.0.2.4")
+    large["domain_blocklists"] = [{
+        "name": "large-snapshot",
+        "match_mode": "exact",
+        "client_networks": ["127.0.0.0/8"],
+        "priority": 500,
+        "domains": ["x" * 253 for _ in range(5000)],
+        "status": "启用",
+    }]
+    node = FakeNode("large", large, events)
+    try:
+        synchronize(config("192.0.2.10"), VERSION, [{"name": "large"}], lambda _item: node, apply=True)
+    except SyncError as exc:
+        assert "回滚快照超过 API 导入上限" in str(exc)
+    else:
+        raise AssertionError("oversized rollback snapshot was accepted")
+    assert not any(event.endswith(":import") for event in events)
 
 
 def verify_apply_and_rollback() -> None:
@@ -249,6 +272,8 @@ def verify_live_nodes_end_to_end() -> None:
     processes: list[subprocess.Popen] = []
     clients: dict[str, NodeClient] = {}
     dns_ports: dict[str, int] = {}
+    feed_server: ThreadingHTTPServer | None = None
+    feed_thread: threading.Thread | None = None
     with tempfile.TemporaryDirectory() as directory:
         try:
             for name in ("source", "target"):
@@ -340,7 +365,47 @@ def verify_live_nodes_end_to_end() -> None:
             answer = dns.query.udp(query, "127.0.0.1", port=dns_ports["target"], timeout=3)
             addresses = [record.address for rrset in answer.answer for record in rrset]
             assert addresses == ["192.0.2.53"], addresses
+
+            class FeedHandler(BaseHTTPRequestHandler):
+                def log_message(self, _format: str, *_args: object) -> None:
+                    pass
+
+                def do_GET(self) -> None:
+                    body = b"threat-feed.example.test\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            feed_server = ThreadingHTTPServer(("127.0.0.1", 0), FeedHandler)
+            feed_thread = threading.Thread(target=feed_server.serve_forever, daemon=True)
+            feed_thread.start()
+            sys.path.insert(0, str(root / "deploy" / "feeds"))
+            from update_feeds import update_feeds
+
+            feed_result = update_feeds(clients["target"], [{
+                "name": "integration-threat-feed",
+                "url": f"http://127.0.0.1:{feed_server.server_port}/feed.txt",
+                "match_mode": "suffix",
+                "client_networks": ["127.0.0.0/8"],
+                "priority": 600,
+                "status": "启用",
+                "timeout": 2,
+                "ssl_context": ssl.create_default_context(),
+                "use_env_proxy": False,
+            }], apply=True)
+            assert feed_result["ok"] is True
+            time.sleep(0.6)
+            blocked_query = dns.message.make_query("test.threat-feed.example.test", dns.rdatatype.A)
+            blocked_answer = dns.query.udp(blocked_query, "127.0.0.1", port=dns_ports["target"], timeout=3)
+            assert blocked_answer.rcode() == dns.rcode.NXDOMAIN, blocked_answer
         finally:
+            if feed_server:
+                feed_server.shutdown()
+                feed_server.server_close()
+            if feed_thread:
+                feed_thread.join(timeout=2)
             for process in processes:
                 if process.poll() is None:
                     process.terminate()
@@ -360,6 +425,7 @@ def main() -> None:
     args = parser.parse_args()
     verify_node_manifest_safety()
     verify_preflight_and_version_gate()
+    verify_rollback_snapshot_size_gate()
     verify_apply_and_rollback()
     verify_http_cookie_and_origin()
     if args.live:

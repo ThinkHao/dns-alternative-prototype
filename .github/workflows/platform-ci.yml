@@ -40,6 +40,9 @@ jobs:
       - name: Verify multi-node config sync and rollback
         run: python verify_cluster_sync.py
 
+      - name: Verify threat feed preflight and rollback
+        run: python verify_feed_sync.py
+
       - name: Verify live multi-node synchronization
         if: runner.os == 'Linux'
         run: python verify_cluster_sync.py --live

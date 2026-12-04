@@ -249,6 +249,9 @@ def synchronize(
         if current_export.get("application_version") != source_version:
             raise SyncError(f"节点 {node['name']} 的配置导出版本不匹配；没有节点被修改。")
         current = _core_config(current_export)
+        rollback_body = {"config": current}
+        if len(json.dumps(rollback_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MAX_IMPORT_BYTES:
+            raise SyncError(f"节点 {node['name']} 的回滚快照超过 API 导入上限；没有节点被修改。")
         prepared.append({"name": node["name"], "client": client, "previous": current, "changed": not _same_config(current, desired)})
 
     report = {

@@ -36,6 +36,7 @@ jobs:
           python -m pip install --disable-pip-version-check -r requirements.txt
           python verify_mvp.py
           python verify_cluster_sync.py --live
+          python verify_feed_sync.py
           python verify_dnsdist_frontend.py
 
       - name: Set up QEMU
