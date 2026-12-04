@@ -18,6 +18,13 @@
 - 文档记录提交的 [CI 47362429621](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47362429621) 在 Windows/Python 3.13 暴露了测试端口分配问题：共享 UDP/TCP 监听直接请求端口 `0` 时，runner 的 Winsock 返回 `WinError 10013`。测试现改为先探测一组可同时绑定 UDP/TCP 的回环端口，再启动运行时；本机 Python 3.13 与完整集成测试通过。
 - 修复提交 `da54852` 的 [CI 47364093958](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47364093958) 在 Windows、macOS、Linux Python 3.11/3.13、容器 53 端口、dnsdist/Recursor 和 Prometheus 规则检查矩阵中全部成功。
 
+## Rocky 53 端口热缓存短时基线（2026-12-04）
+
+- 使用仓库 `benchmark_dns.py`（SHA256 `31d721861c4eb52802796c0f1ad64479a2dc5d1eed9e64a91c030d9fe891ff9f`）从临时 Podman 客户端容器以 host network 直连 `172.20.19.113:53`；查询固定为 `example.com A`，每种协议 100 个测量请求、1 个 warmup，分别以并发 1 和并发 8 运行。所有 UDP/TCP 请求均返回 NOERROR，无超时和客户端错误。
+- 并发 1：UDP 444.93 QPS，P50/P95/P99 2.10/2.60/2.91 ms，最大 4.88 ms；TCP 124.35 QPS，P50/P95/P99 6.95/12.33/16.43 ms，最大 16.69 ms。并发 8：UDP 325.28 QPS，P50/P95/P99 22.60/28.73/33.24 ms，最大 36.87 ms；TCP 204.11 QPS，P50/P95/P99 36.14/56.98/65.94 ms，最大 68.21 ms。
+- 这是同机客户端、重复域名的热缓存短样本，不能代表缓存未命中、远端链路、大规则集、持续负载或生产容量，也不应与不同测试条件下的旧基线直接比较。需补充缓存未命中与长时稳定性压测，再设定 v1.0 性能门槛。
+- 测试前查询日志已达到 2000 行留存上限；为保留测试前状态，先在线备份至 `/var/lib/dns-alternative/deploy-backups/dns-alternative-pre-benchmark-1ad9b07.sqlite3`，SHA256 `c7a77b9578741982682a15f63eba1c3444a7e862abde5af207de3070963717cf`。测试后数据库仍为 2000 行，完整性 `ok`，写队列深度和写入错误均为 0；按既定留存上限轮换的旧记录仍可从此备份恢复。
+
 ## 当前主分支：上游组线路标签关联（2026-12-04）
 
 - 上游组新增可选 `egress_line`，SQLite 旧库通过默认空字符串迁移；旧 JSON 备份仍可导入。转发策略创建、编辑、状态回读、配置快照和回滚均以所选上游组的非空标签为准。
