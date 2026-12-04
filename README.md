@@ -30,7 +30,7 @@
 - API/控制台默认仅绑定宿主机回环地址；DNS 默认监听本机高位端口。Linux host-network 部署可在授予低端口能力后让应用直接监听 UDP/TCP 53；Compose/桥接部署继续由宿主机将 53 映射到容器高位端口。
 - GitHub Actions 覆盖 Windows、macOS、Linux 和 dnsdist/Recursor 集成验证；版本 tag 构建 amd64/arm64 GHCR 镜像并创建 GitHub Release。
 
-本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口、可选 DoT 客户端入口、周计划时间策略和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。策略时间使用运行主机的本地时区，只在 Python DNS 运行时生效；dnsdist 预览片段不携带该调度能力。Python DNS 运行时和 dnsdist PoC 编译器的上游组均可选绑定源 IP；标准 DNS（含 TCP 回退）、DoT 和 DoH 后端会生成对应源地址配置。该绑定不会选择物理网卡，操作系统路由表与回程路由仍需配置；策略中的线路字段仅作展示标签。dnsdist 预览仍不支持时间调度、权威区域和地址池健康策略，不能直接用于生产。DNSSEC 目前仅可选择信任经 TLS 证书验证的 DoT/DoH 上游 AD 标记；不支持本机完整递归验证或权威区域签名。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页明确显示未实现，不作为运行状态依据。
+本版本是**单机递归转发与权威 DNS 替代品**。权威区、IPv6 客户端策略、IPv6 上游、DoT/DoH 上游、DoH 客户端入口、可选 DoT 客户端入口、周计划时间策略和受 CIDR 与 TSIG 控制的 AXFR/IXFR 已接入本机 DNS 查询链路。策略时间使用运行主机的本地时区，只在 Python DNS 运行时生效；dnsdist 预览片段不携带该调度能力。Python DNS 运行时和 dnsdist PoC 编译器的上游组均可选绑定源 IP；标准 DNS（含 TCP 回退）、DoT 和 DoH 后端会生成对应源地址配置。上游组可记录出口线路标签，转发策略会继承所选上游组的标签，便于核对策略与上游线路配置；标签本身不会选择物理网卡，实际路径仍由源 IP、操作系统路由表和回程路由决定。dnsdist 预览仍不支持时间调度、权威区域和地址池健康策略，不能直接用于生产。DNSSEC 目前仅可选择信任经 TLS 证书验证的 DoT/DoH 上游 AD 标记；不支持本机完整递归验证或权威区域签名。TSIG 目前只支持 HMAC-SHA256；IXFR 保留最近 16 个区域 serial 快照，超出范围或缺少历史时回退完整 AXFR。不支持多节点配置下发、角色/SSO 认证、外部审计和父区注册商委派管理。节点集群页明确显示未实现，不作为运行状态依据。
 
 SOA 的 MNAME、RNAME、默认/负缓存 TTL、refresh、retry、expire 均可编辑；计时字段接受 0 至 4294967295 秒，并由权威查询、负缓存 SOA、AXFR/IXFR 与 BIND 导入导出共用。修改 SOA 设置会递增 serial，并清除该区 IXFR 历史，使旧 serial 请求安全回退完整 AXFR。
 

@@ -273,7 +273,7 @@
           <div class="field full"><label for="pName">策略名称</label><input id="pName" name="name" required maxlength="48" placeholder="例如：教学平台移动出口"></div>
           <div class="field"><label for="pDomain">域名后缀</label><input id="pDomain" name="domain" required placeholder="learn.example.edu.cn"></div>
           <div class="field"><label for="pNetwork">客户端网段（IPv4 / IPv6）</label><input id="pNetwork" name="network" required placeholder="10.20.0.0/16 或 fd00::/64"></div>
-          <div class="field"><label for="pLine">线路标签（展示用）</label><select id="pLine" name="line"><option>教育网</option><option>中国电信</option><option>中国联通</option><option>中国移动</option><option>备用线路</option><option>内网</option></select><span class="section-meta">实际出口由上游组的源 IP 和主机路由表决定。</span></div>
+          <div class="field"><label for="pLine">出口线路标签</label><select id="pLine" name="line"><option>教育网</option><option>中国电信</option><option>中国联通</option><option>中国移动</option><option>备用线路</option><option>内网</option></select><span class="section-meta" id="pLineHelp">仅用于策略说明；真实出口由上游组源 IP 和主机路由表决定。</span></div>
           <div class="field"><label for="pAction">解析动作</label><select id="pAction" name="action_type"><option value="answer">返回固定 A 记录</option><option value="answer_aaaa">返回固定 AAAA 记录</option><option value="answer_pool">A/AAAA 多地址轮询</option><option value="forward">转发到上游组</option><option value="block_nxdomain">拦截并返回 NXDOMAIN</option><option value="block_refused">拦截并返回 REFUSED</option></select></div>
           <div class="field"><label id="targetLabel" for="pTarget">A 记录返回地址（IPv4）</label><input id="pTarget" name="target" required placeholder="10.20.8.15"></div>
           <div class="field" id="poolHealthFields" style="display:none"><label for="pProbePort">健康检查端口</label><input id="pProbePort" name="probe_port" type="number" min="0" max="65535" value="0"><span class="section-meta">0 表示关闭；HTTP 模式仅接受 2xx 状态码</span></div>
@@ -322,6 +322,7 @@
           <div class="field full"><label for="uName">上游组名称</label><input id="uName" name="name" required maxlength="64" placeholder="例如：campus-upstream"></div>
           <div class="field full"><label for="uServers">DNS 服务器（每行一个）</label><textarea id="uServers" name="servers" required placeholder="127.0.0.1:15353&#10;2001:db8::53&#10;[2001:db8::54]:5353"></textarea><span class="section-meta" id="uServerHelp">IPv6 自定义端口使用 [2001:db8::53]:5353。</span></div>
           <div class="field full"><label for="uSourceAddress">上游源 IP（可选）</label><input id="uSourceAddress" name="source_address" maxlength="45" placeholder="例如：192.0.2.10 或 2001:db8::10"><span class="section-meta">绑定本机已有的源 IP；网卡选择和策略路由由操作系统路由表决定。请确认该地址已配置在本机。</span></div>
+          <div class="field"><label for="uEgressLine">出口线路标签</label><select id="uEgressLine" name="egress_line"><option value="">未标记</option><option>教育网</option><option>中国电信</option><option>中国联通</option><option>中国移动</option><option>备用线路</option><option>内网</option></select><span class="section-meta">转发策略会继承此标签。它记录线路与上游组的对应关系，不会配置网卡或系统路由。</span></div>
           <div class="field"><label for="uTransport">传输方式</label><select id="uTransport" name="transport"><option value="udp">标准 DNS（UDP，截断时回退 TCP）</option><option value="tls">DNS-over-TLS</option><option value="doh">DNS-over-HTTPS</option></select></div>
           <div class="field" id="uTlsServerNameField"><label for="uTlsServerName">TLS 证书主机名（DoT）</label><input id="uTlsServerName" name="tls_server_name" maxlength="253" placeholder="可选，例如 dns.google"><span class="section-meta">启用证书链和主机名校验；留空时用服务器 IP 校验</span></div>
           <div class="field full" id="uTrustDnssecField" style="display:none"><label><input id="uTrustDnssecAd" name="trust_dnssec_ad" type="checkbox"> 信任此加密上游返回的 DNSSEC AD 验证标记</label><span class="section-meta">仅接受证书校验通过的 DoT/DoH 上游；验证由上游完成。本机不做完整 DNSSEC 验签。客户端须请求 AD 或 DO；CD 请求不会被标记为可信。</span></div>
@@ -603,7 +604,7 @@
       document.getElementById('policyTotal').textContent = `· ${filtered.length} 条`;
       document.getElementById('policyTable').innerHTML = filtered.length ? filtered.map(p => { const schedule = p.schedule ? `${p.schedule.weekdays.map(day => `周${['','一','二','三','四','五','六','日'][day]}`).join('、')} ${p.schedule.start}-${p.schedule.end}` : '全天'; const status = p.expired ? '已过期' : p.status; const canToggle = !p.expired || p.status === '启用'; return `<tr><td class="name">${esc(p.name)}</td><td>${esc(p.domain)}<span class="sub">${esc(p.match)}</span><span class="sub">${esc(p.expires_on ? `有效至 ${p.expires_on}` : '长期有效')}</span></td><td>${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></td><td>${esc(schedule)}</td><td>${esc(p.priority ?? 100)}</td><td>${esc(p.ttl)}</td><td><span class="status ${status === '启用' ? '' : 'warn'}">${esc(status)}</span></td><td>${window.apiConnected && p.id ? `<button class="row-action" onclick="openPolicyModal(${p.id})">编辑</button> ${canToggle ? `<button class="row-action" onclick="policyAction(${p.id}, '${p.status === '启用' ? 'disable' : 'enable'}')">${p.status === '启用' ? '停用' : '启用'}</button>` : '<span class="section-meta">编辑到期日后可启用</span>'} <button class="row-action" onclick="policyAction(${p.id}, 'delete')">删除</button>` : '<span class="section-meta">静态样例</span>'}</td></tr>`; }).join('') : '<tr><td colspan="8" class="empty">没有匹配的策略</td></tr>';
       document.getElementById('upstreamTotal').textContent = `· ${upstreamList.length} 组`;
-      document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(group => `<tr><td class="name">${esc(group.name)}</td><td>${group.servers.map(server => group.transport === 'doh' ? `${esc(server.address)}${server.bootstrap_address ? `<div class="sub">引导 IP：${esc(server.bootstrap_address)}</div>` : ''}` : `${server.address.includes(':') ? `[${esc(server.address)}]` : esc(server.address)}:${esc(server.port)}`).join('<span class="sub">、</span>')}<div class="sub">${group.transport === 'tls' ? `DNS-over-TLS${group.tls_server_name ? ` · ${esc(group.tls_server_name)}` : ''}` : group.transport === 'doh' ? 'DNS-over-HTTPS · 校验 HTTPS 证书' : '标准 DNS · UDP/TCP 回退'}</div>${group.source_address ? `<div class="sub">源 IP：${esc(group.source_address)}</div>` : ''}${group.trust_dnssec_ad ? '<div class="sub">信任加密上游 DNSSEC AD 状态</div>' : ''}</td><td>${group.is_default ? '<span class="status">默认</span>' : '<span class="section-meta">—</span>'}</td><td><button class="row-action" onclick="editUpstream('${esc(group.name)}')">编辑</button> <button class="row-action" onclick="deleteUpstream('${esc(group.name)}')">删除</button></td></tr>`).join('') : '<tr><td colspan="4" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
+      document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(group => `<tr><td class="name">${esc(group.name)}</td><td>${group.servers.map(server => group.transport === 'doh' ? `${esc(server.address)}${server.bootstrap_address ? `<div class="sub">引导 IP：${esc(server.bootstrap_address)}</div>` : ''}` : `${server.address.includes(':') ? `[${esc(server.address)}]` : esc(server.address)}:${esc(server.port)}`).join('<span class="sub">、</span>')}<div class="sub">${group.transport === 'tls' ? `DNS-over-TLS${group.tls_server_name ? ` · ${esc(group.tls_server_name)}` : ''}` : group.transport === 'doh' ? 'DNS-over-HTTPS · 校验 HTTPS 证书' : '标准 DNS · UDP/TCP 回退'}</div>${group.egress_line ? `<div class="sub">出口线路标签：${esc(group.egress_line)}</div>` : ''}${group.source_address ? `<div class="sub">源 IP：${esc(group.source_address)}</div>` : ''}${group.trust_dnssec_ad ? '<div class="sub">信任加密上游 DNSSEC AD 状态</div>' : ''}</td><td>${group.is_default ? '<span class="status">默认</span>' : '<span class="section-meta">—</span>'}</td><td><button class="row-action" onclick="editUpstream('${esc(group.name)}')">编辑</button> <button class="row-action" onclick="deleteUpstream('${esc(group.name)}')">删除</button></td></tr>`).join('') : '<tr><td colspan="4" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
       document.getElementById('upstreamOptions').innerHTML = upstreamList.map(group => `<option value="${esc(group.name)}"></option>`).join('');
       const zones = state.zones || [];
       const expandedZones = new Set([...document.querySelectorAll('#zoneTable details[open]')].map(details => details.dataset.zone));
@@ -635,6 +636,8 @@
       const pool = action === 'answer_pool';
       const httpProbe = document.getElementById('pProbeType').value === 'http';
       const target = document.getElementById('pTarget');
+      const lineSelect = document.getElementById('pLine');
+      const lineHelp = document.getElementById('pLineHelp');
       const wasBlocking = target.readOnly;
       document.getElementById('targetLabel').textContent = forwarding ? '上游组名称' : blocking ? '拦截响应码' : action === 'answer_pool' ? 'IPv4 或 IPv6 地址列表（需同类型）' : action === 'answer_aaaa' ? 'AAAA 记录返回地址（IPv6）' : 'A 记录返回地址（IPv4）';
       target.placeholder = forwarding ? 'campus-upstream' : action === 'answer_pool' ? '10.20.8.15, 10.20.8.16 或 2001:db8::10, 2001:db8::11' : action === 'answer_aaaa' ? '2001:db8::10' : '10.20.8.15';
@@ -643,6 +646,15 @@
       else if (wasBlocking) target.value = '';
       if (forwarding) document.getElementById('pTarget').setAttribute('list', 'upstreamOptions');
       else document.getElementById('pTarget').removeAttribute('list');
+      const upstream = forwarding ? state.upstreams.find(group => group.name === target.value.trim()) : null;
+      if (upstream?.egress_line) {
+        lineSelect.value = upstream.egress_line;
+        lineSelect.disabled = true;
+        lineHelp.textContent = `从上游组「${upstream.name}」继承线路标签；真实出口仍由源 IP 和主机路由表决定。`;
+      } else {
+        lineSelect.disabled = false;
+        lineHelp.textContent = forwarding ? '上游组未设置线路标签；可先编辑上游组补充映射。真实出口由源 IP 和主机路由表决定。' : '仅用于策略说明；真实出口由上游组源 IP 和主机路由表决定。';
+      }
       document.getElementById('poolHealthFields').style.display = pool ? '' : 'none';
       document.getElementById('poolProbeTypeField').style.display = pool ? '' : 'none';
       document.getElementById('poolIntervalField').style.display = pool ? '' : 'none';
@@ -700,6 +712,7 @@
         document.getElementById('uTransport').value = group.transport || 'udp';
         document.getElementById('uTlsServerName').value = group.tls_server_name || '';
         document.getElementById('uSourceAddress').value = group.source_address || '';
+        document.getElementById('uEgressLine').value = group.egress_line || '';
         document.getElementById('uTrustDnssecAd').checked = Boolean(group.trust_dnssec_ad);
         document.getElementById('uDefault').checked = group.is_default;
       }
@@ -729,7 +742,7 @@
         if (ipv6) return {address:ipv6[1],port:Number(ipv6[2] || 53)};
         return (value.match(/:/g) || []).length > 1 ? {address:value,port:53} : value;
       });
-      return {name:String(form.get('name')).trim(),servers,transport,tls_server_name:String(form.get('tls_server_name') || '').trim(),source_address:String(form.get('source_address') || '').trim(),trust_dnssec_ad:document.getElementById('uTrustDnssecAd').checked,is_default:document.getElementById('uDefault').checked};
+      return {name:String(form.get('name')).trim(),servers,transport,tls_server_name:String(form.get('tls_server_name') || '').trim(),source_address:String(form.get('source_address') || '').trim(),egress_line:String(form.get('egress_line') || '').trim(),trust_dnssec_ad:document.getElementById('uTrustDnssecAd').checked,is_default:document.getElementById('uDefault').checked};
     }
     async function testUpstream() {
       const button = document.getElementById('testUpstreamButton');
@@ -1149,6 +1162,7 @@
     document.getElementById('pAction').addEventListener('change', event => {
       syncActionFields();
     });
+    document.getElementById('pTarget').addEventListener('input', syncActionFields);
     document.getElementById('recordType').addEventListener('change', syncRecordValueHelp);
     document.getElementById('uTransport').addEventListener('change', syncUpstreamFields);
     document.getElementById('upstreamForm').addEventListener('submit', async event => {
@@ -1296,13 +1310,13 @@
       const policyId = Number(document.getElementById('pId').value) || null;
       if (window.apiConnected) {
         try {
-          const response = await fetch(policyId ? `/api/policies/${policyId}` : '/api/policies', {method:policyId ? 'PUT' : 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name,domain,network,line:String(form.get('line')),action_type,target,priority,ttl,probe_port:probePort,probe_interval:probeInterval,probe_type:probeType,probe_path:probePath,schedule,expires_on:expiresOn})});
+          const response = await fetch(policyId ? `/api/policies/${policyId}` : '/api/policies', {method:policyId ? 'PUT' : 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name,domain,network,line:document.getElementById('pLine').value,action_type,target,priority,ttl,probe_port:probePort,probe_interval:probeInterval,probe_type:probeType,probe_path:probePath,schedule,expires_on:expiresOn})});
           const result = await response.json();
           if (!response.ok) throw new Error(result.error || '策略保存失败');
           applyServerState(result.state);
         } catch (saveError) { error.textContent = saveError.message; return; }
       } else {
-        state.pending.push({name, domain, network, line:String(form.get('line')), action_type, target, priority, ttl, probe_port:probePort, probe_interval:probeInterval, probe_type:probeType, probe_path:probePath, schedule, expires_on:expiresOn});
+        state.pending.push({name, domain, network, line:document.getElementById('pLine').value, action_type, target, priority, ttl, probe_port:probePort, probe_interval:probeInterval, probe_type:probeType, probe_path:probePath, schedule, expires_on:expiresOn});
         state.events.unshift({ text: `新增策略草稿「${name}」`, time: `本地会话 · ${new Date().toLocaleTimeString('zh-CN', {hour12:false})} · 管理员` });
       }
       closePolicyModal(); event.currentTarget.reset(); syncActionFields(); render(); toast(window.apiConnected ? (policyId ? '策略修改已保存' : '草稿已保存到本地数据库') : '草稿已保存到当前页面会话');

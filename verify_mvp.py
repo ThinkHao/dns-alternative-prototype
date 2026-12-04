@@ -594,7 +594,7 @@ def main() -> None:
     console_html = (APP_DIR / "index.html").read_text(encoding="utf-8")
     assert "未实现节点注册、心跳监控、配置分发或集群状态同步" in console_html
     assert 'id="uSourceAddress"' in console_html and "source_address:String(form.get('source_address')" in console_html
-    assert "线路标签（展示用）" in console_html
+    assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
     assert "recursor-01" not in console_html and "nodeTable" not in console_html
     try:
         DnsRuntime(server.DB_PATH, port=0, recursion_allow_cidrs=("not-a-cidr",))
@@ -606,7 +606,15 @@ def main() -> None:
     assert tls_defaults["servers"] == [{"address": "8.8.8.8", "port": 853}]
     assert tls_defaults["transport"] == "tls" and tls_defaults["tls_server_name"] == "dns.google"
     source_defaults = server.normalize_upstream({"name": "source-default", "source_address": "127.0.0.2", "servers": ["127.0.0.1"]})
-    assert source_defaults["source_address"] == "127.0.0.2"
+    assert source_defaults["source_address"] == "127.0.0.2" and source_defaults["egress_line"] == ""
+    tagged_upstream = server.normalize_upstream({"name": "tagged-upstream", "egress_line": "中国联通", "servers": ["192.0.2.53"]})
+    assert tagged_upstream["egress_line"] == "中国联通"
+    try:
+        server.normalize_upstream({"name": "bad-line", "egress_line": "未知线路", "servers": ["192.0.2.53"]})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unsupported egress line labels should be rejected")
     for source_payload in (
         {"name": "bad-source", "source_address": "not-an-ip", "servers": ["127.0.0.1"]},
         {"name": "bad-source", "source_address": "0.0.0.0", "servers": ["127.0.0.1"]},
@@ -642,7 +650,14 @@ def main() -> None:
     legacy_config = server.normalize_config({"schema_version": "dns-local-config/v1", "policies": [], "upstream_groups": [{"name": "legacy-upstream", "servers": ["192.0.2.53"], "is_default": True}]})
     assert legacy_config["upstream_groups"][0]["transport"] == "udp"
     assert legacy_config["upstream_groups"][0]["servers"] == [{"address": "192.0.2.53", "port": 53}]
+    assert legacy_config["upstream_groups"][0]["egress_line"] == ""
     assert legacy_config["upstream_groups"][0]["trust_dnssec_ad"] is False
+    tagged_config = server.normalize_config({
+        "schema_version": "dns-local-config/v1",
+        "policies": [{"name": "线路映射", "domain": "line.example.test", "network": "127.0.0.0/8", "line": "教育网", "action_type": "forward", "target": "telecom-upstream", "ttl": 60}],
+        "upstream_groups": [{"name": "telecom-upstream", "servers": ["192.0.2.53"], "egress_line": "中国联通"}],
+    })
+    assert tagged_config["policies"][0]["line"] == "中国联通"
     try:
         server.normalize_upstream({"name": "plaintext-ad", "servers": ["192.0.2.53"], "trust_dnssec_ad": True})
     except ValueError as error:
@@ -717,10 +732,10 @@ def main() -> None:
         assert status == 200 and "probe-only" not in {group["name"] for group in upstream_state["upstreams"]}
         status, _ = _api(base, "/api/upstreams", {"name": "ipv6-upstream", "servers": [f"[::1]:{mock_ipv6_port}"]})
         assert status == 201
-        status, tls_group_result = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test", "source_address": "127.0.0.2", "trust_dnssec_ad": True})
+        status, tls_group_result = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test", "source_address": "127.0.0.2", "egress_line": "中国联通", "trust_dnssec_ad": True})
         assert status == 201
         tls_group = next(group for group in tls_group_result["state"]["upstreams"] if group["name"] == "lab-dot")
-        assert tls_group["servers"] == [{"address": "127.0.0.1", "port": 853}] and tls_group["tls_server_name"] == "dns.example.test" and tls_group["source_address"] == "127.0.0.2" and tls_group["trust_dnssec_ad"]
+        assert tls_group["servers"] == [{"address": "127.0.0.1", "port": 853}] and tls_group["tls_server_name"] == "dns.example.test" and tls_group["source_address"] == "127.0.0.2" and tls_group["egress_line"] == "中国联通" and tls_group["trust_dnssec_ad"]
         assert _api(base, "/api/upstreams", {"name": "invalid-plaintext-ad", "servers": ["127.0.0.1"], "trust_dnssec_ad": True})[0] == 400
         assert _api(base, "/api/upstreams", {"name": "invalid-ad-type", "servers": ["127.0.0.1"], "transport": "tls", "trust_dnssec_ad": "true"})[0] == 400
         status, doh_group_result = _api(base, "/api/upstreams", {"name": "lab-doh", "servers": [{"address": "https://dns.example.test/dns-query", "bootstrap_address": "192.0.2.1"}], "transport": "doh", "source_address": "127.0.0.2", "trust_dnssec_ad": True})
@@ -795,7 +810,7 @@ def main() -> None:
         status, invalid_schedule = _api(base, "/api/policies", {"name": "无效时间表", "domain": "invalid-schedule.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "answer", "target": "192.0.2.93", "schedule": {"weekdays": [], "start": "09:00", "end": "17:00"}})
         assert status == 400 and "生效星期" in invalid_schedule["error"]
         status, dot_policy = _api(base, "/api/policies", {"name": "DNS-over-TLS 转发验证", "domain": "dot-route.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "forward", "target": "lab-dot", "priority": 900, "ttl": 30})
-        assert status == 201
+        assert status == 201 and dot_policy["policy"]["line"] == "中国联通"
         status, _ = _api(base, f"/api/policies/{dot_policy['policy']['id']}/enable", {})
         assert status == 200
         original_tls = dns.query.tls
@@ -831,6 +846,16 @@ def main() -> None:
         assert tls_calls[0][4] & dns.flags.AD
         assert tls_calls[1][4] & dns.flags.AD and tls_calls[1][5] & dns.flags.DO
         assert tls_calls[2][4] & dns.flags.CD and not (tls_calls[2][4] & dns.flags.AD)
+        status, relabeled_dot = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test", "source_address": "127.0.0.2", "egress_line": "中国电信", "trust_dnssec_ad": True})
+        assert status == 200
+        relabeled_policy = next(policy for policy in relabeled_dot["state"]["policies"] if policy["id"] == dot_policy["policy"]["id"])
+        assert relabeled_policy["line"] == "中国电信"
+        with server.connect() as db:
+            exported_config = server.capture_config(db)
+            stored_line = db.execute("SELECT line FROM policies WHERE id=?", (dot_policy["policy"]["id"],)).fetchone()["line"]
+        exported_dot = next(group for group in exported_config["upstream_groups"] if group["name"] == "lab-dot")
+        exported_dot_policy = next(policy for policy in exported_config["policies"] if policy["id"] == dot_policy["policy"]["id"])
+        assert stored_line == exported_dot["egress_line"] == exported_dot_policy["line"] == "中国电信"
         status, doh_policy = _api(base, "/api/policies", {"name": "DNS-over-HTTPS 转发验证", "domain": "doh-route.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "forward", "target": "lab-doh", "priority": 910, "ttl": 30})
         assert status == 201
         status, _ = _api(base, f"/api/policies/{doh_policy['policy']['id']}/enable", {})
@@ -1776,6 +1801,7 @@ def main() -> None:
             "recursion_acl_preserves_public_authoritative_answers": True,
             "doh_get_post_and_forwarded_client_acl": True,
             "upstream_connectivity_test_is_authenticated_and_read_only": True,
+            "upstream_egress_line_mapping_survives_policy_and_config_snapshots": True,
             "upstream_source_ip_binding_udp_tcp_dot_doh_and_backup_restore": True,
             "upstream_dns_over_tls_uses_verified_hostname": True,
             "upstream_dns_over_https_uses_verified_endpoint_and_cache": True,

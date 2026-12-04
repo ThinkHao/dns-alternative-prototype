@@ -3,6 +3,13 @@
 日期：2026-11-25
 状态：**Rocky 测试机 53 端口运行 Actions 构建的 GHCR 候选 revision f506137（digest 固定），UDP/TCP 已实测通过；dnsdist 源地址配置已在 2.1.3 与 2.1.4 检查通过，含 IPv4/IPv6 同族组合，但 dnsdist 仍未接管产品 53 端口。正式版本仍为 v0.8.0，候选镜像不是正式版本**
 
+## 当前主分支：上游组线路标签关联（2026-12-04）
+
+- 上游组新增可选 `egress_line`，SQLite 旧库通过默认空字符串迁移；旧 JSON 备份仍可导入。转发策略创建、编辑、状态回读、配置快照和回滚均以所选上游组的非空标签为准。
+- 编辑已标记的上游组线路时，事务会同步所有引用该组的转发策略，并记录快照和审计事件。控制台编辑转发策略时继承上游组标签，显示上游组源 IP；未标记组仍支持旧式策略标签。
+- Windows 本机完整 `verify_mvp.py` 回归通过，覆盖旧配置兼容、标签校验、策略继承、修改同步和快照往返。跨平台 Actions 与 Rocky 部署验证待本次提交后执行。
+- 该字段只关联策略与上游组的运维标签。上游组决定转发服务器和源 IP；物理接口选择、策略路由及回程路由仍由宿主机网络配置决定。
+
 ## v0.8.0 发布与端口 53 部署验证（2026-12-04）
 
 - v0.8.0 已发布 amd64/arm64 镜像；[main CI](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47295030200)、[tag CI](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47295355258) 和 [release workflow](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47295355310) 均成功。
@@ -62,7 +69,7 @@ dns-policy/v1
        └─ NXDOMAIN / REFUSED 处置
 ```
 
-规则顺序先按显式优先级降序；同优先级再按网段前缀长度、精确域名、后缀长度、策略 ID 确定。控制台 PoC 预览现在会从已保存配置生成真实 dnsdist 后端声明，覆盖 UDP/TCP、证书校验的 DoT/DoH 和具备引导 IP 的 DoH；listener 固定为 `127.0.0.1:5300`，只允许回环客户端。`verify_dnsdist.py` 在 Ubuntu 24.04 WSL 使用 PowerDNS dnsdist 2.1.3 检查生成配置，并可选启动 Recursor 5.4.9 测试实例，各自加载本地合成权威区，以 UDP/TCP 验证固定 A、命名池后缀转发和默认池回退；另启动故障后端并恢复，确认 dnsdist 健康检查将故障节点摘除、恢复后重新纳入。测试不访问公网 DNS，证明的是合成场景下的数据面行为，不等同真实递归上游集群、高可用和性能验证，也不能将配置用于生产。策略中的“出口线路”仍是元数据，必须后续映射为真实服务器池和网络路由方案。
+规则顺序先按显式优先级降序；同优先级再按网段前缀长度、精确域名、后缀长度、策略 ID 确定。控制台 PoC 预览现在会从已保存配置生成真实 dnsdist 后端声明，覆盖 UDP/TCP、证书校验的 DoT/DoH 和具备引导 IP 的 DoH；listener 固定为 `127.0.0.1:5300`，只允许回环客户端。`verify_dnsdist.py` 在 Ubuntu 24.04 WSL 使用 PowerDNS dnsdist 2.1.3 检查生成配置，并可选启动 Recursor 5.4.9 测试实例，各自加载本地合成权威区，以 UDP/TCP 验证固定 A、命名池后缀转发和默认池回退；另启动故障后端并恢复，确认 dnsdist 健康检查将故障节点摘除、恢复后重新纳入。测试不访问公网 DNS，证明的是合成场景下的数据面行为，不等同真实递归上游集群、高可用和性能验证，也不能将配置用于生产。当前主分支给上游组增加可选出口线路标签，转发策略继承所选组标签，配置变更会同步既有转发策略并纳入备份；这使线路备注与选中的上游组保持一致，但不会选择物理网卡或修改主机路由。
 
 ```text
 客户端

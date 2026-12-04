@@ -182,6 +182,7 @@ def init_db() -> None:
                 transport TEXT NOT NULL DEFAULT 'udp',
                 tls_server_name TEXT NOT NULL DEFAULT '',
                 source_address TEXT NOT NULL DEFAULT '',
+                egress_line TEXT NOT NULL DEFAULT '',
                 trust_dnssec_ad INTEGER NOT NULL DEFAULT 0,
                 is_default INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
@@ -241,6 +242,8 @@ def init_db() -> None:
             db.execute("ALTER TABLE upstream_groups ADD COLUMN tls_server_name TEXT NOT NULL DEFAULT ''")
         if "source_address" not in upstream_columns:
             db.execute("ALTER TABLE upstream_groups ADD COLUMN source_address TEXT NOT NULL DEFAULT ''")
+        if "egress_line" not in upstream_columns:
+            db.execute("ALTER TABLE upstream_groups ADD COLUMN egress_line TEXT NOT NULL DEFAULT ''")
         if "trust_dnssec_ad" not in upstream_columns:
             db.execute("ALTER TABLE upstream_groups ADD COLUMN trust_dnssec_ad INTEGER NOT NULL DEFAULT 0")
         columns = {row[1] for row in db.execute("PRAGMA table_info(policies)")}
@@ -440,6 +443,7 @@ def capture_config(db: sqlite3.Connection) -> dict:
             "transport": row["transport"],
             "tls_server_name": row["tls_server_name"],
             "source_address": row["source_address"],
+            "egress_line": row["egress_line"],
             "trust_dnssec_ad": bool(row["trust_dnssec_ad"]),
             "is_default": bool(row["is_default"]),
             "created_at": row["created_at"],
@@ -469,6 +473,10 @@ def capture_config(db: sqlite3.Connection) -> dict:
         {"name": row["name"], "match_mode": row["match_mode"], "client_networks": json.loads(row["client_networks_json"]), "priority": row["priority"], "domains": json.loads(row["domains_json"]), "status": row["status"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
         for row in db.execute("SELECT * FROM domain_blocklists ORDER BY name")
     ]
+    upstream_lines = {group["name"]: group["egress_line"] for group in upstreams if group["egress_line"]}
+    for policy in policies:
+        if policy["action_type"] == "forward" and policy["target"] in upstream_lines:
+            policy["line"] = upstream_lines[policy["target"]]
     return {"schema_version": "dns-local-config/v1", "policies": policies, "upstream_groups": upstreams, "zones": zones, "domain_blocklists": blocklists}
 
 
@@ -526,6 +534,7 @@ def normalize_config(payload: dict) -> dict:
         policies.append({**policy, "id": policy_id, "status": status, "created_at": str(item.get("created_at") or now_text())[:64]})
     upstreams = []
     upstream_names = set()
+    upstream_lines = {}
     defaults = 0
     for item in raw_upstreams:
         if not isinstance(item, dict):
@@ -534,6 +543,7 @@ def normalize_config(payload: dict) -> dict:
         if upstream["name"] in upstream_names:
             raise ValueError("配置中存在重复的上游组名称。")
         upstream_names.add(upstream["name"])
+        upstream_lines[upstream["name"]] = upstream["egress_line"]
         defaults += int(upstream["is_default"])
         upstreams.append({
             **upstream,
@@ -543,8 +553,11 @@ def normalize_config(payload: dict) -> dict:
     if defaults > 1:
         raise ValueError("只能有一个默认上游组。")
     for policy in policies:
-        if policy["action_type"] == "forward" and policy["target"] not in upstream_names:
-            raise ValueError(f"策略「{policy['name']}」引用的上游组不存在。")
+        if policy["action_type"] == "forward":
+            if policy["target"] not in upstream_names:
+                raise ValueError(f"策略「{policy['name']}」引用的上游组不存在。")
+            if upstream_lines[policy["target"]]:
+                policy["line"] = upstream_lines[policy["target"]]
     zones = []
     zone_names = set()
     zone_ids = set()
@@ -602,8 +615,8 @@ def restore_config(db: sqlite3.Connection, config: dict) -> None:
     db.execute("DELETE FROM domain_blocklists")
     for group in config["upstream_groups"]:
         db.execute(
-            "INSERT INTO upstream_groups(name,servers_json,transport,tls_server_name,source_address,trust_dnssec_ad,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            (group["name"], json.dumps(group["servers"]), group["transport"], group["tls_server_name"], group["source_address"], int(group["trust_dnssec_ad"]), int(group["is_default"]), group["created_at"], group["updated_at"]),
+            "INSERT INTO upstream_groups(name,servers_json,transport,tls_server_name,source_address,egress_line,trust_dnssec_ad,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (group["name"], json.dumps(group["servers"]), group["transport"], group["tls_server_name"], group["source_address"], group["egress_line"], int(group["trust_dnssec_ad"]), int(group["is_default"]), group["created_at"], group["updated_at"]),
         )
     for blocklist in config.get("domain_blocklists", []):
         db.execute(
@@ -696,9 +709,13 @@ def read_state() -> dict:
                 if len(revisions) == 20:
                     break
         upstreams = [
-            {"name": row["name"], "servers": json.loads(row["servers_json"]), "transport": row["transport"], "tls_server_name": row["tls_server_name"], "source_address": row["source_address"], "trust_dnssec_ad": bool(row["trust_dnssec_ad"]), "is_default": bool(row["is_default"])}
+            {"name": row["name"], "servers": json.loads(row["servers_json"]), "transport": row["transport"], "tls_server_name": row["tls_server_name"], "source_address": row["source_address"], "egress_line": row["egress_line"], "trust_dnssec_ad": bool(row["trust_dnssec_ad"]), "is_default": bool(row["is_default"])}
             for row in db.execute("SELECT * FROM upstream_groups ORDER BY is_default DESC, name")
         ]
+        upstream_lines = {group["name"]: group["egress_line"] for group in upstreams if group["egress_line"]}
+        for policy in policies:
+            if policy["action_type"] == "forward" and policy["target"] in upstream_lines:
+                policy["line"] = upstream_lines[policy["target"]]
         zones = [zone_dict(db, row) for row in db.execute("SELECT * FROM zones ORDER BY name")]
         blocklists = [
             {"id": row["id"], "name": row["name"], "match_mode": row["match_mode"], "client_networks": json.loads(row["client_networks_json"]), "priority": row["priority"], "domain_count": len(json.loads(row["domains_json"])), "status": row["status"], "updated_at": row["updated_at"]}
@@ -867,6 +884,9 @@ def normalize_upstream(payload: dict) -> dict:
         if source_ip.is_unspecified or source_ip.is_multicast:
             raise ValueError("上游源地址不能使用未指定或多播地址。")
         source_address = str(source_ip)
+    egress_line = str(payload.get("egress_line", "")).strip()
+    if egress_line and egress_line not in ALLOWED_LINES:
+        raise ValueError("请选择列表中的出口线路，或留空不标记。")
     raw_servers = payload.get("servers")
     if not isinstance(raw_servers, list) or not 1 <= len(raw_servers) <= 8:
         raise ValueError("每个上游组需要配置 1 至 8 个 DNS 服务器或 HTTPS 端点。")
@@ -976,7 +996,7 @@ def normalize_upstream(payload: dict) -> dict:
         raise ValueError("DNSSEC AD 信任标记必须是布尔值。")
     if trust_dnssec_ad and transport not in {"tls", "doh"}:
         raise ValueError("仅可信任经过证书校验的 DNS-over-TLS 或 DNS-over-HTTPS 上游返回的 DNSSEC AD 标记。")
-    return {"name": name, "servers": servers, "transport": transport, "tls_server_name": tls_server_name, "source_address": source_address, "trust_dnssec_ad": trust_dnssec_ad, "is_default": is_default}
+    return {"name": name, "servers": servers, "transport": transport, "tls_server_name": tls_server_name, "source_address": source_address, "egress_line": egress_line, "trust_dnssec_ad": trust_dnssec_ad, "is_default": is_default}
 
 
 def normalize_policy(payload: dict) -> dict:
@@ -1951,9 +1971,11 @@ class Handler(SimpleHTTPRequestHandler):
         policy = normalize_policy(payload)
         if policy["action_type"] == "forward":
             with connect() as db:
-                group = db.execute("SELECT servers_json FROM upstream_groups WHERE name=?", (policy["target"],)).fetchone()
+                group = db.execute("SELECT servers_json,egress_line FROM upstream_groups WHERE name=?", (policy["target"],)).fetchone()
             if group is None or not json.loads(group["servers_json"]):
                 raise ValueError("该上游组不存在或没有配置 DNS 服务器。")
+            if group["egress_line"]:
+                policy["line"] = group["egress_line"]
         stamp = now_text()
         with connect() as db:
             save_revision(db, "新增策略前", stamp)
@@ -1973,9 +1995,11 @@ class Handler(SimpleHTTPRequestHandler):
             if row is None:
                 return self.send_json(404, {"error": "策略不存在。"})
             if policy["action_type"] == "forward":
-                group = db.execute("SELECT servers_json FROM upstream_groups WHERE name=?", (policy["target"],)).fetchone()
+                group = db.execute("SELECT servers_json,egress_line FROM upstream_groups WHERE name=?", (policy["target"],)).fetchone()
                 if group is None or not json.loads(group["servers_json"]):
                     raise ValueError("该上游组不存在或没有配置 DNS 服务器。")
+                if group["egress_line"]:
+                    policy["line"] = group["egress_line"]
             save_revision(db, f"编辑策略前 #{policy_id}", stamp)
             db.execute(
                 "UPDATE policies SET name=?,domain=?,network=?,line=?,priority=?,action_type=?,target=?,ttl=?,probe_port=?,probe_interval=?,probe_type=?,probe_path=?,schedule_json=?,expires_on=? WHERE id=?",
@@ -1993,12 +2017,19 @@ class Handler(SimpleHTTPRequestHandler):
                 db.execute("UPDATE upstream_groups SET is_default=0")
             existing = db.execute("SELECT 1 FROM upstream_groups WHERE name=?", (upstream["name"],)).fetchone()
             db.execute(
-                "INSERT INTO upstream_groups(name,servers_json,transport,tls_server_name,source_address,trust_dnssec_ad,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(name) DO UPDATE SET servers_json=excluded.servers_json,transport=excluded.transport,tls_server_name=excluded.tls_server_name,source_address=excluded.source_address,trust_dnssec_ad=excluded.trust_dnssec_ad,is_default=excluded.is_default,updated_at=excluded.updated_at",
-                (upstream["name"], json.dumps(upstream["servers"]), upstream["transport"], upstream["tls_server_name"], upstream["source_address"], int(upstream["trust_dnssec_ad"]), int(upstream["is_default"]), stamp, stamp),
+                "INSERT INTO upstream_groups(name,servers_json,transport,tls_server_name,source_address,egress_line,trust_dnssec_ad,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(name) DO UPDATE SET servers_json=excluded.servers_json,transport=excluded.transport,tls_server_name=excluded.tls_server_name,source_address=excluded.source_address,egress_line=excluded.egress_line,trust_dnssec_ad=excluded.trust_dnssec_ad,is_default=excluded.is_default,updated_at=excluded.updated_at",
+                (upstream["name"], json.dumps(upstream["servers"]), upstream["transport"], upstream["tls_server_name"], upstream["source_address"], upstream["egress_line"], int(upstream["trust_dnssec_ad"]), int(upstream["is_default"]), stamp, stamp),
             )
+            inherited_count = 0
+            if upstream["egress_line"]:
+                inherited_count = db.execute(
+                    "UPDATE policies SET line=? WHERE action_type='forward' AND target=? AND line<>?",
+                    (upstream["egress_line"], upstream["name"], upstream["egress_line"]),
+                ).rowcount
             verb = "更新" if existing else "新增"
-            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f'{verb}上游组「{upstream["name"]}」', "管理员", stamp))
+            suffix = f"，同步线路标签至 {inherited_count} 条转发策略" if inherited_count else ""
+            db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f'{verb}上游组「{upstream["name"]}」{suffix}', "管理员", stamp))
         return self.send_json(200 if existing else 201, {"state": read_state()})
 
     def delete_upstream(self, name: str) -> None:
