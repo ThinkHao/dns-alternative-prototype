@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -22,6 +23,23 @@ ACL = 'setACL({"127.0.0.0/8", "::1/128"})'
 
 class ApplyError(RuntimeError):
     pass
+
+
+def wait_for_health(
+    check_once: Callable[[], None], *, timeout_seconds: float = 60, retry_interval: float = 1
+) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    last_error = "DNS 服务尚未就绪。"
+    while True:
+        try:
+            check_once()
+            return
+        except (ApplyError, subprocess.TimeoutExpired) as exc:
+            last_error = str(exc)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ApplyError(f"DNS 健康检查在 {timeout_seconds:g} 秒内未通过：{last_error}")
+        time.sleep(min(retry_interval, remaining))
 
 
 def validate_candidate(text: str) -> None:
@@ -187,13 +205,16 @@ def _main() -> int:
     def validate_file(path: Path) -> None:
         _run([args.dnsdist, "--check-config", "--config", str(path)])
 
-    def health_check() -> None:
+    def check_once() -> None:
         result = _run([args.dig, "+time=3", "+tries=1", "+short", "@127.0.0.1", "-p", "5300", "a.root-servers.net", "A"], timeout=8)
         try:
             if not any(isinstance(ipaddress.ip_address(line.strip()), ipaddress.IPv4Address) for line in result.stdout.splitlines() if line.strip()):
                 raise ApplyError("dnsdist 已启动，但回环 DNS 健康查询没有返回 IPv4 答案。")
         except ValueError as exc:
             raise ApplyError("dnsdist 健康查询返回了无效地址。") from exc
+
+    def health_check() -> None:
+        wait_for_health(check_once)
 
     backup = apply_candidate(
         text,

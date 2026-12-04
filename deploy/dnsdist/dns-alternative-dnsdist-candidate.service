@@ -10,6 +10,7 @@ Group=dnsdist
 ExecStart=/usr/bin/dnsdist --supervised --disable-syslog --config /etc/dnsdist/dns-alternative-candidate.conf
 Restart=on-failure
 RestartSec=2s
+LimitNOFILE=65536
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

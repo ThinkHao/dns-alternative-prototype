@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "deploy" / "dnsdist"))
 
-from apply_candidate import ApplyError, apply_candidate, validate_candidate
+from apply_candidate import ApplyError, apply_candidate, validate_candidate, wait_for_health
 from dnsdist_compiler import compile_lab_config
 import dns.message
 import dns.query
@@ -41,6 +41,27 @@ class CandidateValidationTests(unittest.TestCase):
             with self.subTest(text=text[-60:]):
                 with self.assertRaises(ApplyError):
                     validate_candidate(text)
+
+
+class CandidateHealthTests(unittest.TestCase):
+    def test_retries_until_dnsdist_is_ready(self) -> None:
+        attempts = 0
+
+        def check_once() -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise ApplyError("not ready")
+
+        wait_for_health(check_once, timeout_seconds=1, retry_interval=0)
+        self.assertEqual(attempts, 3)
+
+    def test_reports_failure_after_timeout(self) -> None:
+        def check_once() -> None:
+            raise ApplyError("no answer")
+
+        with self.assertRaisesRegex(ApplyError, "no answer"):
+            wait_for_health(check_once, timeout_seconds=0, retry_interval=0)
 
 
 class CandidateTransactionTests(unittest.TestCase):

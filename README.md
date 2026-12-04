@@ -172,7 +172,7 @@ sudo systemctl start dns-alternative.service
 
 ### 安全验证 dnsdist 候选配置
 
-控制台“下载隔离候选配置”只生成绑定 `127.0.0.1:5300`、ACL 限定回环地址的候选文件。下面的部署器会先运行 `dnsdist --check-config`，备份旧候选文件后再原子替换；随后只启动独立的候选 systemd 单元并查询 `a.root-servers.net A`。语法、启动或查询失败时会恢复旧文件和服务状态。它不会修改 DNS Alternative 的主服务、53 端口或 Mihomo。
+控制台“下载隔离候选配置”只生成绑定 `127.0.0.1:5300`、ACL 限定回环地址的候选文件。下面的部署器会先运行 `dnsdist --check-config`，备份旧候选文件后再原子替换；随后只启动独立的候选 systemd 单元并查询 `a.root-servers.net A`，最多等待 60 秒以覆盖进程启动时间。语法、启动或查询失败时会恢复旧文件和服务状态。它不会修改 DNS Alternative 的主服务、53 端口或 Mihomo。
 
 先在有 dnsdist、systemd 和 `dig` 的 Linux 测试机安装候选单元；不要启用该单元的开机启动：
 
