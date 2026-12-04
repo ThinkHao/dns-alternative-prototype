@@ -24,7 +24,7 @@ def main() -> None:
         server.init_db()
         runtime = DnsRuntime(server.DB_PATH, host="127.0.0.1", port=0)
 
-        def answer(wire: bytes, _client_ip: str) -> bytes:
+        def answer(wire: bytes, _client_ip: str, transport: str = "udp") -> bytes:
             query = dns.message.from_wire(wire)
             response = dns.message.make_response(query)
             if query.question[0].rdtype == dns.rdatatype.A:

@@ -75,7 +75,7 @@ def _run(binary: str) -> None:
     clients: list[tuple[str, str]] = []
     backend = DnsRuntime(Path(tempfile.gettempdir()) / "dnsdist-proxy-verify-unused.sqlite3", "127.0.0.1", 0, proxy_protocol=True)
 
-    def answer(wire: bytes, client_ip: str) -> bytes:
+    def answer(wire: bytes, client_ip: str, transport: str = "udp") -> bytes:
         request = dns.message.from_wire(wire)
         response = dns.message.make_response(request)
         if request.question:
