@@ -1,7 +1,16 @@
 # DNS 数据面选型验证记录（临时决策）
 
 日期：2026-12-04
-状态：**Rocky 测试机 53 端口当前运行离线导入的 Actions 候选 revision ade2279，UDP/TCP 已验证，迁移后回滚至旧镜像并再次切回候选均成功；dnsdist 仍未接管产品 53 端口。正式版本仍为 v0.8.0，候选镜像不是正式版本**
+状态：**Rocky 测试机 53 端口当前运行 Actions 候选 revision 1ad9b07，UDP/TCP、健康检查和延迟指标已验证；dnsdist 仍未接管产品 53 端口。正式版本仍为 v0.8.0，候选镜像不是正式版本**
+
+## 延迟指标候选发布与 Rocky 验证（2026-12-04）
+
+- 新增按 UDP/TCP/DoT/DoH 分类的 DNS 服务端处理延迟直方图和 P95 告警；GitHub Actions [主 CI 47358999695](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47358999695) 与 [候选构建 47359389691](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/47359389691) 均成功。候选 GHCR 多架构 index digest 为 `sha256:40a7182341459611c4ea32ac8bc921f598e91a30ea8ef9992eefdfbda1b6d0bd`；amd64/arm64 manifest 分别为 `sha256:13f325438f84961f7486e71528a3594f86ff56972baf2c3a8bcca66fe504ca74` 和 `sha256:c8ac233bfe385f205f3397fb4cb5cb9539c4e26ccefd83adced04091ace0cf38`。工作流在 GitHub-hosted runner 上验证发布镜像直接绑定 UDP/TCP 53。
+- Rocky Linux 9.5 测试机经 GHCR 拉取同一候选，amd64 image ID 为 `sha256:6a9e8fb5fee881eec24876f24539a4baa4b760f23844556c64585901adc3dc07`。先从运行库做 SQLite 在线备份克隆，完整性 `ok`；隔离实例绑定 `127.0.0.1:15301` UDP/TCP 和 `127.0.0.1:8766` API，健康检查、真实 `example.com A` 递归和直方图 UDP/TCP 计数均通过，测试克隆随后清理。
+- 升级前保留 SQLite 备份 `/var/lib/dns-alternative/deploy-backups/dns-alternative-pre-1ad9b07.sqlite3`，SHA256 `a099cef3d53730f90e962f5f8db59c87d8cd44221f51020e299d9ff756d94f96`；Quadlet 备份 `/var/lib/dns-alternative/deploy-backups/dns-alternative.container.pre-1ad9b07`，SHA256 `3ab5795c108b8edfd4f2e4cbf13c071e276529d8dea9ab2ccd9b0bd40b64db67`。部署差异只有镜像标签；备份保留恢复到 `candidate-ade2279` 所需的 Quadlet，本轮未触发故障回滚。
+- 当前测试机 Quadlet 运行 `localhost/dns-alternative:candidate-1ad9b07`，systemd active，Podman health `healthy`；`ss` 确认 `172.20.19.113:53` UDP/TCP 监听，API 仍只监听 `127.0.0.1:8765`。数据库 `PRAGMA integrity_check=ok`，`upstream_groups.egress_line` 列存在；从测试机对 `example.com A` 的 UDP/TCP 查询均成功，Prometheus 直方图计数为 UDP=1、TCP=1，写日志队列和错误数均为 0。
+- Windows 本机从 Actions 下载离线归档时下载文件保持 0 字节；改由测试机拉取 GHCR 候选完成升级，没有启动 Docker Desktop，也未调整或断开 Mihomo。该主机端口 53 测试不代表本机客户端的绕代理访问路径已验证。
+- 本候选仍报告正式应用版本 `0.8.0`，并非 v1.0 发布。dnsdist 尚未接管产品 53 端口；多节点配置、完整 DNSSEC 验签、集中日志与容量治理仍是产品成熟度缺口。
 
 ## 当前主分支：上游组线路标签关联（2026-12-04）
 
