@@ -181,6 +181,7 @@ def init_db() -> None:
                 servers_json TEXT NOT NULL,
                 transport TEXT NOT NULL DEFAULT 'udp',
                 tls_server_name TEXT NOT NULL DEFAULT '',
+                source_address TEXT NOT NULL DEFAULT '',
                 trust_dnssec_ad INTEGER NOT NULL DEFAULT 0,
                 is_default INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
@@ -238,6 +239,8 @@ def init_db() -> None:
             db.execute("ALTER TABLE upstream_groups ADD COLUMN transport TEXT NOT NULL DEFAULT 'udp'")
         if "tls_server_name" not in upstream_columns:
             db.execute("ALTER TABLE upstream_groups ADD COLUMN tls_server_name TEXT NOT NULL DEFAULT ''")
+        if "source_address" not in upstream_columns:
+            db.execute("ALTER TABLE upstream_groups ADD COLUMN source_address TEXT NOT NULL DEFAULT ''")
         if "trust_dnssec_ad" not in upstream_columns:
             db.execute("ALTER TABLE upstream_groups ADD COLUMN trust_dnssec_ad INTEGER NOT NULL DEFAULT 0")
         columns = {row[1] for row in db.execute("PRAGMA table_info(policies)")}
@@ -436,6 +439,7 @@ def capture_config(db: sqlite3.Connection) -> dict:
             "servers": json.loads(row["servers_json"]),
             "transport": row["transport"],
             "tls_server_name": row["tls_server_name"],
+            "source_address": row["source_address"],
             "trust_dnssec_ad": bool(row["trust_dnssec_ad"]),
             "is_default": bool(row["is_default"]),
             "created_at": row["created_at"],
@@ -598,8 +602,8 @@ def restore_config(db: sqlite3.Connection, config: dict) -> None:
     db.execute("DELETE FROM domain_blocklists")
     for group in config["upstream_groups"]:
         db.execute(
-            "INSERT INTO upstream_groups(name,servers_json,transport,tls_server_name,trust_dnssec_ad,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-            (group["name"], json.dumps(group["servers"]), group["transport"], group["tls_server_name"], int(group["trust_dnssec_ad"]), int(group["is_default"]), group["created_at"], group["updated_at"]),
+            "INSERT INTO upstream_groups(name,servers_json,transport,tls_server_name,source_address,trust_dnssec_ad,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (group["name"], json.dumps(group["servers"]), group["transport"], group["tls_server_name"], group["source_address"], int(group["trust_dnssec_ad"]), int(group["is_default"]), group["created_at"], group["updated_at"]),
         )
     for blocklist in config.get("domain_blocklists", []):
         db.execute(
@@ -692,7 +696,7 @@ def read_state() -> dict:
                 if len(revisions) == 20:
                     break
         upstreams = [
-            {"name": row["name"], "servers": json.loads(row["servers_json"]), "transport": row["transport"], "tls_server_name": row["tls_server_name"], "trust_dnssec_ad": bool(row["trust_dnssec_ad"]), "is_default": bool(row["is_default"])}
+            {"name": row["name"], "servers": json.loads(row["servers_json"]), "transport": row["transport"], "tls_server_name": row["tls_server_name"], "source_address": row["source_address"], "trust_dnssec_ad": bool(row["trust_dnssec_ad"]), "is_default": bool(row["is_default"])}
             for row in db.execute("SELECT * FROM upstream_groups ORDER BY is_default DESC, name")
         ]
         zones = [zone_dict(db, row) for row in db.execute("SELECT * FROM zones ORDER BY name")]
@@ -852,6 +856,17 @@ def normalize_upstream(payload: dict) -> dict:
             labels = tls_server_name.split(".")
             if len(tls_server_name) > 253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
                 raise ValueError("TLS 证书名称必须是有效的主机名。")
+    source_address = str(payload.get("source_address", "")).strip()
+    if source_address:
+        if "%" in source_address:
+            raise ValueError("上游源地址不能包含 IPv6 接口作用域标识。")
+        try:
+            source_ip = ipaddress.ip_address(source_address)
+        except ValueError:
+            raise ValueError("上游源地址必须是有效的 IPv4 或 IPv6 地址。")
+        if source_ip.is_unspecified or source_ip.is_multicast:
+            raise ValueError("上游源地址不能使用未指定或多播地址。")
+        source_address = str(source_ip)
     raw_servers = payload.get("servers")
     if not isinstance(raw_servers, list) or not 1 <= len(raw_servers) <= 8:
         raise ValueError("每个上游组需要配置 1 至 8 个 DNS 服务器或 HTTPS 端点。")
@@ -901,6 +916,14 @@ def normalize_upstream(payload: dict) -> dict:
                     server["bootstrap_address"] = str(ipaddress.ip_address(bootstrap_address))
                 except ValueError:
                     raise ValueError("DoH 引导地址必须是有效的 IPv4 或 IPv6 地址。")
+            try:
+                endpoint_ip = ipaddress.ip_address(normalized_host)
+            except ValueError:
+                endpoint_ip = None
+            if source_address and endpoint_ip and endpoint_ip.version != source_ip.version:
+                raise ValueError("上游源地址与 DoH 端点 IP 必须使用相同的地址族。")
+            if source_address and server.get("bootstrap_address") and ipaddress.ip_address(server["bootstrap_address"]).version != source_ip.version:
+                raise ValueError("上游源地址与 DoH 引导 IP 必须使用相同的地址族。")
             if server not in servers:
                 servers.append(server)
             continue
@@ -938,6 +961,8 @@ def normalize_upstream(payload: dict) -> dict:
             host = str(ipaddress.ip_address(host))
         except ValueError:
             raise ValueError("上游 DNS 地址必须是有效的 IPv4 或 IPv6 地址。")
+        if source_address and ipaddress.ip_address(host).version != source_ip.version:
+            raise ValueError("上游源地址与 DNS 服务器 IP 必须使用相同的地址族。")
         if port < 1 or port > 65535:
             raise ValueError("上游 DNS 端口必须为 1 至 65535。")
         server = {"address": host, "port": port}
@@ -951,7 +976,7 @@ def normalize_upstream(payload: dict) -> dict:
         raise ValueError("DNSSEC AD 信任标记必须是布尔值。")
     if trust_dnssec_ad and transport not in {"tls", "doh"}:
         raise ValueError("仅可信任经过证书校验的 DNS-over-TLS 或 DNS-over-HTTPS 上游返回的 DNSSEC AD 标记。")
-    return {"name": name, "servers": servers, "transport": transport, "tls_server_name": tls_server_name, "trust_dnssec_ad": trust_dnssec_ad, "is_default": is_default}
+    return {"name": name, "servers": servers, "transport": transport, "tls_server_name": tls_server_name, "source_address": source_address, "trust_dnssec_ad": trust_dnssec_ad, "is_default": is_default}
 
 
 def normalize_policy(payload: dict) -> dict:
@@ -1968,9 +1993,9 @@ class Handler(SimpleHTTPRequestHandler):
                 db.execute("UPDATE upstream_groups SET is_default=0")
             existing = db.execute("SELECT 1 FROM upstream_groups WHERE name=?", (upstream["name"],)).fetchone()
             db.execute(
-                "INSERT INTO upstream_groups(name,servers_json,transport,tls_server_name,trust_dnssec_ad,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(name) DO UPDATE SET servers_json=excluded.servers_json,transport=excluded.transport,tls_server_name=excluded.tls_server_name,trust_dnssec_ad=excluded.trust_dnssec_ad,is_default=excluded.is_default,updated_at=excluded.updated_at",
-                (upstream["name"], json.dumps(upstream["servers"]), upstream["transport"], upstream["tls_server_name"], int(upstream["trust_dnssec_ad"]), int(upstream["is_default"]), stamp, stamp),
+                "INSERT INTO upstream_groups(name,servers_json,transport,tls_server_name,source_address,trust_dnssec_ad,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(name) DO UPDATE SET servers_json=excluded.servers_json,transport=excluded.transport,tls_server_name=excluded.tls_server_name,source_address=excluded.source_address,trust_dnssec_ad=excluded.trust_dnssec_ad,is_default=excluded.is_default,updated_at=excluded.updated_at",
+                (upstream["name"], json.dumps(upstream["servers"]), upstream["transport"], upstream["tls_server_name"], upstream["source_address"], int(upstream["trust_dnssec_ad"]), int(upstream["is_default"]), stamp, stamp),
             )
             verb = "更新" if existing else "新增"
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f'{verb}上游组「{upstream["name"]}」', "管理员", stamp))

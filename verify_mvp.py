@@ -49,6 +49,9 @@ from dns_runtime import DnsRuntime, parse_proxy_v2_header
 class _MockUDPHandler(socketserver.BaseRequestHandler):
     def handle(self):
         wire, sock = self.request
+        client_sources = getattr(self.server, "client_sources", None)
+        if client_sources is not None:
+            client_sources.put(self.client_address[0])
         sock.sendto(_mock_response(wire), self.client_address)
 
 
@@ -477,8 +480,8 @@ def _verify_legacy_migration() -> None:
     _verify_client_dot()
     with server.connect() as db:
         stamp = server.now_text()
-        legacy_group = db.execute("SELECT transport,tls_server_name,trust_dnssec_ad FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
-        assert tuple(legacy_group) == ("udp", "", 0)
+        legacy_group = db.execute("SELECT transport,tls_server_name,source_address,trust_dnssec_ad FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
+        assert tuple(legacy_group) == ("udp", "", "", 0)
         legacy_zone = db.execute("SELECT mname,rname,soa_refresh,soa_retry,soa_expire,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret FROM zones WHERE name='legacy.example.test'").fetchone()
         assert tuple(legacy_zone) == ("ns1.legacy.example.test.", "hostmaster.legacy.example.test.", 3600, 600, 1209600, "", "", "")
         db.executemany(
@@ -498,6 +501,56 @@ def _verify_legacy_migration() -> None:
     assert states["旧模拟策略"]["schedule_json"] == ""
     assert states["旧模拟策略"]["expires_on"] == ""
     server.DB_PATH = original_path
+
+
+def _verify_upstream_source_parameters(runtime: DnsRuntime) -> None:
+    query = dns.message.make_query("source-binding.example.test", "A")
+    calls: dict[str, dict] = {}
+    original_udp = dns.query.udp_with_fallback
+    original_tls = dns.query.tls
+    original_https = dns.query.https
+
+    def fake_udp(query: dns.message.Message, **kwargs):
+        calls["udp"] = kwargs
+        return dns.message.make_response(query), False
+
+    def fake_tls(query: dns.message.Message, **kwargs):
+        calls["tls"] = kwargs
+        return dns.message.make_response(query)
+
+    def fake_https(query: dns.message.Message, **kwargs):
+        calls["https"] = kwargs
+        return dns.message.make_response(query)
+
+    try:
+        dns.query.udp_with_fallback = fake_udp
+        dns.query.tls = fake_tls
+        dns.query.https = fake_https
+        runtime._query_upstream(query, {"transport": "udp", "source_address": "127.0.0.2"}, {"address": "127.0.0.1", "port": 53})
+        runtime._query_upstream(query, {"transport": "tls", "source_address": "127.0.0.2", "tls_server_name": "dns.example.test"}, {"address": "127.0.0.1", "port": 853})
+        runtime._query_upstream(query, {"transport": "doh", "source_address": "127.0.0.2"}, {"address": "https://dns.example.test/dns-query", "port": 443})
+        runtime._query_upstream(query, {"transport": "doh", "source_address": "2001:db8::2"}, {"address": "https://[2001:db8::53]/dns-query", "port": 443})
+    finally:
+        dns.query.udp_with_fallback = original_udp
+        dns.query.tls = original_tls
+        dns.query.https = original_https
+    assert calls["udp"]["source"] == "127.0.0.2"
+    assert calls["tls"]["source"] == "127.0.0.2"
+    assert calls["https"]["source"] == "2001:db8::2" and calls["https"]["family"] == socket.AF_INET6
+    doh_ipv4_calls: list[dict] = []
+
+    def capture_https(query: dns.message.Message, **kwargs):
+        doh_ipv4_calls.append(kwargs)
+        return dns.message.make_response(query)
+
+    dns.query.https = capture_https
+    try:
+        runtime._query_upstream(query, {"transport": "doh", "source_address": "127.0.0.2"}, {"address": "https://dns.example.test/dns-query", "port": 443})
+    finally:
+        dns.query.https = original_https
+    assert doh_ipv4_calls[0]["source"] == "127.0.0.2" and doh_ipv4_calls[0]["family"] == socket.AF_INET
+    cache_group = {"name": "cache-source", "servers": [{"address": "127.0.0.1", "port": 53}]}
+    assert DnsRuntime._cache_key({**cache_group, "source_address": "127.0.0.1"}, query) != DnsRuntime._cache_key({**cache_group, "source_address": "127.0.0.2"}, query)
 
 
 def _verify_log_batch_deadline_race() -> None:
@@ -540,6 +593,8 @@ def main() -> None:
         assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     console_html = (APP_DIR / "index.html").read_text(encoding="utf-8")
     assert "未实现节点注册、心跳监控、配置分发或集群状态同步" in console_html
+    assert 'id="uSourceAddress"' in console_html and "source_address:String(form.get('source_address')" in console_html
+    assert "线路标签（展示用）" in console_html
     assert "recursor-01" not in console_html and "nodeTable" not in console_html
     try:
         DnsRuntime(server.DB_PATH, port=0, recursion_allow_cidrs=("not-a-cidr",))
@@ -550,6 +605,21 @@ def main() -> None:
     tls_defaults = server.normalize_upstream({"name": "dot-default", "transport": "tls", "tls_server_name": "DNS.Google.", "servers": ["8.8.8.8"]})
     assert tls_defaults["servers"] == [{"address": "8.8.8.8", "port": 853}]
     assert tls_defaults["transport"] == "tls" and tls_defaults["tls_server_name"] == "dns.google"
+    source_defaults = server.normalize_upstream({"name": "source-default", "source_address": "127.0.0.2", "servers": ["127.0.0.1"]})
+    assert source_defaults["source_address"] == "127.0.0.2"
+    for source_payload in (
+        {"name": "bad-source", "source_address": "not-an-ip", "servers": ["127.0.0.1"]},
+        {"name": "bad-source", "source_address": "0.0.0.0", "servers": ["127.0.0.1"]},
+        {"name": "bad-source-family", "source_address": "127.0.0.2", "servers": ["2001:db8::53"]},
+        {"name": "bad-source-doh", "transport": "doh", "source_address": "127.0.0.2", "servers": [{"address": "https://dns.example.test/dns-query", "bootstrap_address": "2001:db8::53"}]},
+        {"name": "bad-source-doh-endpoint", "transport": "doh", "source_address": "127.0.0.2", "servers": ["https://[2001:db8::53]/dns-query"]},
+    ):
+        try:
+            server.normalize_upstream(source_payload)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid source address or address-family mismatch should be rejected")
     relative_target = server.normalize_zone_record({"owner": "alias", "type": "CNAME", "value": "www", "ttl": 60}, "hosted.example.test")
     external_target = server.normalize_zone_record({"owner": "alias", "type": "NS", "value": "ns1.external.example.", "ttl": 60}, "hosted.example.test")
     assert relative_target["value"] == "www.hosted.example.test."
@@ -589,6 +659,7 @@ def main() -> None:
     else:
         raise AssertionError("unsupported upstream transport should be rejected")
     mock_udp = _UDPServer(("127.0.0.1", 0), _MockUDPHandler)
+    mock_udp.client_sources = queue.Queue()
     mock_port = mock_udp.server_address[1]
     threading.Thread(target=mock_udp.serve_forever, daemon=True).start()
     mock_ipv6 = _IPv6UDPServer(("::1", 0), _MockUDPHandler)
@@ -596,6 +667,7 @@ def main() -> None:
     threading.Thread(target=mock_ipv6.serve_forever, daemon=True).start()
 
     runtime = DnsRuntime(server.DB_PATH, port=0, timeout=1)
+    _verify_upstream_source_parameters(runtime)
     assert runtime.info()["transports"] == ["udp", "tcp"]
     runtime.start()
     with runtime._connect() as db:
@@ -629,7 +701,7 @@ def main() -> None:
         assert status == 200 and initial["policies"] == [] and initial["upstreams"] == []
         config_before_upstream = runtime._query_config()
 
-        status, _ = _api(base, "/api/upstreams", {"name": "lab-upstream", "servers": [{"address": "127.0.0.1", "port": mock_port}], "is_default": True})
+        status, _ = _api(base, "/api/upstreams", {"name": "lab-upstream", "servers": [{"address": "127.0.0.1", "port": mock_port}], "source_address": "127.0.0.2", "is_default": True})
         assert status == 201
         config_after_upstream = runtime._query_config()
         assert config_after_upstream is not config_before_upstream
@@ -645,16 +717,16 @@ def main() -> None:
         assert status == 200 and "probe-only" not in {group["name"] for group in upstream_state["upstreams"]}
         status, _ = _api(base, "/api/upstreams", {"name": "ipv6-upstream", "servers": [f"[::1]:{mock_ipv6_port}"]})
         assert status == 201
-        status, tls_group_result = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test", "trust_dnssec_ad": True})
+        status, tls_group_result = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test", "source_address": "127.0.0.2", "trust_dnssec_ad": True})
         assert status == 201
         tls_group = next(group for group in tls_group_result["state"]["upstreams"] if group["name"] == "lab-dot")
-        assert tls_group["servers"] == [{"address": "127.0.0.1", "port": 853}] and tls_group["tls_server_name"] == "dns.example.test" and tls_group["trust_dnssec_ad"]
+        assert tls_group["servers"] == [{"address": "127.0.0.1", "port": 853}] and tls_group["tls_server_name"] == "dns.example.test" and tls_group["source_address"] == "127.0.0.2" and tls_group["trust_dnssec_ad"]
         assert _api(base, "/api/upstreams", {"name": "invalid-plaintext-ad", "servers": ["127.0.0.1"], "trust_dnssec_ad": True})[0] == 400
         assert _api(base, "/api/upstreams", {"name": "invalid-ad-type", "servers": ["127.0.0.1"], "transport": "tls", "trust_dnssec_ad": "true"})[0] == 400
-        status, doh_group_result = _api(base, "/api/upstreams", {"name": "lab-doh", "servers": [{"address": "https://dns.example.test/dns-query", "bootstrap_address": "192.0.2.1"}], "transport": "doh", "trust_dnssec_ad": True})
+        status, doh_group_result = _api(base, "/api/upstreams", {"name": "lab-doh", "servers": [{"address": "https://dns.example.test/dns-query", "bootstrap_address": "192.0.2.1"}], "transport": "doh", "source_address": "127.0.0.2", "trust_dnssec_ad": True})
         assert status == 201
         doh_group = next(group for group in doh_group_result["state"]["upstreams"] if group["name"] == "lab-doh")
-        assert doh_group["servers"] == [{"address": "https://dns.example.test/dns-query", "port": 443, "bootstrap_address": "192.0.2.1"}] and doh_group["trust_dnssec_ad"]
+        assert doh_group["servers"] == [{"address": "https://dns.example.test/dns-query", "port": 443, "bootstrap_address": "192.0.2.1"}] and doh_group["source_address"] == "127.0.0.2" and doh_group["trust_dnssec_ad"]
         assert runtime._recursion_allowed("127.0.0.1") and runtime._recursion_allowed("::ffff:127.0.0.1")
         assert runtime._recursion_allowed("10.20.30.40") and runtime._recursion_allowed("fd12::10")
         assert not runtime._recursion_allowed("203.0.113.25") and not runtime._recursion_allowed("2001:db8::25")
@@ -729,8 +801,8 @@ def main() -> None:
         original_tls = dns.query.tls
         tls_calls = []
 
-        def mock_tls_query(query, where, timeout, port, server_hostname, verify):
-            tls_calls.append((where, port, server_hostname, verify, query.flags, query.ednsflags))
+        def mock_tls_query(query, where, timeout, port, source=None, server_hostname=None, verify=True):
+            tls_calls.append((where, port, server_hostname, verify, query.flags, query.ednsflags, source))
             response = dns.message.from_wire(_mock_response(query.to_wire()))
             response.flags |= dns.flags.AD
             return response
@@ -755,6 +827,7 @@ def main() -> None:
         assert do_answer.flags & dns.flags.AD, f"expected trusted AD response bit, received flags={do_answer.flags} rcode={do_answer.rcode()} calls={tls_calls}"
         assert not (cd_answer.flags & dns.flags.AD)
         assert [call[:4] for call in tls_calls] == [("127.0.0.1", 853, "dns.example.test", True)] * 3
+        assert [call[6] for call in tls_calls] == ["127.0.0.2"] * 3
         assert tls_calls[0][4] & dns.flags.AD
         assert tls_calls[1][4] & dns.flags.AD and tls_calls[1][5] & dns.flags.DO
         assert tls_calls[2][4] & dns.flags.CD and not (tls_calls[2][4] & dns.flags.AD)
@@ -765,8 +838,8 @@ def main() -> None:
         original_https = dns.query.https
         https_calls = []
 
-        def mock_https_query(query, where, timeout, verify, bootstrap_address=None):
-            https_calls.append((where, verify, bootstrap_address))
+        def mock_https_query(query, where, timeout, source=None, family=socket.AF_UNSPEC, verify=True, bootstrap_address=None):
+            https_calls.append((where, verify, bootstrap_address, source, family))
             if query.question[0].rdtype == dns.rdatatype.AAAA:
                 raise dns.query.httpx2.ConnectError("simulated upstream outage")
             response = dns.message.from_wire(_mock_response(query.to_wire()))
@@ -790,7 +863,7 @@ def main() -> None:
         assert doh_ad_answer.flags & dns.flags.AD
         assert doh_upstream_answer_2.id == doh_upstream_query_2.id
         assert doh_failure_answer.rcode() == dns.rcode.SERVFAIL
-        assert https_calls == [("https://dns.example.test/dns-query", True, "192.0.2.1")] * 2
+        assert https_calls == [("https://dns.example.test/dns-query", True, "192.0.2.1", "127.0.0.2", socket.AF_INET)] * 2
         doh_query = dns.message.make_query("doh.example.test", "A")
         doh_post = urllib.request.Request(base + "/dns-query", data=doh_query.to_wire(), headers={"Content-Type": "application/dns-message"}, method="POST")
         with urllib.request.urlopen(doh_post, timeout=3) as response:
@@ -1226,6 +1299,14 @@ def main() -> None:
         assert status == 200
 
         listen_port = runtime.port
+        while True:
+            try:
+                mock_udp.client_sources.get_nowait()
+            except queue.Empty:
+                break
+        bound_source_answer = dns.query.udp(dns.message.make_query("bound-source.route.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
+        assert bound_source_answer.answer[0][0].address == "203.0.113.8"
+        assert mock_udp.client_sources.get(timeout=1) == "127.0.0.2"
         fixed_udp = dns.query.udp(dns.message.make_query("fixed.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         fixed_tcp = dns.query.tcp(dns.message.make_query("fixed.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         assert fixed_udp.answer[0][0].address == "192.0.2.42" and fixed_udp.answer[0].ttl == 45
@@ -1436,9 +1517,11 @@ def main() -> None:
         assert len(backup["domain_blocklists"]) == 1 and backup["domain_blocklists"][0]["domains"] == ["malware.example.test"]
         assert next(zone for zone in backup["zones"] if zone["name"] == "hosted.example.test")["transfer_allow_cidrs"] == "127.0.0.1/32"
         backup_dot_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-dot")
-        assert backup_dot_group["transport"] == "tls" and backup_dot_group["tls_server_name"] == "dns.example.test" and backup_dot_group["trust_dnssec_ad"]
+        assert backup_dot_group["transport"] == "tls" and backup_dot_group["tls_server_name"] == "dns.example.test" and backup_dot_group["source_address"] == "127.0.0.2" and backup_dot_group["trust_dnssec_ad"]
         backup_doh_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-doh")
-        assert backup_doh_group["transport"] == "doh" and backup_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1" and backup_doh_group["trust_dnssec_ad"]
+        assert backup_doh_group["transport"] == "doh" and backup_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1" and backup_doh_group["source_address"] == "127.0.0.2" and backup_doh_group["trust_dnssec_ad"]
+        backup_udp_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-upstream")
+        assert backup_udp_group["source_address"] == "127.0.0.2"
         backup_health_policy = next(policy for policy in backup["policies"] if policy["id"] == health_policy_id)
         assert backup_health_policy["probe_port"] > 0 and backup_health_policy["probe_interval"] == 5
         assert backup_health_policy["probe_type"] == "http" and backup_health_policy["probe_path"] == "/fail"
@@ -1463,9 +1546,11 @@ def main() -> None:
         restored_acl_zone = next(zone for zone in imported["state"]["zones"] if zone["name"] == "hosted.example.test")
         assert restored_acl_zone["transfer_allow_cidrs"] == "127.0.0.1/32"
         imported_dot_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-dot")
-        assert imported_dot_group["transport"] == "tls" and imported_dot_group["tls_server_name"] == "dns.example.test" and imported_dot_group["trust_dnssec_ad"]
+        assert imported_dot_group["transport"] == "tls" and imported_dot_group["tls_server_name"] == "dns.example.test" and imported_dot_group["source_address"] == "127.0.0.2" and imported_dot_group["trust_dnssec_ad"]
         imported_doh_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-doh")
-        assert imported_doh_group["transport"] == "doh" and imported_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1" and imported_doh_group["trust_dnssec_ad"]
+        assert imported_doh_group["transport"] == "doh" and imported_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1" and imported_doh_group["source_address"] == "127.0.0.2" and imported_doh_group["trust_dnssec_ad"]
+        imported_udp_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-upstream")
+        assert imported_udp_group["source_address"] == "127.0.0.2"
         status, _ = _api(base, f"/api/blocklists/{blocklist_id}/disable", {})
         assert status == 200
         time.sleep(0.55)
@@ -1691,6 +1776,7 @@ def main() -> None:
             "recursion_acl_preserves_public_authoritative_answers": True,
             "doh_get_post_and_forwarded_client_acl": True,
             "upstream_connectivity_test_is_authenticated_and_read_only": True,
+            "upstream_source_ip_binding_udp_tcp_dot_doh_and_backup_restore": True,
             "upstream_dns_over_tls_uses_verified_hostname": True,
             "upstream_dns_over_https_uses_verified_endpoint_and_cache": True,
             "dnssec_ad_trust_requires_authenticated_upstream_and_client_opt_in": True,

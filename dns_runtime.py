@@ -118,8 +118,8 @@ class _BoundedRequestMixIn:
         self._backpressure_wait_seconds = 0.0
         self._stopping = threading.Event()
         self._in_flight_sockets: set[socket.socket] = set()
-        super().__init__(server_address, RequestHandlerClass)
         self._executor = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix=self.worker_thread_prefix)
+        super().__init__(server_address, RequestHandlerClass)
 
     def shutdown(self):
         self._stopping.set()
@@ -1046,11 +1046,17 @@ class DnsRuntime:
         return servers[offset:] + servers[:offset]
 
     def _query_upstream(self, query: dns.message.Message, group: dict, server: dict) -> dns.message.Message:
+        source_address = group.get("source_address") or None
         if group.get("transport", "udp") == "doh":
+            source_family = socket.AF_UNSPEC
+            if source_address:
+                source_family = socket.AF_INET6 if ":" in source_address else socket.AF_INET
             return dns.query.https(
                 query,
                 where=server["address"],
                 timeout=self.timeout,
+                source=source_address,
+                family=source_family,
                 verify=True,
                 bootstrap_address=server.get("bootstrap_address"),
             )
@@ -1060,6 +1066,7 @@ class DnsRuntime:
                 where=server["address"],
                 port=server["port"],
                 timeout=self.timeout,
+                source=source_address,
                 server_hostname=group.get("tls_server_name") or server["address"],
                 verify=True,
             )
@@ -1068,6 +1075,7 @@ class DnsRuntime:
             where=server["address"],
             port=server["port"],
             timeout=self.timeout,
+            source=source_address,
         )
         return response
 
@@ -1121,7 +1129,7 @@ class DnsRuntime:
         query_wire = bytearray(query.to_wire())
         query_wire[:2] = b"\x00\x00"
         servers = tuple((server["address"], server["port"], server.get("bootstrap_address", "")) for server in group["servers"])
-        return group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""), bool(group.get("trust_dnssec_ad", False)), servers, bytes(query_wire)
+        return group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""), group.get("source_address", ""), bool(group.get("trust_dnssec_ad", False)), servers, bytes(query_wire)
 
     @staticmethod
     def _echo_dnssec_ok(query: dns.message.Message, response: dns.message.Message) -> None:
