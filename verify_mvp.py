@@ -59,6 +59,17 @@ class _BlockingUDPHandler(socketserver.BaseRequestHandler):
         sock.sendto(payload, self.client_address)
 
 
+class _BlockingTCPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.server.release_requests.wait(5)
+        self.request.sendall(b"ok")
+
+
+class _IdleTCPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.recv(1)
+
+
 class _UDPServer(socketserver.ThreadingUDPServer):
     daemon_threads = True
     allow_reuse_address = False
@@ -152,6 +163,65 @@ def _verify_udp_worker_pool() -> None:
         udp.server_close()
         serve_thread.join(timeout=3)
     assert not serve_thread.is_alive()
+
+
+def _verify_tcp_worker_pool() -> None:
+    tcp = dns_runtime._TCPServer(("127.0.0.1", 0), _BlockingTCPHandler, worker_count=2, queue_size=2)
+    tcp.release_requests = threading.Event()
+    serve_thread = threading.Thread(target=tcp.serve_forever, daemon=True)
+    serve_thread.start()
+    clients = []
+    try:
+        for _ in range(12):
+            client = socket.create_connection(tcp.server_address, timeout=5)
+            client.settimeout(5)
+            clients.append(client)
+        deadline = time.monotonic() + 3
+        stats = tcp.stats()
+        while stats["in_flight"] < stats["capacity"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+            stats = tcp.stats()
+        assert stats == {
+            "workers": 2,
+            "active": 2,
+            "queued": 2,
+            "in_flight": 4,
+            "queue_capacity": 2,
+            "capacity": 4,
+        }
+        tcp.release_requests.set()
+        assert [client.recv(2) for client in clients] == [b"ok"] * 12
+    finally:
+        tcp.release_requests.set()
+        for client in clients:
+            client.close()
+        tcp.shutdown()
+        tcp.server_close()
+        serve_thread.join(timeout=3)
+    assert not serve_thread.is_alive()
+
+
+def _verify_tcp_shutdown_closes_idle_connections() -> None:
+    tcp = dns_runtime._TCPServer(("127.0.0.1", 0), _IdleTCPHandler, worker_count=1, queue_size=0)
+    serve_thread = threading.Thread(target=tcp.serve_forever, daemon=True)
+    serve_thread.start()
+    client = socket.create_connection(tcp.server_address, timeout=5)
+    try:
+        deadline = time.monotonic() + 3
+        while tcp.stats()["active"] != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert tcp.stats()["active"] == 1
+        started = time.monotonic()
+        tcp.shutdown()
+        tcp.server_close()
+        serve_thread.join(timeout=3)
+        assert not serve_thread.is_alive() and time.monotonic() - started < 3
+    finally:
+        client.close()
+        if serve_thread.is_alive():
+            tcp.shutdown()
+            tcp.server_close()
+            serve_thread.join(timeout=3)
 
 
 def _proxy_v2_header(source_ip: str, destination_ip: str, protocol: int) -> bytes:
@@ -466,6 +536,8 @@ def main() -> None:
     _verify_query_log_retention()
     server.init_db()
     _verify_udp_worker_pool()
+    _verify_tcp_worker_pool()
+    _verify_tcp_shutdown_closes_idle_connections()
     _verify_tcp_listener_backlog()
     _verify_proxy_protocol_v2()
     try:
@@ -1516,10 +1588,13 @@ def main() -> None:
         assert 'dns_alternative_dns_transport_enabled{transport="tcp"} 1' in metrics
         assert 'dns_alternative_dns_transport_enabled{transport="dot"} 0' in metrics
         assert f"dns_alternative_dns_queries_total {runtime.info()['query_count']}" in metrics
-        assert f"dns_alternative_udp_workers {dns_runtime.UDP_WORKER_COUNT}" in metrics
-        assert "dns_alternative_udp_active 0" in metrics
-        assert "dns_alternative_udp_queue_depth 0" in metrics
-        assert f"dns_alternative_udp_queue_capacity {dns_runtime.UDP_QUEUE_SIZE}" in metrics
+        assert f'dns_alternative_dns_worker_threads{{transport="udp"}} {dns_runtime.UDP_WORKER_COUNT}' in metrics
+        assert f'dns_alternative_dns_worker_threads{{transport="tcp"}} {dns_runtime.TCP_WORKER_COUNT}' in metrics
+        assert 'dns_alternative_dns_worker_threads{transport="dot"} 0' in metrics
+        assert 'dns_alternative_dns_worker_active{transport="udp"} 0' in metrics
+        assert 'dns_alternative_dns_worker_queue_depth{transport="udp"} 0' in metrics
+        assert f'dns_alternative_dns_worker_queue_capacity{{transport="udp"}} {dns_runtime.UDP_QUEUE_SIZE}' in metrics
+        assert f'dns_alternative_dns_worker_queue_capacity{{transport="tcp"}} {dns_runtime.TCP_QUEUE_SIZE}' in metrics
         assert "dns_alternative_query_log_queue_depth 0" in metrics
         assert "dns_alternative_query_log_write_errors_total 0" in metrics
         assert "dns_alternative_cache_hits_total " in metrics
@@ -1572,6 +1647,9 @@ def main() -> None:
         assert concurrent_state["dns_runtime"]["udp_in_flight"] == 0
         assert concurrent_state["dns_runtime"]["udp_workers"] == dns_runtime.UDP_WORKER_COUNT
         assert concurrent_state["dns_runtime"]["udp_capacity"] == dns_runtime.UDP_WORKER_COUNT + dns_runtime.UDP_QUEUE_SIZE
+        assert concurrent_state["dns_runtime"]["tcp_in_flight"] == 0
+        assert concurrent_state["dns_runtime"]["tcp_workers"] == dns_runtime.TCP_WORKER_COUNT
+        assert concurrent_state["dns_runtime"]["tcp_capacity"] == dns_runtime.TCP_WORKER_COUNT + dns_runtime.TCP_QUEUE_SIZE
         print(json.dumps({
             "result": "PASS",
             "runtime": f"127.0.0.1:{listen_port} UDP/TCP",
@@ -1610,6 +1688,8 @@ def main() -> None:
             "http_non_2xx_marks_target_unhealthy": True,
             "prometheus_metrics_endpoint": True,
             "udp_bounded_worker_pool_and_saturation_backpressure": True,
+            "tcp_bounded_worker_pool_and_connection_backpressure": True,
+            "tcp_bounded_worker_pool_stops_idle_sessions_cleanly": True,
             "management_api_optional_password_auth": True,
             "management_api_session_logout_and_secure_cookie": True,
             "management_api_origin_and_remote_host_controls": True,

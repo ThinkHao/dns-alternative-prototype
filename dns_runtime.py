@@ -49,6 +49,8 @@ DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
 UDP_WORKER_COUNT = 32
 UDP_QUEUE_SIZE = 256
+TCP_WORKER_COUNT = 32
+TCP_QUEUE_SIZE = 128
 UPSTREAM_QUERY_ERRORS = (dns.exception.DNSException, OSError, ValueError)
 PROXY_V2_SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"
 _HTTPX2 = getattr(dns.query, "httpx2", None)
@@ -100,30 +102,44 @@ class _AddressFamilyMixin:
         super().server_bind()
 
 
-class _UDPServer(_AddressFamilyMixin, socketserver.UDPServer):
-    allow_reuse_address = False
+class _BoundedRequestMixIn:
+    worker_thread_prefix = "dns-runtime"
 
-    def __init__(self, server_address, RequestHandlerClass, worker_count: int = UDP_WORKER_COUNT, queue_size: int = UDP_QUEUE_SIZE):
+    def __init__(self, server_address, RequestHandlerClass, worker_count: int, queue_size: int):
         if worker_count < 1 or queue_size < 0:
-            raise ValueError("UDP 工作线程数必须大于 0，队列容量必须为非负数。")
+            raise ValueError("DNS 工作线程数必须大于 0，队列容量必须为非负数。")
         self.worker_count = worker_count
         self.queue_size = queue_size
         self._request_slots = threading.BoundedSemaphore(worker_count + queue_size)
         self._stats_lock = threading.Lock()
         self._active_requests = 0
         self._in_flight_requests = 0
+        self._stopping = threading.Event()
+        self._in_flight_sockets: set[socket.socket] = set()
         super().__init__(server_address, RequestHandlerClass)
-        self._executor = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="dns-runtime-udp")
+        self._executor = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix=self.worker_thread_prefix)
+
+    def shutdown(self):
+        self._stopping.set()
+        super().shutdown()
 
     def process_request(self, request, client_address):
-        self._request_slots.acquire()
+        while not self._request_slots.acquire(timeout=0.2):
+            if self._stopping.is_set():
+                self.shutdown_request(request)
+                return
+        request_socket = request if isinstance(request, socket.socket) else None
         with self._stats_lock:
             self._in_flight_requests += 1
+            if request_socket:
+                self._in_flight_sockets.add(request_socket)
         try:
             self._executor.submit(self._process_request, request, client_address)
         except Exception:
             with self._stats_lock:
                 self._in_flight_requests -= 1
+                if request_socket:
+                    self._in_flight_sockets.discard(request_socket)
             self._request_slots.release()
             raise
 
@@ -132,16 +148,29 @@ class _UDPServer(_AddressFamilyMixin, socketserver.UDPServer):
             self._active_requests += 1
         try:
             try:
-                self.finish_request(request, client_address)
-            except Exception:
-                self.handle_error(request, client_address)
+                if not self._stopping.is_set():
+                    try:
+                        self.finish_request(request, client_address)
+                    except Exception:
+                        if not self._stopping.is_set():
+                            self.handle_error(request, client_address)
             finally:
                 self.shutdown_request(request)
         finally:
             with self._stats_lock:
                 self._active_requests -= 1
                 self._in_flight_requests -= 1
+                if isinstance(request, socket.socket):
+                    self._in_flight_sockets.discard(request)
             self._request_slots.release()
+
+    def track_request_socket(self, request: socket.socket) -> None:
+        with self._stats_lock:
+            self._in_flight_sockets.add(request)
+
+    def untrack_request_socket(self, request: socket.socket) -> None:
+        with self._stats_lock:
+            self._in_flight_sockets.discard(request)
 
     def stats(self) -> dict[str, int]:
         with self._stats_lock:
@@ -158,19 +187,40 @@ class _UDPServer(_AddressFamilyMixin, socketserver.UDPServer):
 
     def server_close(self):
         super().server_close()
+        with self._stats_lock:
+            active_sockets = tuple(self._in_flight_sockets)
+        for request in active_sockets:
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            request.close()
         self._executor.shutdown(wait=True)
 
 
-class _TCPServer(_AddressFamilyMixin, socketserver.ThreadingTCPServer):
-    daemon_threads = True
+class _UDPServer(_BoundedRequestMixIn, _AddressFamilyMixin, socketserver.UDPServer):
+    worker_thread_prefix = "dns-runtime-udp"
+    allow_reuse_address = False
+
+    def __init__(self, server_address, RequestHandlerClass, worker_count: int = UDP_WORKER_COUNT, queue_size: int = UDP_QUEUE_SIZE):
+        super().__init__(server_address, RequestHandlerClass, worker_count, queue_size)
+
+
+class _TCPServer(_BoundedRequestMixIn, _AddressFamilyMixin, socketserver.TCPServer):
+    worker_thread_prefix = "dns-runtime-tcp"
     allow_reuse_address = False
     request_queue_size = 128
 
+    def __init__(self, server_address, RequestHandlerClass, worker_count: int = TCP_WORKER_COUNT, queue_size: int = TCP_QUEUE_SIZE):
+        super().__init__(server_address, RequestHandlerClass, worker_count, queue_size)
+
 
 class _TLSServer(_TCPServer):
-    def __init__(self, server_address, RequestHandlerClass, tls_context: ssl.SSLContext):
+    worker_thread_prefix = "dns-runtime-dot"
+
+    def __init__(self, server_address, RequestHandlerClass, tls_context: ssl.SSLContext, worker_count: int = TCP_WORKER_COUNT, queue_size: int = TCP_QUEUE_SIZE):
         self.tls_context = tls_context
-        super().__init__(server_address, RequestHandlerClass)
+        super().__init__(server_address, RequestHandlerClass, worker_count, queue_size)
 
     def finish_request(self, request, client_address):
         request.settimeout(10)
@@ -179,9 +229,11 @@ class _TLSServer(_TCPServer):
         except (OSError, ssl.SSLError):
             request.close()
             return
+        self.track_request_socket(tls_request)
         try:
             super().finish_request(tls_request, client_address)
         finally:
+            self.untrack_request_socket(tls_request)
             tls_request.close()
 
 
@@ -398,7 +450,9 @@ class DnsRuntime:
             "query_count": self._query_count,
         }
         result.update({f"udp_{key}": value for key, value in self.udp_server.stats().items()})
+        result.update({f"tcp_{key}": value for key, value in self.tcp_server.stats().items()})
         if self.dot_server:
+            result.update({f"dot_{key}": value for key, value in self.dot_server.stats().items()})
             display_dot_host = f"[{self.dot_host}]" if ":" in self.dot_host and not self.dot_host.startswith("[") else self.dot_host
             result["dot_endpoint"] = f"{display_dot_host}:{self.dot_port}"
         try:
