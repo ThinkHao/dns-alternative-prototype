@@ -138,6 +138,15 @@ def _artifact() -> dict:
                 "ttl_seconds": 30,
             },
             {
+                "id": 9,
+                "name": "engine-smoke-explicit-default-group",
+                "status": "启用",
+                "priority": 85,
+                "match": {"client_cidr": "127.0.0.1/32", "domain": "explicit-default.test", "domain_mode": "exact"},
+                "decision": {"type": "forward_group", "group": "smoke-default"},
+                "ttl_seconds": 60,
+            },
+            {
                 "id": 3,
                 "name": "engine-smoke-ipv6-cidr",
                 "status": "启用",
@@ -177,11 +186,11 @@ def _start_upstream(port: int, answer: str) -> tuple[list[object], list[threadin
     return [udp, tcp], threads
 
 
-def _start_recursor(binary: str, work_dir: Path, name: str, port: int, answer_name: str, answer: str) -> tuple[subprocess.Popen, Path]:
+def _start_recursor(binary: str, work_dir: Path, name: str, port: int, answer_name: str, answer: str, extra_answer_names: tuple[str, ...] = ()) -> tuple[subprocess.Popen, Path]:
     config_dir = work_dir / name
     config_dir.mkdir()
     zone_path = config_dir / "test.zone"
-    owner = answer_name.removesuffix(".test")
+    owners = {value.removesuffix(".test") for value in (answer_name, *extra_answer_names)}
     zone_path.write_text(
         "$ORIGIN test.\n"
         "$TTL 60\n"
@@ -189,7 +198,7 @@ def _start_recursor(binary: str, work_dir: Path, name: str, port: int, answer_na
         "@ IN NS ns.test.\n"
         "ns IN A 192.0.2.53\n"
         "health IN A 192.0.2.44\n"
-        f"{owner} IN A {answer}\n",
+        "".join(f"{owner} IN A {answer}\n" for owner in sorted(owners)),
         encoding="utf-8",
     )
     (config_dir / "recursor.yml").write_text(
@@ -298,7 +307,30 @@ def main() -> None:
     parser.add_argument("--recursor", help="Optionally use real pdns_recursor upstreams instead of mock servers")
     args = parser.parse_args()
 
-    result = compile_lab_config(_artifact())
+    transport_preview = compile_lab_config(_artifact(), [
+        {"name": "smoke-default", "servers": [{"address": "127.0.0.1", "port": 5399}], "transport": "udp", "is_default": True},
+        {"name": "smoke-pool", "servers": [{"address": "127.0.0.1", "port": 5301}], "transport": "udp", "is_default": False},
+        {"name": "smoke-dot", "servers": [{"address": "192.0.2.53", "port": 853}], "transport": "tls", "tls_server_name": "dns.example.test", "is_default": False},
+        {"name": "smoke-doh", "servers": [{"address": "https://dns.example.test:8443/custom", "port": 8443, "bootstrap_address": "192.0.2.53"}], "transport": "doh", "is_default": False},
+    ])
+    with tempfile.TemporaryDirectory(prefix="dnsdist-transport-check-") as temp_dir:
+        config_path = Path(temp_dir) / "dnsdist.conf"
+        config_path.write_text(transport_preview["config"], encoding="utf-8")
+        check = subprocess.run(
+            [args.dnsdist, "--check-config", "--config", str(config_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if check.returncode:
+            raise RuntimeError(f"dnsdist UDP/DoT/DoH backend config check failed:\n{check.stdout}{check.stderr}")
+    print("dnsdist configured UDP/DoT/DoH backend syntax: PASS")
+
+    result = compile_lab_config(_artifact(), [
+        {"name": "smoke-default", "servers": [{"address": "127.0.0.1", "port": 5399}], "transport": "udp", "is_default": True},
+        {"name": "smoke-pool", "servers": [{"address": "127.0.0.1", "port": 5301}], "transport": "udp", "is_default": False},
+    ])
     template_ports: dict[str, int] = {}
     for old_port in ("5300", "5399", "5301"):
         port = _reserve_port()
@@ -317,9 +349,9 @@ def main() -> None:
         extra_ports[name] = port
         used_ports.add(port)
 
-    default_entry = f'newServer({{address="127.0.0.1:{template_ports["5399"]}"}})'
+    default_entry = f'local dns_alternative_default_backend_1 = newServer({{address="127.0.0.1:{template_ports["5399"]}"}})'
     pool_entry = f'newServer({{address="127.0.0.1:{template_ports["5301"]}", pool="smoke-pool"}})'
-    default_server = f'newServer({{address="127.0.0.1:{template_ports["5399"]}", name="smoke-default", checkName="health.test.", checkType="A", checkInterval=1, checkTimeout=500}})'
+    default_server = f'local dns_alternative_default_backend_1 = newServer({{address="127.0.0.1:{template_ports["5399"]}", name="smoke-default", checkName="health.test.", checkType="A", checkInterval=1, checkTimeout=500}})'
     pool_server = f'newServer({{address="127.0.0.1:{template_ports["5301"]}", pool="smoke-pool", name="smoke-good", checkName="health.test.", checkType="A", checkInterval=1, checkTimeout=500}})'
     if default_entry not in config or pool_entry not in config:
         raise RuntimeError("dnsdist test config did not contain the expected backend declarations")
@@ -360,15 +392,15 @@ def main() -> None:
         recursors: list[tuple[subprocess.Popen, Path]] = []
         dnsdist_process: subprocess.Popen | None = None
         try:
-            backends = result["backend_placeholders"]
+            backends = {name: addresses[0] for name, addresses in result["backend_endpoints"].items()}
             if args.recursor:
-                for name, qname, answer in (
-                    ("smoke-pool", "api.forward.test", "203.0.113.11"),
-                    ("default", "fallback.test", "203.0.113.99"),
+                for name, qname, answer, extra_names in (
+                    ("smoke-pool", "api.forward.test", "203.0.113.11", ()),
+                    ("default", "fallback.test", "203.0.113.99", ("explicit-default.test",)),
                 ):
                     original_port = backends[name].rsplit(":", 1)[1]
                     port = template_ports[original_port]
-                    process, recursor_log = _start_recursor(args.recursor, Path(temp_dir), f"recursor-{name}", port, qname, answer)
+                    process, recursor_log = _start_recursor(args.recursor, Path(temp_dir), f"recursor-{name}", port, qname, answer, extra_names)
                     recursors.append((process, recursor_log))
                     _wait_for_answer(process, recursor_log, qname, port, answer, f"pdns_recursor {name}")
                 recursor_version = subprocess.run([args.recursor, "--version"], check=True, capture_output=True, text=True, timeout=10)
@@ -394,6 +426,7 @@ def main() -> None:
                 ("fixed.test", "192.0.2.55"),
                 ("api.forward.test", "203.0.113.11"),
                 ("fallback.test", "203.0.113.99"),
+                ("explicit-default.test", "203.0.113.99"),
             ]
             for tcp in (False, True):
                 for name, expected in cases:

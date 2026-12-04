@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import ipaddress
 import re
+from urllib.parse import urlsplit
 
 
 ACTIVE_STATUSES = {"启用", "待发布", "模拟发布"}
@@ -179,41 +180,143 @@ def compile_fragment(artifact: dict) -> dict:
     }
 
 
-def compile_lab_config(artifact: dict) -> dict:
-    """Wrap the review fragment in a localhost-only config for config-check use."""
+def _backend_address(address: str, port: int) -> str:
+    try:
+        parsed = ipaddress.ip_address(str(address))
+    except ValueError:
+        raise ValueError("dnsdist 后端地址必须是 IPv4 或 IPv6 地址。")
+    try:
+        parsed_port = int(port)
+    except (TypeError, ValueError):
+        raise ValueError("dnsdist 后端端口必须是整数。")
+    if parsed_port < 1 or parsed_port > 65535:
+        raise ValueError("dnsdist 后端端口必须为 1 至 65535。")
+    host = f"[{parsed}]" if parsed.version == 6 else str(parsed)
+    return f"{host}:{parsed_port}"
+
+
+def _backend_statement(group: dict, server: dict, default: bool) -> str:
+    transport = str(group.get("transport", "udp")).lower()
+    address = str(server.get("address", ""))
+    port = server.get("port", 53)
+    fields = [f"address={lua_string(_backend_address(address, port))}"] if transport != "doh" else []
+    if not default:
+        fields.append(f"pool={lua_string(str(group['name']))}")
+    if transport == "tls":
+        server_name = str(group.get("tls_server_name", "")).strip()
+        if not server_name:
+            raise ValueError(f"DoT 上游组「{group['name']}」必须设置 TLS 证书主机名，才能安全导出。")
+        fields.extend(["tls=\"openssl\"", f"subjectName={lua_string(server_name)}", "validateCertificates=true"])
+    elif transport == "doh":
+        endpoint = urlsplit(address)
+        host = endpoint.hostname or ""
+        if endpoint.scheme.lower() != "https" or not host:
+            raise ValueError(f"DoH 上游组「{group['name']}」包含无效 HTTPS 端点。")
+        bootstrap = str(server.get("bootstrap_address", "")).strip() or host
+        doh_port = endpoint.port or 443
+        fields[0] = f"address={lua_string(_backend_address(bootstrap, doh_port))}"
+        fields.extend([
+            "tls=\"openssl\"",
+            f"subjectName={lua_string(host)}",
+            f"dohPath={lua_string(endpoint.path or '/dns-query')}",
+            "validateCertificates=true",
+        ])
+    elif transport != "udp":
+        raise ValueError(f"上游组「{group.get('name', '')}」使用了不支持的传输方式。")
+    return "newServer({" + ", ".join(fields) + "})"
+
+
+def compile_lab_config(artifact: dict, upstream_groups: list[dict] | None = None, zones: list[dict] | None = None) -> dict:
+    """Build a loopback-only dnsdist config with real configured backend definitions."""
     fragment = compile_fragment(artifact)
-    default_backend_port = 5399
-    first_pool_port = 5301
-    if first_pool_port + len(fragment["required_pools"]) > default_backend_port:
-        raise ValueError("PoC 上游组数量超过本机测试端口范围。")
-
-    lines = [
-        "-- Local-only dnsdist PoC config; backend ports are placeholders.",
-        "-- Intended for dnsdist --check-config, not production use.",
-        'setLocal("127.0.0.1:5300")',
-        'setACL({"127.0.0.0/8"})',
-        f'newServer({{address="127.0.0.1:{default_backend_port}"}}) -- default pool placeholder',
+    warnings = [
+        warning for warning in fragment["warnings"]
+        if warning not in {
+            "当前输出仅为规则片段，未通过目标 dnsdist 版本的配置语法检查，不可直接加载。",
+            "上游组必须先在完整 dnsdist 配置中定义并绑定后端服务器。",
+        }
     ]
-    for index, pool in enumerate(fragment["required_pools"]):
-        port = first_pool_port + index
-        lines.append(f'newServer({{address="127.0.0.1:{port}", pool={lua_string(pool)}}})')
-    lines.extend(["", fragment["config"].rstrip(), ""])
+    lines = [
+        "-- Local-only dnsdist candidate config; do not use as a production listener.",
+        "-- Check this file with the exact dnsdist release before deployment.",
+        'setLocal("127.0.0.1:5300")',
+        'setACL({"127.0.0.0/8", "::1/128"})',
+    ]
+    backend_endpoints: dict[str, list[str]] = {}
+    if not upstream_groups:
+        default_backend_port = 5399
+        first_pool_port = 5301
+        if first_pool_port + len(fragment["required_pools"]) > default_backend_port:
+            raise ValueError("PoC 上游组数量超过本机测试端口范围。")
+        lines.append(f'newServer({{address="127.0.0.1:{default_backend_port}"}}) -- default pool placeholder')
+        backend_endpoints["default"] = [f"127.0.0.1:{default_backend_port}"]
+        for index, pool in enumerate(fragment["required_pools"]):
+            endpoint = f"127.0.0.1:{first_pool_port + index}"
+            lines.append(f'newServer({{address={lua_string(endpoint)}, pool={lua_string(pool)}}})')
+            backend_endpoints[pool] = [endpoint]
+        warnings.append("未提供已配置的上游组，后端使用本机占位端口，仅供配置语法测试。")
+    else:
+        groups: dict[str, dict] = {}
+        default_names = []
+        for group in upstream_groups:
+            name = str(group.get("name", ""))
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name) or name in groups:
+                raise ValueError("dnsdist 上游组名称无效或重复。")
+            groups[name] = group
+            if group.get("is_default"):
+                default_names.append(name)
+        if len(default_names) != 1:
+            raise ValueError("dnsdist 配置需要且只能有一个默认上游组。")
+        default_name = default_names[0]
+        missing = sorted(set(fragment["required_pools"]) - groups.keys())
+        if missing:
+            raise ValueError("dnsdist 规则引用了未配置的上游组：" + "、".join(missing))
+        backend_index = 0
+        for name, group in sorted(groups.items()):
+            servers = group.get("servers")
+            if not isinstance(servers, list) or not servers:
+                raise ValueError(f"dnsdist 上游组「{name}」没有服务器。")
+            endpoints = []
+            for server in servers:
+                if not isinstance(server, dict):
+                    raise ValueError(f"dnsdist 上游组「{name}」的服务器格式无效。")
+                statement = _backend_statement(group, server, name == default_name)
+                backend_index += 1
+                if name == default_name:
+                    variable = f"dns_alternative_default_backend_{backend_index}"
+                    lines.extend([f"local {variable} = {statement}", f"{variable}:addPool({lua_string(name)})"])
+                else:
+                    lines.append(statement)
+                if str(group.get("transport", "udp")).lower() == "doh":
+                    endpoint = urlsplit(str(server.get("address", "")))
+                    bootstrap = str(server.get("bootstrap_address", "")).strip() or endpoint.hostname or ""
+                    endpoints.append(_backend_address(bootstrap, endpoint.port or 443))
+                else:
+                    endpoints.append(_backend_address(server.get("address", ""), server.get("port", 53)))
+            backend_endpoints[name] = endpoints
+        backend_endpoints["default"] = backend_endpoints.pop(default_name)
 
-    warnings = list(fragment["warnings"])
+    lines.extend(["", fragment["config"].rstrip(), ""])
+    active_zones = [zone for zone in (zones or []) if zone.get("status") == "启用"]
+    if active_zones:
+        warnings.append(f"当前 dnsdist 配置不会提供本机管理的 {len(active_zones)} 个启用权威区域。")
+    if any(policy.get("status") == "启用" and (policy.get("schedule") or policy.get("expires_on")) for policy in artifact.get("policies", [])):
+        warnings.append("启用的时间计划或到期策略不会加载到 dnsdist 配置。")
+    if any(policy.get("status") == "启用" and (policy.get("health_check") or {}).get("port") for policy in artifact.get("policies", [])):
+        warnings.append("启用的轮询地址健康检查不会加载到 dnsdist 配置。")
     warnings.extend([
-        "完整配置中的 listener 固定为 127.0.0.1:5300，所有后端仅指向 127.0.0.1 高位测试端口。",
-        "本机没有 dnsdist 运行时和 Recursor 后端；当前只生成配置草稿，不能接收 DNS 查询。",
-        "实际运行前需确认 listener 与后端占位端口未被其他本机服务占用。",
+        "listener 固定为 127.0.0.1:5300，ACL 仅允许本机回环；这是隔离验证配置。",
+        "上游服务器使用当前控制台已配置地址；生成文件不会热加载到运行中的服务。",
+        "dnsdist 规则与后端配置仍需在目标版本执行 --check-config 并进行端到端验证。",
+        "egress_line 仍是策略元数据；本配置不会选择物理网卡或配置操作系统路由。",
     ])
     return {
-        "target": "local-only dnsdist PoC config",
+        "target": "loopback dnsdist candidate config",
         "complete_config": True,
         "runnable": False,
+        "deployable": False,
         "listener": "127.0.0.1:5300",
-        "backend_placeholders": {"default": f"127.0.0.1:{default_backend_port}", **{
-            pool: f"127.0.0.1:{first_pool_port + index}"
-            for index, pool in enumerate(fragment["required_pools"])
-        }},
+        "backend_endpoints": backend_endpoints,
         "warnings": warnings,
         "config": "\n".join(lines),
     }

@@ -1332,6 +1332,11 @@ def main() -> None:
 
         status, preview = _api(base, "/api/preview", {})
         assert status == 200 and preview["dnsdist_lab_preview"]["complete_config"]
+        lab_config = preview["dnsdist_lab_preview"]
+        assert not lab_config["deployable"] and lab_config["listener"] == "127.0.0.1:5300"
+        assert "default" in lab_config["backend_endpoints"] and {"lab-dot", "lab-doh"} <= lab_config["backend_endpoints"].keys()
+        assert "validateCertificates=true" in lab_config["config"]
+        assert any("仅允许本机回环" in warning for warning in lab_config["warnings"])
         status, deleted_zone = _api(base, f"/api/zones/{zone_id}/delete", {})
         assert status == 200 and len(deleted_zone["state"]["zones"]) == 1
         status, deleted_imported_zone = _api(base, f"/api/zones/{imported_zone_id}/delete", {})

@@ -406,10 +406,10 @@
     <div class="modal-head"><div><h3>配置预览与校验</h3><p>策略应用到本机 DNS；不会下发到其他节点</p></div><button class="close" onclick="document.getElementById('previewModal').close()" aria-label="关闭">×</button></div>
     <div class="modal-body">
       <div class="preview-box"><div class="preview-line"><span>配置来源</span><strong>本机期望配置</strong></div><div class="preview-line"><span>待发布策略</span><strong id="previewCount">0 条</strong></div><div class="preview-line"><span>校验状态</span><strong id="previewStatus" style="color:var(--green)">结构校验通过</strong></div><div class="preview-line"><span>生效范围</span><strong>本机 DNS 服务</strong></div></div>
-      <div class="preview-tabs"><button type="button" class="active" data-preview-kind="json" onclick="switchPreview('json')">期望配置 JSON</button><button type="button" data-preview-kind="dnsdist" onclick="switchPreview('dnsdist')">规则片段</button><button type="button" data-preview-kind="lab" onclick="switchPreview('lab')">本机 PoC 完整配置</button></div>
+      <div class="preview-tabs"><button type="button" class="active" data-preview-kind="json" onclick="switchPreview('json')">期望配置 JSON</button><button type="button" data-preview-kind="dnsdist" onclick="switchPreview('dnsdist')">规则片段</button><button type="button" data-preview-kind="lab" onclick="switchPreview('lab')">dnsdist 隔离候选</button></div>
       <div class="preview-warnings" id="previewWarnings"></div>
       <pre class="code-preview" id="previewCode"></pre>
-      <div class="modal-foot"><button class="btn" onclick="document.getElementById('previewModal').close()">关闭</button><button class="btn" type="button" onclick="downloadLabConfig()">下载本机 PoC 配置</button><button class="btn btn-primary" onclick="applyPending()">应用待发布策略</button></div>
+      <div class="modal-foot"><button class="btn" onclick="document.getElementById('previewModal').close()">关闭</button><button class="btn" type="button" onclick="downloadLabConfig()">下载隔离候选配置</button><button class="btn btn-primary" onclick="applyPending()">应用待发布策略</button></div>
     </div>
   </dialog>
   <dialog id="authModal">
@@ -1086,6 +1086,7 @@
           document.getElementById('previewStatus').textContent = result.passed ? '策略编译通过 · 引擎语法未验证' : '校验失败';
           document.getElementById('previewStatus').style.color = result.engine_preview.runnable ? 'var(--green)' : '#94731c';
           window.previewViews = {json:JSON.stringify(result.artifact, null, 2), dnsdist:result.engine_preview.config, lab:result.dnsdist_lab_preview.config};
+          window.previewLabComplete = result.dnsdist_lab_preview.complete_config;
           const warnings = [...result.dnsdist_lab_preview.warnings];
           document.getElementById('previewWarnings').innerHTML = warnings.map(warning => `<div>• ${esc(warning)}</div>`).join('');
           switchPreview('json');
@@ -1103,6 +1104,7 @@
         egress_line:p.line, priority:Number(p.priority || 100), ttl_seconds:Number(p.ttl_seconds || String(p.ttl).replace('s','')), status:p.status
       }));
       window.previewViews = {json:JSON.stringify({schema_version:'dns-policy/v1',generated_at:new Date().toISOString(),policies:previewPolicies}, null, 2), dnsdist:'启动本机 API 后，才能生成 dnsdist 规则片段。', lab:'启动本机 API 后，才能生成本机 PoC 完整配置。'};
+      window.previewLabComplete = false;
       document.getElementById('previewWarnings').textContent = '静态演示没有运行策略编译器；请用 run.ps1 启动本机 API 后查看 dnsdist 预览。';
       switchPreview('json');
       preview.showModal();
@@ -1117,6 +1119,7 @@
     function downloadLabConfig() {
       const config = window.previewViews?.lab;
       if (!window.apiConnected || !config || config.startsWith('启动本机 API')) { toast('请先运行本机 API 并打开配置预览'); return; }
+      if (!window.previewLabComplete) { toast('当前配置无法生成完整候选文件，请先按预览提示修复上游配置'); return; }
       const url = URL.createObjectURL(new Blob([config], {type:'text/plain;charset=utf-8'}));
       const link = document.createElement('a'); link.href = url; link.download = 'dnsdist-local-poc.conf'; link.click();
       setTimeout(() => URL.revokeObjectURL(url), 0);

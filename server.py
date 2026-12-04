@@ -2140,9 +2140,22 @@ class Handler(SimpleHTTPRequestHandler):
         artifact = build_artifact()
         pending = [policy for policy in artifact["policies"] if policy["status"] == "待发布"]
         with connect() as db:
+            current_config = capture_config(db)
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"生成配置预览，包含 {len(pending)} 条待发布策略", "管理员", now_text()))
         engine_preview = compile_fragment(artifact)
-        lab_config_preview = compile_lab_config(artifact)
+        try:
+            lab_config_preview = compile_lab_config(artifact, current_config["upstream_groups"], current_config["zones"])
+        except ValueError as exc:
+            lab_config_preview = {
+                "target": "incomplete dnsdist candidate config",
+                "complete_config": False,
+                "runnable": False,
+                "deployable": False,
+                "listener": "127.0.0.1:5300",
+                "backend_endpoints": {},
+                "warnings": [f"无法生成完整 dnsdist 候选配置：{exc}", "期望配置 JSON 与规则片段仍可查看；请修复上游定义后重新预览。"],
+                "config": "-- dnsdist candidate config unavailable; see the preview warnings.\n",
+            }
         return self.send_json(200, {"passed": True, "pending_count": len(pending), "policies": pending, "artifact": artifact, "engine_preview": engine_preview, "dnsdist_lab_preview": lab_config_preview, "dnsdist_connected": False, "production_nodes_connected": False})
 
     def apply_pending(self) -> None:
