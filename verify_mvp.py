@@ -139,17 +139,11 @@ def _verify_udp_worker_pool() -> None:
                 client.sendto(str(index).encode("ascii"), udp.server_address)
             deadline = time.monotonic() + 3
             stats = udp.stats()
-            while stats["in_flight"] < stats["capacity"] and time.monotonic() < deadline:
+            while (stats["in_flight"] < stats["capacity"] or stats["backpressure_events_total"] < 1) and time.monotonic() < deadline:
                 time.sleep(0.01)
                 stats = udp.stats()
-            assert stats == {
-                "workers": 2,
-                "active": 2,
-                "queued": 2,
-                "in_flight": 4,
-                "queue_capacity": 2,
-                "capacity": 4,
-            }
+            assert (stats["workers"], stats["active"], stats["queued"], stats["in_flight"], stats["queue_capacity"], stats["capacity"]) == (2, 2, 2, 4, 2, 4)
+            assert stats["backpressure_events_total"] >= 1
             udp.release_requests.set()
             client.settimeout(5)
             responses = set()
@@ -157,6 +151,7 @@ def _verify_udp_worker_pool() -> None:
                 response, _ = client.recvfrom(64)
                 responses.add(response)
             assert responses == {str(index).encode("ascii") for index in range(12)}
+            assert udp.stats()["backpressure_wait_seconds_total"] > 0
     finally:
         udp.release_requests.set()
         udp.shutdown()
@@ -178,19 +173,14 @@ def _verify_tcp_worker_pool() -> None:
             clients.append(client)
         deadline = time.monotonic() + 3
         stats = tcp.stats()
-        while stats["in_flight"] < stats["capacity"] and time.monotonic() < deadline:
+        while (stats["in_flight"] < stats["capacity"] or stats["backpressure_events_total"] < 1) and time.monotonic() < deadline:
             time.sleep(0.01)
             stats = tcp.stats()
-        assert stats == {
-            "workers": 2,
-            "active": 2,
-            "queued": 2,
-            "in_flight": 4,
-            "queue_capacity": 2,
-            "capacity": 4,
-        }
+        assert (stats["workers"], stats["active"], stats["queued"], stats["in_flight"], stats["queue_capacity"], stats["capacity"]) == (2, 2, 2, 4, 2, 4)
+        assert stats["backpressure_events_total"] >= 1
         tcp.release_requests.set()
         assert [client.recv(2) for client in clients] == [b"ok"] * 12
+        assert tcp.stats()["backpressure_wait_seconds_total"] > 0
     finally:
         tcp.release_requests.set()
         for client in clients:
@@ -1595,6 +1585,8 @@ def main() -> None:
         assert 'dns_alternative_dns_worker_queue_depth{transport="udp"} 0' in metrics
         assert f'dns_alternative_dns_worker_queue_capacity{{transport="udp"}} {dns_runtime.UDP_QUEUE_SIZE}' in metrics
         assert f'dns_alternative_dns_worker_queue_capacity{{transport="tcp"}} {dns_runtime.TCP_QUEUE_SIZE}' in metrics
+        assert 'dns_alternative_dns_worker_backpressure_events_total{transport="udp"} ' in metrics
+        assert 'dns_alternative_dns_worker_backpressure_wait_seconds_total{transport="tcp"} ' in metrics
         assert "dns_alternative_query_log_queue_depth 0" in metrics
         assert "dns_alternative_query_log_write_errors_total 0" in metrics
         assert "dns_alternative_cache_hits_total " in metrics
@@ -1690,6 +1682,7 @@ def main() -> None:
             "udp_bounded_worker_pool_and_saturation_backpressure": True,
             "tcp_bounded_worker_pool_and_connection_backpressure": True,
             "tcp_bounded_worker_pool_stops_idle_sessions_cleanly": True,
+            "dns_worker_backpressure_metrics": True,
             "management_api_optional_password_auth": True,
             "management_api_session_logout_and_secure_cookie": True,
             "management_api_origin_and_remote_host_controls": True,

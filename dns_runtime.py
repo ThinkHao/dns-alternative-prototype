@@ -114,6 +114,8 @@ class _BoundedRequestMixIn:
         self._stats_lock = threading.Lock()
         self._active_requests = 0
         self._in_flight_requests = 0
+        self._backpressure_events = 0
+        self._backpressure_wait_seconds = 0.0
         self._stopping = threading.Event()
         self._in_flight_sockets: set[socket.socket] = set()
         super().__init__(server_address, RequestHandlerClass)
@@ -124,10 +126,22 @@ class _BoundedRequestMixIn:
         super().shutdown()
 
     def process_request(self, request, client_address):
+        wait_started = time.monotonic()
+        waited = False
         while not self._request_slots.acquire(timeout=0.2):
+            if not waited:
+                with self._stats_lock:
+                    self._backpressure_events += 1
+                waited = True
             if self._stopping.is_set():
+                if waited:
+                    with self._stats_lock:
+                        self._backpressure_wait_seconds += time.monotonic() - wait_started
                 self.shutdown_request(request)
                 return
+        if waited:
+            with self._stats_lock:
+                self._backpressure_wait_seconds += time.monotonic() - wait_started
         request_socket = request if isinstance(request, socket.socket) else None
         with self._stats_lock:
             self._in_flight_requests += 1
@@ -176,6 +190,8 @@ class _BoundedRequestMixIn:
         with self._stats_lock:
             active = self._active_requests
             in_flight = self._in_flight_requests
+            backpressure_events = self._backpressure_events
+            backpressure_wait_seconds = self._backpressure_wait_seconds
         return {
             "workers": self.worker_count,
             "active": active,
@@ -183,6 +199,8 @@ class _BoundedRequestMixIn:
             "in_flight": in_flight,
             "queue_capacity": self.queue_size,
             "capacity": self.worker_count + self.queue_size,
+            "backpressure_events_total": backpressure_events,
+            "backpressure_wait_seconds_total": backpressure_wait_seconds,
         }
 
     def server_close(self):
