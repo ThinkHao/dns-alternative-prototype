@@ -90,6 +90,8 @@ docker compose --env-file .env -f compose.release.yml up -d
 
 默认管理页面只在部署主机访问：`http://127.0.0.1:8765`，API 端口也只映射到宿主机回环地址。需要远程管理时，设置至少 12 字符的 `DNS_ALT_ADMIN_PASSWORD` 和 `DNS_ALT_ALLOWED_HOSTS`，再由部署主机上的 HTTPS 反向代理转发到 `127.0.0.1:8765`；反向代理应保留浏览器的 Host 和 Origin。添加远程 Host 白名单时，应用会为会话 Cookie 设置 Secure 标志，并要求 HTTPS 来源。DoH 反向代理应把 `X-Forwarded-For` 覆盖为 `$remote_addr`；应用仅在同机 loopback 代理连接时接受此头，并将该客户端 IP 纳入递归 CIDR 检查。默认递归白名单拒绝公网客户端，需按业务网段精确配置；不要直接开放为全网递归。不要直接把未加密的 API 端口暴露到网络。DNS 监听 `0.0.0.0:53` 后，也应把 `DNS_ALT_RECURSION_ALLOW_CIDRS` 收窄为实际客户端网段，并在主机防火墙设置相同边界；公网权威区域数据不受递归白名单限制。若只是本机试用，可保留示例的 `127.0.0.1:15300`，并让两个可选认证变量保持空值。
 
+Podman host-network 部署可使用 `deploy/systemd/dns-alternative-admin-proxy.service` 和 Caddyfile 示例提供远程管理，主机需安装 Caddy 2.11.9 或更高版本。将应用 Quadlet 中 `DNS_ALT_API_HOST` 改为 `0.0.0.0`，并通过 root-only `EnvironmentFile=/etc/dns-alternative/admin-api.env` 注入随机管理员密码和 `DNS_ALT_ALLOWED_HOSTS`；Caddy 的环境文件分别设置管理 Host 和获准客户端 CIDR。只开放 HTTPS 代理端口给获准来源，保持 8765 未开放；Caddy 的 `tls internal` 适用于私网，浏览器客户端需信任 Caddy 本地 CA。公网域名可改为 Caddy 自动签发的有效证书。先验证防火墙和来源限制，再从客户端测试登录。
+
 首次使用请在“上游组”配置 DNS 服务器，并设为默认回退组；空配置没有默认上游时，未命中的递归查询会返回 `SERVFAIL`。权威区域需添加业务记录，并在域名注册商处配置 NS 委派和所需 glue；启用区域后，未命中客户端策略的区域查询由本机直接权威应答。客户端策略优先于权威区数据，可用于按来源网段覆盖解析结果。然后新增策略，预览并应用待发布策略。区域和固定 A 策略的变更会立即影响本机 DNS。
 
 健康状态：

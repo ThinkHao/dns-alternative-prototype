@@ -1,0 +1,12 @@
+{
+	auto_https disable_redirects
+}
+
+https://{$DNS_ALT_ADMIN_HOST} {
+	tls internal
+
+	@not_allowed not remote_ip {$DNS_ALT_ADMIN_CLIENT_CIDR}
+	respond @not_allowed 403
+
+	reverse_proxy 127.0.0.1:8765
+}
