@@ -626,7 +626,6 @@
       document.getElementById('queryLogNext').disabled = !window.apiConnected || queryLogPage >= logPages;
       const eventsMarkup = state.events.map(e => `<li>${esc(e.text)}<span class="event-time">${esc(e.time)}</span></li>`).join('');
       document.getElementById('auditEvents').innerHTML = eventsMarkup;
-      document.getElementById('pendingCount').textContent = state.pending.length;
       document.getElementById('rollbackButton').disabled = !window.apiConnected || !state.revisions.length;
       document.getElementById('rollbackButton').title = state.revisions.length ? `${state.revisions[0].kind} · ${state.revisions[0].created_at}` : '尚无可回滚快照';
     }
