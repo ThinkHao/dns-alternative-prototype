@@ -463,6 +463,8 @@
     let analyticsRequest = 0;
     let logSearchTimer = null;
     let queryLogRetentionLimit = 2000;
+    let serverStateRequestInFlight = false;
+    const API_REQUEST_TIMEOUT_MS = 5000;
     const QUERY_LOG_PAGE_SIZE = 100;
     const titles = { overview: '运行总览', policies: '解析策略', upstreams: '上游组', zones: '权威域名', nodes: '节点集群', logs: '查询日志', audit: '变更记录' };
     const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -481,8 +483,7 @@
     function filteredQueryLogs() {
       if (window.authRequired && !window.adminAuthenticated) return [];
       if (window.apiConnected) return queryLogRows;
-      const filter = (document.getElementById('logFilter')?.value || '').trim().toLowerCase();
-      return state.logs.filter(row => row.join(' ').toLowerCase().includes(filter));
+      return [];
     }
     function renderQueryAnalytics() {
       const analytics = state.analytics;
@@ -584,21 +585,21 @@
       document.getElementById('overviewDnsStatus').textContent = !window.apiConnected ? '未连接' : running ? '运行中' : '已停止';
       document.getElementById('overviewDnsStatus').className = `metric-value${running ? ' good' : ''}`;
       document.getElementById('overviewDnsEndpoint').textContent = runtime.endpoint || '—';
-      document.getElementById('overviewEnabledPolicies').textContent = enabledPolicies;
-      document.getElementById('overviewPolicyTotal').textContent = `共 ${state.policies.length} 条策略`;
-      document.getElementById('overviewUpstreamCount').textContent = upstreamList.length;
-      document.getElementById('overviewDefaultUpstream').textContent = defaultUpstream ? `默认：${defaultUpstream.name}` : '未设置默认上游';
+      document.getElementById('overviewEnabledPolicies').textContent = window.apiConnected ? enabledPolicies : '—';
+      document.getElementById('overviewPolicyTotal').textContent = window.apiConnected ? `共 ${state.policies.length} 条策略` : '连接 API 后显示';
+      document.getElementById('overviewUpstreamCount').textContent = window.apiConnected ? upstreamList.length : '—';
+      document.getElementById('overviewDefaultUpstream').textContent = window.apiConnected ? (defaultUpstream ? `默认：${defaultUpstream.name}` : '未设置默认上游') : '连接 API 后显示';
       document.getElementById('overviewListener').textContent = runtime.endpoint || '—';
       document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? 'API 未连接' : running ? '运行中' : '已停止';
       document.getElementById('overviewCacheEntries').textContent = window.apiConnected ? Number(runtime.cache_entries || 0).toLocaleString('zh-CN') : '—';
       document.getElementById('clearCacheButton').disabled = !window.apiConnected || !running;
       document.getElementById('overviewDnsTransports').textContent = window.apiConnected && runtime.transports?.length ? runtime.transports.map(value => value.toUpperCase()).join(' / ') : '—';
       document.getElementById('overviewQueryCount').textContent = window.apiConnected ? Number(runtime.query_count || 0).toLocaleString('zh-CN') : '—';
-      document.getElementById('overviewLogs').innerHTML = state.logs.length ? state.logs.slice(0, 5).map(row => `<tr><td>${esc(shortLogTime(row[0]))}</td><td class="name">${esc(row[2])}<span class="sub">${esc(row[1])}</span></td><td>${esc(row[3])}<span class="sub">${esc(row[4])} · ${esc(row[5])} · ${esc(row[7])}</span></td><td>${esc(row[6])}</td></tr>`).join('') : '<tr><td colspan="4" class="empty">暂无查询记录</td></tr>';
-      document.getElementById('overviewDataLabel').textContent = window.apiConnected ? '本机实时数据' : 'API 未连接';
-      document.getElementById('overviewDataNote').textContent = window.apiConnected ? 'QPS 根据本机 DNS 进程计数计算；请求列表来自本机查询日志。' : '当前无法读取 DNS 运行状态，下面的策略和日志仅用于界面预览。';
-      document.getElementById('overviewPolicies').innerHTML = state.policies.slice(0, 3).map(p => `<div class="policy-row"><div class="policy-title">${esc(p.name)}</div><div class="policy-match">${esc(p.domain)}<span class="sub">${esc(p.match)}</span></div><div class="policy-target">${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></div><span class="tag">${esc(p.status)}</span></div>`).join('');
-      document.getElementById('overviewEvents').innerHTML = state.events.slice(0, 3).map(e => `<li>${esc(e.text)}<span class="event-time">${esc(e.time)}</span></li>`).join('');
+      document.getElementById('overviewLogs').innerHTML = window.apiConnected && state.logs.length ? state.logs.slice(0, 5).map(row => `<tr><td>${esc(shortLogTime(row[0]))}</td><td class="name">${esc(row[2])}<span class="sub">${esc(row[1])}</span></td><td>${esc(row[3])}<span class="sub">${esc(row[4])} · ${esc(row[5])} · ${esc(row[7])}</span></td><td>${esc(row[6])}</td></tr>`).join('') : `<tr><td colspan="4" class="empty">${window.apiConnected ? '暂无查询记录' : '连接并登录 API 后显示真实查询记录'}</td></tr>`;
+      document.getElementById('overviewDataLabel').textContent = window.apiConnected ? '本机实时数据' : window.authRequired && !window.adminAuthenticated ? '需要管理员登录' : '实时数据不可用';
+      document.getElementById('overviewDataNote').textContent = window.apiConnected ? 'QPS 根据本机 DNS 进程计数计算；请求列表来自本机查询日志。' : window.authRequired && !window.adminAuthenticated ? '登录后读取 DNS 运行状态、策略和查询日志。' : '管理 API 尚未响应；当前不显示模拟运行数据。';
+      document.getElementById('overviewPolicies').innerHTML = window.apiConnected ? state.policies.slice(0, 3).map(p => `<div class="policy-row"><div class="policy-title">${esc(p.name)}</div><div class="policy-match">${esc(p.domain)}<span class="sub">${esc(p.match)}</span></div><div class="policy-target">${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></div><span class="tag">${esc(p.status)}</span></div>`).join('') : '<div class="empty">连接并登录 API 后显示真实策略</div>';
+      document.getElementById('overviewEvents').innerHTML = window.apiConnected ? state.events.slice(0, 3).map(e => `<li>${esc(e.text)}<span class="event-time">${esc(e.time)}</span></li>`).join('') : '<li class="empty">连接并登录 API 后显示真实变更</li>';
       const policyFilter = (document.getElementById('policyFilter')?.value || '').trim().toLowerCase();
       const filtered = state.policies.filter(p => Object.values(p).join(' ').toLowerCase().includes(policyFilter));
       document.getElementById('policyTotal').textContent = `· ${filtered.length} 条`;
@@ -798,6 +799,7 @@
     function syncAuthControl(session) {
       window.authRequired = Boolean(session.auth_required);
       window.adminAuthenticated = Boolean(session.authenticated);
+      window.authSessionKnown = true;
       const button = document.getElementById('authButton');
       button.style.display = window.authRequired ? '' : 'none';
       button.textContent = window.adminAuthenticated ? '退出登录' : '管理员登录';
@@ -808,6 +810,7 @@
       document.getElementById('adminPassword').focus();
     }
     async function handleAuthButton() {
+      if (!window.authSessionKnown) return loadServerState();
       if (!window.adminAuthenticated) return showAuthDialog();
       try {
         const response = await fetch('/api/logout', {method:'POST'});
@@ -829,9 +832,18 @@
         await loadServerState();
       } catch (exception) { error.textContent = exception.message; }
     }
+    async function fetchWithTimeout(url, options = {}) {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), API_REQUEST_TIMEOUT_MS);
+      try { return await fetch(url, {...options, signal:controller.signal}); }
+      finally { window.clearTimeout(timeout); }
+    }
     async function loadServerState() {
+      if (serverStateRequestInFlight) return;
+      serverStateRequestInFlight = true;
+      if (!window.apiConnected) document.getElementById('runtimeStatus').textContent = '正在连接本机 API';
       try {
-        const sessionResponse = await fetch('/api/session', {cache:'no-store'});
+        const sessionResponse = await fetchWithTimeout('/api/session', {cache:'no-store'});
         if (!sessionResponse.ok) throw new Error('本机 API 不可用');
         const session = await sessionResponse.json();
         syncAuthControl(session);
@@ -848,22 +860,27 @@
           return;
         }
         if (document.getElementById('authModal').open) document.getElementById('authModal').close();
-        const response = await fetch('/api/state', {cache:'no-store'});
+        const response = await fetchWithTimeout('/api/state', {cache:'no-store'});
         if (!response.ok) throw new Error('本机 API 不可用');
         applyServerState(await response.json());
         if (document.querySelector('[data-view="logs"]:not(.hidden)')) await loadQueryLogs();
         if (document.querySelector('[data-view="logs"]:not(.hidden)')) await loadQueryAnalytics();
-      } catch (_) {
+      } catch (error) {
         window.apiConnected = false;
+        if (!window.authSessionKnown) {
+          const button = document.getElementById('authButton');
+          button.style.display = '';
+          button.textContent = '重试 API';
+        }
         queryLogRows = [];
         queryLogTotal = 0;
         state.analytics = null;
         state.dns_runtime = null;
         state.recentQps = null;
         querySamples = [];
-        document.getElementById('runtimeStatus').textContent = '本机 API 未连接';
+        document.getElementById('runtimeStatus').textContent = error.name === 'AbortError' ? '本机 API 响应超时' : '本机 API 未连接';
         render();
-      }
+      } finally { serverStateRequestInFlight = false; }
     }
     async function clearUpstreamCache() {
       const button = document.getElementById('clearCacheButton');
