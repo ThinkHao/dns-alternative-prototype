@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import urllib.error
 import urllib.request
 import http.cookiejar
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1776,8 +1776,9 @@ def main() -> None:
         assert any(row[2] == "denied.example.test" and row[4] == "REFUSED" and row[7] == "策略拦截" for row in logs)
         assert any(row[2] == "malware.example.test" and row[7] == "威胁域名拦截" for row in logs)
         with server.connect() as db:
-            stamp = server.now_text()
-            old_stamp = (datetime.now().astimezone() - timedelta(hours=2)).isoformat(timespec="seconds")
+            stamp = datetime.now(timezone.utc)
+            old_stamp = (stamp - timedelta(hours=2)).isoformat(timespec="seconds")
+            stamp = stamp.isoformat(timespec="seconds")
             db.execute(
                 "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES(?,?,?,?,?,?,?,?)",
                 ("203.0.113.250", "old-window.example.test", "A", "日志窗口测试", "192.0.2.22", "NOERROR", 1.25, old_stamp),
