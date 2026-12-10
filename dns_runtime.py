@@ -50,6 +50,7 @@ DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
 DNS_QUERY_DURATION_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 DNS_QUERY_DURATION_TRANSPORTS = ("udp", "tcp", "dot", "doh")
+DNS_QUERY_LOG_BATCH_WINDOW_SECONDS = 0.02
 UDP_WORKER_COUNT = 32
 UDP_QUEUE_SIZE = 256
 TCP_WORKER_COUNT = 32
@@ -1306,7 +1307,7 @@ class DnsRuntime:
 
             batch = [value]
             control = None
-            deadline = time.monotonic() + 0.005
+            deadline = time.monotonic() + DNS_QUERY_LOG_BATCH_WINDOW_SECONDS
             while len(batch) < 64 and time.monotonic() < deadline:
                 try:
                     next_kind, next_value = self._log_queue.get(timeout=max(0.0, deadline - time.monotonic()))
