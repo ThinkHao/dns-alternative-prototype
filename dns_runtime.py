@@ -711,6 +711,10 @@ class DnsRuntime:
                 default_group = None
                 for row in db.execute("SELECT * FROM upstream_groups"):
                     group = {**dict(row), "servers": json.loads(row["servers_json"])}
+                    group["_cache_server_key"] = tuple(
+                        (server["address"], server["port"], server.get("bootstrap_address", ""))
+                        for server in group["servers"]
+                    )
                     groups[group["name"]] = group
                     if group["is_default"]:
                         default_group = group
@@ -1431,7 +1435,9 @@ class DnsRuntime:
         payload: int,
         ednsflags: int,
     ) -> tuple:
-        servers = tuple((server["address"], server["port"], server.get("bootstrap_address", "")) for server in group["servers"])
+        servers = group.get("_cache_server_key")
+        if servers is None:
+            servers = tuple((server["address"], server["port"], server.get("bootstrap_address", "")) for server in group["servers"])
         return (
             group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""),
             group.get("source_address", ""), bool(group.get("trust_dnssec_ad", False)), servers,
@@ -1522,7 +1528,7 @@ class DnsRuntime:
             if opt_type != dns.rdatatype.OPT or option_length != 0 or extended_rcode or edns or ednsflags:
                 return None
 
-        qname = ".".join(label.decode("ascii") for label in labels)
+        qname = b".".join(labels).decode("ascii")
         return query_id, flags, tuple(labels) + (b"",), qname, rdtype, rdclass, edns, payload, ednsflags
 
     @staticmethod

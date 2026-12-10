@@ -725,10 +725,13 @@ def _verify_upstream_source_parameters(runtime: DnsRuntime) -> None:
     simple_fields = DnsRuntime._simple_query_fields(cache_query.to_wire())
     assert simple_fields is not None
     assert simple_fields[2] == cache_query.question[0].name.labels
+    assert simple_fields[3] == "MiXeD.cache.example.test"
     assert DnsRuntime._cache_key_from_fields(
         cache_group, 0, simple_fields[1], simple_fields[2], simple_fields[4], simple_fields[5],
         simple_fields[6], simple_fields[7], simple_fields[8],
     ) == cache_key
+    cached_server_group = {**cache_group, "_cache_server_key": (("127.0.0.1", 53, ""),)}
+    assert DnsRuntime._cache_key(cached_server_group, cache_query) == cache_key
     same_query_new_id = dns.message.make_query("MiXeD.cache.example.test", "A")
     same_query_new_id.id = (cache_query.id + 1) % 65536
     assert DnsRuntime._cache_key(cache_group, same_query_new_id) == cache_key
@@ -1249,6 +1252,10 @@ def main() -> None:
         cache_stats = runtime.info()
         assert cache_stats["cache_hits"] >= 1 and cache_stats["cache_misses"] >= 1 and cache_stats["cache_entries"] >= 1
         default_group = runtime._get_group()
+        assert default_group["_cache_server_key"] == tuple(
+            (item["address"], item["port"], item.get("bootstrap_address", ""))
+            for item in default_group["servers"]
+        )
         cache_key = runtime._cache_key(default_group, cache_query)
         with runtime._lock:
             wire, ttl_offsets, stored_at, _expires_at, response_has_no_edns = runtime._response_cache[cache_key]
@@ -2157,6 +2164,7 @@ def main() -> None:
             "upstream_cache_ttl_decrements": True,
             "upstream_cache_expiration_and_query_id_isolation": True,
             "upstream_cache_key_semantics_and_dnssec_isolation": True,
+            "upstream_cache_server_identity_precomputed": True,
             "upstream_nxdomain_negative_cache_uses_soa_ttl": True,
             "upstream_nodata_negative_cache_uses_soa_ttl": True,
             "upstream_negative_without_soa_is_not_cached": True,
