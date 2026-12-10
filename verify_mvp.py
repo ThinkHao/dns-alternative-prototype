@@ -2060,6 +2060,7 @@ def main() -> None:
         assert any(row[2] == "balance-v6.example.test" and row[7] == "AAAA 轮询" for row in logs)
         assert any(row[2] == "denied.example.test" and row[4] == "REFUSED" and row[7] == "策略拦截" for row in logs)
         assert any(row[2] == "malware.example.test" and row[7] == "威胁域名拦截" for row in logs)
+        assert runtime.flush_logs()
         with server.connect() as db:
             stamp = datetime.now(timezone.utc)
             old_stamp = (stamp - timedelta(hours=2)).isoformat(timespec="seconds")
