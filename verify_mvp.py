@@ -968,6 +968,19 @@ def main() -> None:
         assert status == 200 and initial_live["dns_runtime"]["running"] and initial_live["logs"] == []
         assert set(initial_live) == {"logs", "upstream_stats", "version", "dns_runtime"}
         assert len(initial_live["logs"]) <= 5
+        original_flush_logs = runtime.flush_logs
+
+        def unexpected_live_read_flush(*_args, **_kwargs):
+            raise AssertionError("Live and paginated log reads must not wait for the asynchronous log writer.")
+
+        runtime.flush_logs = unexpected_live_read_flush
+        try:
+            status, _ = _api(base, "/api/live-state")
+            assert status == 200
+            status, _ = _api(base, "/api/logs?page=1")
+            assert status == 200
+        finally:
+            runtime.flush_logs = original_flush_logs
         config_before_upstream = runtime._query_config()
 
         status, _ = _api(base, "/api/upstreams", {"name": "lab-upstream", "servers": [{"address": "127.0.0.1", "port": mock_port}], "source_address": "127.0.0.1", "is_default": True})
@@ -2141,6 +2154,7 @@ def main() -> None:
             "query_analytics_windows_top_domains_clients_and_response_codes": True,
             "parallel_dns_queries_write_logs_without_lock_errors": True,
             "asynchronous_query_logs_flush_before_state_read": True,
+            "live_dashboard_and_paginated_logs_do_not_wait_for_log_writer": True,
             "query_log_batch_deadline_race_uses_nonnegative_timeout": True,
             "upstream_server_failures_use_cooldown_and_recover": True,
             "upstream_servers_prioritize_recent_latency": True,

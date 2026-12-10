@@ -732,8 +732,6 @@ def read_state() -> dict:
 
 
 def read_live_state() -> dict:
-    if RUNTIME:
-        RUNTIME.flush_logs()
     with connect() as db:
         logs = [
             [row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]]
@@ -1806,8 +1804,6 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(400, {"error": "日志页码必须为正整数。"})
             if len(query) > 200:
                 return self.send_json(400, {"error": "日志检索词最多 200 个字符。"})
-            if RUNTIME:
-                RUNTIME.flush_logs()
             where = ""
             values: list[object] = []
             if query:
