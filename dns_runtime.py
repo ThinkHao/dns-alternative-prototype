@@ -118,8 +118,15 @@ def parse_proxy_v2_header(payload: bytes, expected_protocol: int, trusted_peer_i
     return source_ip, payload[16 + header_length:]
 
 
+_NOW_TEXT_LOCAL = threading.local()
+
+
 def now_text() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    current_second = int(time.time())
+    if getattr(_NOW_TEXT_LOCAL, "second", None) != current_second:
+        _NOW_TEXT_LOCAL.second = current_second
+        _NOW_TEXT_LOCAL.value = datetime.fromtimestamp(current_second, timezone.utc).astimezone().isoformat(timespec="seconds")
+    return _NOW_TEXT_LOCAL.value
 
 
 class _AddressFamilyMixin:

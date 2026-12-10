@@ -423,6 +423,24 @@ def _verify_query_log_retention() -> None:
         assert count == 5 and runtime._query_log_write_errors == 0
 
 
+def _verify_runtime_log_timestamp_second_cache() -> None:
+    original_time = dns_runtime.time.time
+    fixed_second = 1_700_000_000
+    try:
+        dns_runtime.time.time = lambda: fixed_second
+        first = dns_runtime.now_text()
+        dns_runtime.time.time = lambda: fixed_second + 0.8
+        same_second = dns_runtime.now_text()
+        dns_runtime.time.time = lambda: fixed_second + 1.1
+        next_second = dns_runtime.now_text()
+    finally:
+        dns_runtime.time.time = original_time
+    expected = datetime.fromtimestamp(fixed_second, timezone.utc).astimezone().isoformat(timespec="seconds")
+    parsed = datetime.fromisoformat(first)
+    assert first == expected and same_second == first and next_second != first
+    assert parsed.tzinfo is not None and parsed.microsecond == 0
+
+
 def _verify_proxy_protocol_v2() -> None:
     for protocol in (0x1, 0x2):
         header = _proxy_v2_header("198.51.100.42", "127.0.0.1", protocol)
@@ -842,6 +860,7 @@ def _verify_policy_matching_skips_clock_without_temporal_rules() -> None:
 
 
 def main() -> None:
+    _verify_runtime_log_timestamp_second_cache()
     _verify_log_batch_deadline_race()
     _verify_query_log_batch_size()
     _verify_policy_matching_skips_clock_without_temporal_rules()
@@ -2269,6 +2288,7 @@ def main() -> None:
             "query_log_streamed_csv_export_and_formula_safety": True,
             "query_analytics_windows_top_domains_clients_and_response_codes": True,
             "parallel_dns_queries_write_logs_without_lock_errors": True,
+            "runtime_log_timestamp_second_cache_preserves_local_iso_time": True,
             "asynchronous_query_logs_flush_before_state_read": True,
             "live_dashboard_and_paginated_logs_do_not_wait_for_log_writer": True,
             "query_log_batch_deadline_race_uses_nonnegative_timeout": True,
