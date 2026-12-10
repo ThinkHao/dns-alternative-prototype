@@ -50,6 +50,7 @@ DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
 UPSTREAM_FAILURE_COOLDOWN_BASE_SECONDS = 15.0
 UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS = 120.0
+UPSTREAM_SERVER_STATS_MAX_ENTRIES = 2048
 DNS_QUERY_DURATION_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 DNS_QUERY_DURATION_TRANSPORTS = ("udp", "tcp", "dot", "doh")
 DNS_QUERY_LOG_BATCH_WINDOW_SECONDS = 0.02
@@ -425,6 +426,7 @@ class DnsRuntime:
         self._cache_misses = 0
         self._server_offsets: dict[str, int] = {}
         self._upstream_server_failures: dict[tuple, tuple[int, float]] = {}
+        self._upstream_server_stats: OrderedDict[tuple, dict] = OrderedDict()
         self._policy_offsets: dict[int, int] = {}
         self._query_config_lock = threading.Lock()
         self._query_config_snapshot: tuple[float, dict | None] = (0.0, None)
@@ -1172,20 +1174,84 @@ class DnsRuntime:
             group.get("source_address", ""),
         )
 
-    def _record_upstream_result(self, group: dict, server: dict, *, success: bool) -> None:
+    def _record_upstream_result(
+        self,
+        group: dict,
+        server: dict,
+        *,
+        success: bool,
+        latency_ms: float | None = None,
+        rcode: int | None = None,
+        error: str | None = None,
+    ) -> None:
         key = self._upstream_server_key(group, server)
         now = time.monotonic()
         with self._lock:
+            if latency_ms is not None or rcode is not None or error:
+                stats = self._upstream_server_stats.get(key)
+                if stats is None:
+                    stats = {
+                        "attempts": 0,
+                        "responses": 0,
+                        "transport_errors": 0,
+                        "servfails": 0,
+                        "last_rcode": "",
+                        "last_error": "",
+                        "last_latency_ms": None,
+                        "average_latency_ms": None,
+                    }
+                    self._upstream_server_stats[key] = stats
+                else:
+                    self._upstream_server_stats.move_to_end(key)
+                stats["attempts"] += 1
+                stats["responses"] += int(rcode is not None)
+                stats["transport_errors"] += int(not success)
+                stats["servfails"] += int(rcode == dns.rcode.SERVFAIL)
+                stats["last_rcode"] = dns.rcode.to_text(rcode) if rcode is not None else ""
+                stats["last_error"] = str(error or "")[:64]
+                if latency_ms is not None:
+                    latency_ms = max(0.0, float(latency_ms))
+                    count = stats["attempts"]
+                    previous_average = stats["average_latency_ms"] or 0.0
+                    stats["average_latency_ms"] = round(previous_average + (latency_ms - previous_average) / count, 2)
+                    stats["last_latency_ms"] = round(latency_ms, 2)
+                if len(self._upstream_server_stats) > UPSTREAM_SERVER_STATS_MAX_ENTRIES:
+                    self._upstream_server_stats.popitem(last=False)
             if success:
                 self._upstream_server_failures.pop(key, None)
-                return
-            previous = self._upstream_server_failures.get(key)
-            failures = previous[0] + 1 if previous and previous[1] > now else 1
-            cooldown = min(
-                UPSTREAM_FAILURE_COOLDOWN_BASE_SECONDS * (2 ** min(failures - 1, 3)),
-                UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS,
-            )
-            self._upstream_server_failures[key] = (failures, now + cooldown)
+            else:
+                previous = self._upstream_server_failures.get(key)
+                failures = previous[0] + 1 if previous and previous[1] > now else 1
+                cooldown = min(
+                    UPSTREAM_FAILURE_COOLDOWN_BASE_SECONDS * (2 ** min(failures - 1, 3)),
+                    UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS,
+                )
+                self._upstream_server_failures[key] = (failures, now + cooldown)
+
+    def upstream_stats(self, groups: list[dict] | None = None) -> list[dict]:
+        if groups is None:
+            groups = list(self._query_config()["groups"].values())
+        with self._lock:
+            stats_by_server = {key: dict(value) for key, value in self._upstream_server_stats.items()}
+        result = []
+        for group in groups:
+            for server in group["servers"]:
+                stats = stats_by_server.get(self._upstream_server_key(group, server), {})
+                result.append({
+                    "group_name": group["name"],
+                    "transport": group.get("transport", "udp"),
+                    "address": server["address"],
+                    "port": server.get("port"),
+                    "attempts": stats.get("attempts", 0),
+                    "responses": stats.get("responses", 0),
+                    "transport_errors": stats.get("transport_errors", 0),
+                    "servfails": stats.get("servfails", 0),
+                    "last_rcode": stats.get("last_rcode", ""),
+                    "last_error": stats.get("last_error", ""),
+                    "last_latency_ms": stats.get("last_latency_ms"),
+                    "average_latency_ms": stats.get("average_latency_ms"),
+                })
+        return result
 
     def _query_upstream(self, query: dns.message.Message, group: dict, server: dict) -> dns.message.Message:
         source_address = group.get("source_address") or None
@@ -1224,12 +1290,25 @@ class DnsRuntime:
     def _query_upstream_group(self, query: dns.message.Message, group: dict) -> dns.message.Message | None:
         last_servfail = None
         for server in self._ordered_servers(group):
+            started = time.monotonic()
             try:
                 response = self._query_upstream(query, group, server)
-            except UPSTREAM_QUERY_ERRORS:
-                self._record_upstream_result(group, server, success=False)
+            except UPSTREAM_QUERY_ERRORS as exc:
+                self._record_upstream_result(
+                    group,
+                    server,
+                    success=False,
+                    latency_ms=(time.monotonic() - started) * 1000,
+                    error=type(exc).__name__,
+                )
                 continue
-            self._record_upstream_result(group, server, success=True)
+            self._record_upstream_result(
+                group,
+                server,
+                success=True,
+                latency_ms=(time.monotonic() - started) * 1000,
+                rcode=response.rcode(),
+            )
             if response.rcode() == dns.rcode.SERVFAIL:
                 last_servfail = response
                 continue

@@ -208,6 +208,27 @@ def _verify_upstream_servfail_fallback(runtime: DnsRuntime) -> None:
         runtime._query_upstream = original_query_upstream
 
 
+def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
+    server = {"address": "198.51.100.30", "port": 53}
+    group = {"name": "upstream-stats-verify", "transport": "udp", "servers": [server]}
+    key = runtime._upstream_server_key(group, server)
+    with runtime._lock:
+        runtime._upstream_server_stats.pop(key, None)
+        runtime._upstream_server_failures.pop(key, None)
+
+    runtime._record_upstream_result(group, server, success=True, latency_ms=10, rcode=dns.rcode.NOERROR)
+    runtime._record_upstream_result(group, server, success=True, latency_ms=30, rcode=dns.rcode.SERVFAIL)
+    runtime._record_upstream_result(group, server, success=False, latency_ms=50, error="Timeout")
+    stats = runtime.upstream_stats([group])[0]
+    assert stats["attempts"] == 3 and stats["responses"] == 2
+    assert stats["transport_errors"] == 1 and stats["servfails"] == 1
+    assert stats["last_rcode"] == "" and stats["last_error"] == "Timeout"
+    assert stats["last_latency_ms"] == 50 and stats["average_latency_ms"] == 30
+    with runtime._lock:
+        runtime._upstream_server_stats.pop(key, None)
+        runtime._upstream_server_failures.pop(key, None)
+
+
 def _verify_udp_worker_pool() -> None:
     udp = dns_runtime._UDPServer(("127.0.0.1", 0), _BlockingUDPHandler, worker_count=2, queue_size=2)
     udp.release_requests = threading.Event()
@@ -691,6 +712,7 @@ def main() -> None:
     assert "未实现节点注册、心跳监控、配置分发或集群状态同步" in console_html
     assert 'id="uSourceAddress"' in console_html and "source_address:String(form.get('source_address')" in console_html
     assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
+    assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
     assert "recursor-01" not in console_html and "nodeTable" not in console_html
     try:
         DnsRuntime(server.DB_PATH, port=0, recursion_allow_cidrs=("not-a-cidr",))
@@ -781,6 +803,7 @@ def main() -> None:
     _verify_upstream_source_parameters(runtime)
     _verify_upstream_server_cooldown(runtime)
     _verify_upstream_servfail_fallback(runtime)
+    _verify_upstream_runtime_stats(runtime)
     assert runtime.info()["transports"] == ["udp", "tcp"]
     transfer_keyring_lookups: list[bool] = []
     original_transfer_keyring = runtime._transfer_tsig_keyring
@@ -823,6 +846,7 @@ def main() -> None:
         _verify_management_auth(base)
         status, initial = _api(base, "/api/state")
         assert status == 200 and initial["policies"] == [] and initial["upstreams"] == []
+        assert initial["upstream_stats"] == []
         config_before_upstream = runtime._query_config()
 
         status, _ = _api(base, "/api/upstreams", {"name": "lab-upstream", "servers": [{"address": "127.0.0.1", "port": mock_port}], "source_address": "127.0.0.1", "is_default": True})
@@ -839,6 +863,15 @@ def main() -> None:
         assert _api(base, "/api/upstreams/test", ["invalid"])[0] == 400
         status, upstream_state = _api(base, "/api/state")
         assert status == 200 and "probe-only" not in {group["name"] for group in upstream_state["upstreams"]}
+        lab_server_stats = next(item for item in upstream_state["upstream_stats"] if item["group_name"] == "lab-upstream")
+        assert lab_server_stats["attempts"] == 0  # Manual connectivity probes do not count as forwarded DNS traffic.
+        stats_query = dns.message.make_query("upstream-stats-live.example.test", "A")
+        stats_answer = dns.query.udp(stats_query, "127.0.0.1", port=runtime.port, timeout=2)
+        assert stats_answer.answer[0][0].address == "203.0.113.8"
+        status, forwarded_stats_state = _api(base, "/api/state")
+        forwarded_stats = next(item for item in forwarded_stats_state["upstream_stats"] if item["group_name"] == "lab-upstream")
+        assert status == 200 and forwarded_stats["attempts"] == 1 and forwarded_stats["responses"] == 1
+        assert forwarded_stats["last_rcode"] == "NOERROR" and forwarded_stats["last_latency_ms"] is not None
         status, _ = _api(base, "/api/upstreams", {"name": "ipv6-upstream", "servers": [f"[::1]:{mock_ipv6_port}"]})
         assert status == 201
         status, tls_group_result = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test", "source_address": "127.0.0.2", "egress_line": "中国联通", "trust_dnssec_ad": True})
@@ -1968,6 +2001,7 @@ def main() -> None:
             "query_log_batch_deadline_race_uses_nonnegative_timeout": True,
             "upstream_server_failures_use_cooldown_and_recover": True,
             "upstream_servfail_tries_alternate_servers": True,
+            "upstream_observability_tracks_real_forwarding_and_is_bounded": True,
             "pending_apply_and_rollback": True,
             "config_backup_restore": True,
             "fresh_database_has_no_demo_policy": True,

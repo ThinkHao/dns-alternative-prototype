@@ -93,6 +93,7 @@
     .status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #21a16b; }
     .status.warn::before { background: #db992a; }
     .status.off::before { background: #c8ced7; }
+    .upstream-observation { min-width: 190px; line-height: 1.5; }
     .bottom-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(275px, .8fr); gap: 18px; }
     .policy-list { padding: 2px 17px 8px; }
     .policy-row { display: grid; grid-template-columns: minmax(130px, 1.1fr) minmax(110px, .9fr) minmax(80px, .6fr) auto; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid #f0f2f5; }
@@ -236,7 +237,7 @@
 
       <section class="page hidden" data-view="upstreams">
         <div class="page-head"><div><h1>上游组</h1><p class="lead">配置 DNS 转发目标，并选择未命中策略时的默认组</p></div><div class="head-right"><button class="btn btn-primary" onclick="openUpstreamModal()">＋ 新建上游组</button></div></div>
-        <div class="section"><div class="section-head"><h2>DNS 上游清单 <span class="section-meta" id="upstreamTotal"></span></h2><span class="section-meta">最多 8 个服务器或端点 / 组</span></div><div class="section-body table-wrap content-table"><table><thead><tr><th>组名</th><th>服务器地址与传输</th><th>默认回退</th><th></th></tr></thead><tbody id="upstreamTable"></tbody></table></div></div>
+        <div class="section"><div class="section-head"><h2>DNS 上游清单 <span class="section-meta" id="upstreamTotal"></span></h2><span class="section-meta">实际转发统计自进程启动以来累计；缓存命中不计入</span></div><div class="section-body table-wrap content-table"><table><thead><tr><th>组名</th><th>服务器地址与传输</th><th>真实转发状态</th><th>默认回退</th><th></th></tr></thead><tbody id="upstreamTable"></tbody></table></div></div>
         <div class="demo-strip"><strong>当前运行时</strong><span id="dnsEndpointNote">只监听本机回环地址；没有预置公共上游，避免未经配置的外发查询。</span></div>
       </section>
 
@@ -445,6 +446,7 @@
         { name: '访客网络备用解析', match: '172.18.0.0/16', network: '172.18.0.0/16', domain: '*.external', line: '中国移动', action_type:'forward', target: 'guest-upstream', priority: 100, ttl: '180s', status: '待复核' }
       ],
       upstreams: [],
+      upstream_stats: [],
       zones: [],
       logs: [
         ['11:03:18.442','10.20.5.18','learn.example.edu.cn','A','NOERROR','中国联通','1.8 ms'],
@@ -496,6 +498,29 @@
       }
       return policy.action_type === 'answer_aaaa' ? `AAAA ${policy.target}` : `A ${policy.target}`;
     };
+    function renderUpstreamObservation(group, server) {
+      if (!window.apiConnected) return '<span class="section-meta">连接并登录 API 后显示</span>';
+      const stats = (state.upstream_stats || []).find(item => item.group_name === group.name && item.transport === group.transport && item.address === server.address && Number(item.port || 0) === Number(server.port || 0));
+      if (!stats || !Number(stats.attempts)) return '<span class="status off">暂无真实转发</span><span class="sub">等待该节点处理未命中缓存的查询</span>';
+      const rcode = String(stats.last_rcode || '');
+      const transportError = String(stats.last_error || '');
+      const warning = Boolean(transportError || (rcode && !['NOERROR', 'NXDOMAIN'].includes(rcode)));
+      const label = transportError ? `传输失败 · ${transportError}` : rcode ? `最近响应 · ${rcode}` : '已有转发请求';
+      const formatLatency = value => value === null || value === undefined ? '—' : `${Number(value).toFixed(1)} ms`;
+      return `<div class="upstream-observation"><span class="status ${warning ? 'warn' : ''}">${esc(label)}</span><span class="sub">最近 ${formatLatency(stats.last_latency_ms)} · 平均 ${formatLatency(stats.average_latency_ms)}</span><span class="sub">尝试 ${Number(stats.attempts).toLocaleString('zh-CN')} · 传输错误 ${Number(stats.transport_errors).toLocaleString('zh-CN')} · SERVFAIL ${Number(stats.servfails).toLocaleString('zh-CN')}</span></div>`;
+    }
+    function renderUpstreamRow(group) {
+      const addresses = group.servers.map(server => group.transport === 'doh'
+        ? `${esc(server.address)}${server.bootstrap_address ? `<div class="sub">引导 IP：${esc(server.bootstrap_address)}</div>` : ''}`
+        : `${server.address.includes(':') ? `[${esc(server.address)}]` : esc(server.address)}:${esc(server.port)}`
+      ).join('<span class="sub">、</span>');
+      const transport = group.transport === 'tls'
+        ? `DNS-over-TLS${group.tls_server_name ? ` · ${esc(group.tls_server_name)}` : ''}`
+        : group.transport === 'doh' ? 'DNS-over-HTTPS · 校验 HTTPS 证书' : '标准 DNS · UDP/TCP 回退';
+      const extra = `${group.egress_line ? `<div class="sub">出口线路标签：${esc(group.egress_line)}</div>` : ''}${group.source_address ? `<div class="sub">源 IP：${esc(group.source_address)}</div>` : ''}${group.trust_dnssec_ad ? '<div class="sub">信任加密上游 DNSSEC AD 状态</div>' : ''}`;
+      const observations = group.servers.map(server => renderUpstreamObservation(group, server)).join('');
+      return `<tr><td class="name">${esc(group.name)}</td><td>${addresses}<div class="sub">${transport}</div>${extra}</td><td>${observations}</td><td>${group.is_default ? '<span class="status">默认</span>' : '<span class="section-meta">—</span>'}</td><td><button class="row-action" onclick="editUpstream('${esc(group.name)}')">编辑</button> <button class="row-action" onclick="deleteUpstream('${esc(group.name)}')">删除</button></td></tr>`;
+    }
     function filteredQueryLogs() {
       if (window.authRequired && !window.adminAuthenticated) return [];
       if (window.apiConnected) return queryLogRows;
@@ -621,7 +646,7 @@
       document.getElementById('policyTotal').textContent = `· ${filtered.length} 条`;
       document.getElementById('policyTable').innerHTML = filtered.length ? filtered.map(p => { const schedule = p.schedule ? `${p.schedule.weekdays.map(day => `周${['','一','二','三','四','五','六','日'][day]}`).join('、')} ${p.schedule.start}-${p.schedule.end}` : '全天'; const status = p.expired ? '已过期' : p.status; const canToggle = !p.expired || p.status === '启用'; return `<tr><td class="name">${esc(p.name)}</td><td>${esc(p.domain)}<span class="sub">${esc(p.match)}</span><span class="sub">${esc(p.expires_on ? `有效至 ${p.expires_on}` : '长期有效')}</span></td><td>${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></td><td>${esc(schedule)}</td><td>${esc(p.priority ?? 100)}</td><td>${esc(p.ttl)}</td><td><span class="status ${status === '启用' ? '' : 'warn'}">${esc(status)}</span></td><td>${window.apiConnected && p.id ? `<button class="row-action" onclick="openPolicyModal(${p.id})">编辑</button> ${canToggle ? `<button class="row-action" onclick="policyAction(${p.id}, '${p.status === '启用' ? 'disable' : 'enable'}')">${p.status === '启用' ? '停用' : '启用'}</button>` : '<span class="section-meta">编辑到期日后可启用</span>'} <button class="row-action" onclick="policyAction(${p.id}, 'delete')">删除</button>` : '<span class="section-meta">静态样例</span>'}</td></tr>`; }).join('') : '<tr><td colspan="8" class="empty">没有匹配的策略</td></tr>';
       document.getElementById('upstreamTotal').textContent = `· ${upstreamList.length} 组`;
-      document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(group => `<tr><td class="name">${esc(group.name)}</td><td>${group.servers.map(server => group.transport === 'doh' ? `${esc(server.address)}${server.bootstrap_address ? `<div class="sub">引导 IP：${esc(server.bootstrap_address)}</div>` : ''}` : `${server.address.includes(':') ? `[${esc(server.address)}]` : esc(server.address)}:${esc(server.port)}`).join('<span class="sub">、</span>')}<div class="sub">${group.transport === 'tls' ? `DNS-over-TLS${group.tls_server_name ? ` · ${esc(group.tls_server_name)}` : ''}` : group.transport === 'doh' ? 'DNS-over-HTTPS · 校验 HTTPS 证书' : '标准 DNS · UDP/TCP 回退'}</div>${group.egress_line ? `<div class="sub">出口线路标签：${esc(group.egress_line)}</div>` : ''}${group.source_address ? `<div class="sub">源 IP：${esc(group.source_address)}</div>` : ''}${group.trust_dnssec_ad ? '<div class="sub">信任加密上游 DNSSEC AD 状态</div>' : ''}</td><td>${group.is_default ? '<span class="status">默认</span>' : '<span class="section-meta">—</span>'}</td><td><button class="row-action" onclick="editUpstream('${esc(group.name)}')">编辑</button> <button class="row-action" onclick="deleteUpstream('${esc(group.name)}')">删除</button></td></tr>`).join('') : '<tr><td colspan="4" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
+      document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(renderUpstreamRow).join('') : '<tr><td colspan="5" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
       document.getElementById('upstreamOptions').innerHTML = upstreamList.map(group => `<option value="${esc(group.name)}"></option>`).join('');
       const zones = state.zones || [];
       const expandedZones = new Set([...document.querySelectorAll('#zoneTable details[open]')].map(details => details.dataset.zone));
@@ -787,6 +812,7 @@
     function applyServerState(serverState) {
       state.policies = serverState.policies;
       state.upstreams = serverState.upstreams || [];
+      state.upstream_stats = serverState.upstream_stats || [];
       state.zones = serverState.zones || [];
       state.blocklists = serverState.blocklists || [];
       state.logs = serverState.logs || [];
@@ -829,6 +855,7 @@
       state.events = [];
       state.policies = [];
       state.upstreams = [];
+      state.upstream_stats = [];
       state.zones = [];
       state.logs = [];
       queryLogRows = [];

@@ -727,7 +727,8 @@ def read_state() -> dict:
             for row in db.execute("SELECT * FROM query_logs ORDER BY id DESC LIMIT 200")
         ]
     dns_runtime = RUNTIME.info() if RUNTIME else {"running": False, "host": DNS_HOST, "port": DNS_PORT, "endpoint": dns_endpoint(), "transports": [], "query_count": 0}
-    return {"policies": policies, "upstreams": upstreams, "zones": zones, "blocklists": blocklists, "logs": logs, "events": events, "revision": revision, "revisions": revisions, "version": VERSION, "mode": "local-mvp", "dns_runtime": dns_runtime}
+    upstream_stats = RUNTIME.upstream_stats(upstreams) if RUNTIME else []
+    return {"policies": policies, "upstreams": upstreams, "upstream_stats": upstream_stats, "zones": zones, "blocklists": blocklists, "logs": logs, "events": events, "revision": revision, "revisions": revisions, "version": VERSION, "mode": "local-mvp", "dns_runtime": dns_runtime}
 
 
 def query_analytics(hours: int) -> dict:
