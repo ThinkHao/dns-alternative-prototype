@@ -428,6 +428,7 @@ class DnsRuntime:
         self._blocklist_cache_lock = threading.Lock()
         self._blocklist_cache_snapshot: tuple[float, list[dict]] = (0.0, [])
         self._query_count = 0
+        self._query_count_lock = threading.Lock()
         self._query_duration_lock = threading.Lock()
         self._query_duration_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_QUERY_DURATION_TRANSPORTS}
         self._query_duration_sums = {transport: 0.0 for transport in DNS_QUERY_DURATION_TRANSPORTS}
@@ -488,7 +489,7 @@ class DnsRuntime:
             "endpoint": f"{display_host}:{self.port}",
             "proxy_protocol": self.proxy_protocol,
             "transports": ["udp", "tcp"] + (["dot"] if self.dot_server else []),
-            "query_count": self._query_count,
+            "query_count": self._query_count_snapshot(),
         }
         result.update({f"udp_{key}": value for key, value in self.udp_server.stats().items()})
         result.update({f"tcp_{key}": value for key, value in self.tcp_server.stats().items()})
@@ -589,6 +590,10 @@ class DnsRuntime:
 
     def query_duration_stats(self) -> dict[str, dict]:
         return self._duration_stats(self._query_duration_bins, self._query_duration_sums)
+
+    def _query_count_snapshot(self) -> int:
+        with self._query_count_lock:
+            return self._query_count
 
     def worker_dispatch_wait_stats(self) -> dict[str, dict]:
         return self._duration_stats(self._worker_dispatch_wait_bins, self._worker_dispatch_wait_sums)
@@ -1319,13 +1324,11 @@ class DnsRuntime:
 
     def _log(self, client_ip: str, qname: str, qtype: str, action: str, target: str, rcode: str, elapsed_ms: float) -> None:
         values = (client_ip, qname, qtype, action, target, rcode, round(elapsed_ms, 2), now_text())
-        with self._log_lock:
-            accepting = self._log_accepting
-            if accepting:
-                self._log_queue.put(("log", values))
-        if not accepting:
+        if self._log_accepting:
+            self._log_queue.put(("log", values))
+        else:
             self._write_log_batch([values])
-        with self._lock:
+        with self._query_count_lock:
             self._query_count += 1
 
     def flush_logs(self, timeout: float = 5.0) -> bool:
