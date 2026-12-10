@@ -726,6 +726,7 @@ def _verify_upstream_source_parameters(runtime: DnsRuntime) -> None:
     assert simple_fields is not None
     assert simple_fields[2] == cache_query.question[0].name.labels
     assert simple_fields[3] == "MiXeD.cache.example.test"
+    assert DnsRuntime._simple_query_message(simple_fields).to_wire() == cache_query.to_wire()
     assert DnsRuntime._cache_key_from_fields(
         cache_group, 0, simple_fields[1], simple_fields[2], simple_fields[4], simple_fields[5],
         simple_fields[6], simple_fields[7], simple_fields[8],
@@ -756,6 +757,7 @@ def _verify_upstream_source_parameters(runtime: DnsRuntime) -> None:
         cache_group, 0, plain_edns_fields[1], plain_edns_fields[2], plain_edns_fields[4], plain_edns_fields[5],
         plain_edns_fields[6], plain_edns_fields[7], plain_edns_fields[8],
     ) == DnsRuntime._cache_key(cache_group, plain_edns_query)
+    assert DnsRuntime._simple_query_message(plain_edns_fields).to_wire() == plain_edns_query.to_wire()
     dnssec_edns_query = dns.message.make_query("MiXeD.cache.example.test", "A")
     dnssec_edns_query.use_edns(edns=0, ednsflags=dns.flags.DO)
     assert DnsRuntime._simple_query_fields(dnssec_edns_query.to_wire()) is None

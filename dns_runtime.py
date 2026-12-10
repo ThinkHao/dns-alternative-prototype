@@ -1537,6 +1537,16 @@ class DnsRuntime:
         return query_id, flags, tuple(labels) + (b"",), qname, rdtype, rdclass, edns, payload, ednsflags
 
     @staticmethod
+    def _simple_query_message(fields: tuple) -> dns.message.Message:
+        query_id, flags, name_labels, _qname, rdtype, rdclass, edns, payload, ednsflags = fields
+        query = dns.message.Message(id=query_id)
+        query.question.append(dns.rrset.RRset(dns.name.Name(name_labels), rdclass, rdtype))
+        if edns >= 0:
+            query.use_edns(edns=edns, payload=payload, ednsflags=ednsflags)
+        query.flags = flags
+        return query
+
+    @staticmethod
     def _echo_dnssec_ok(query: dns.message.Message, response: dns.message.Message) -> None:
         if query.edns >= 0 and query.ednsflags & dns.flags.DO:
             if response.edns < 0:
@@ -1680,8 +1690,11 @@ class DnsRuntime:
         response.set_rcode(dns.rcode.SERVFAIL)
         return response
 
-    def _answer_simple_cache_hit(self, wire: bytes, client_ip: str, started: float) -> bytes | None:
-        fields = self._simple_query_fields(wire)
+    def _answer_simple_cache_hit(
+        self, wire: bytes, client_ip: str, started: float, fields: tuple | None = None,
+    ) -> bytes | None:
+        if fields is None:
+            fields = self._simple_query_fields(wire)
         if fields is None:
             return None
         query_id, flags, name_labels, qname, rdtype, _rdclass, edns, payload, ednsflags = fields
@@ -1811,10 +1824,14 @@ class DnsRuntime:
     def _answer(self, wire: bytes, client_ip: str) -> bytes | None:
         started = time.monotonic()
         try:
-            cached = self._answer_simple_cache_hit(wire, client_ip, started)
-            if cached is not None:
-                return cached
-            query = dns.message.from_wire(wire)
+            fields = self._simple_query_fields(wire)
+            if fields is not None:
+                cached = self._answer_simple_cache_hit(wire, client_ip, started, fields)
+                if cached is not None:
+                    return cached
+                query = self._simple_query_message(fields)
+            else:
+                query = dns.message.from_wire(wire)
             if query.opcode() != dns.opcode.QUERY or len(query.question) != 1:
                 response = dns.message.make_response(query, recursion_available=False)
                 response.set_rcode(dns.rcode.FORMERR if not query.question else dns.rcode.NOTIMP)
