@@ -48,6 +48,8 @@ DEFAULT_RECURSION_ALLOW_CIDRS = (
 )
 DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
+UPSTREAM_FAILURE_COOLDOWN_BASE_SECONDS = 15.0
+UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS = 120.0
 DNS_QUERY_DURATION_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 DNS_QUERY_DURATION_TRANSPORTS = ("udp", "tcp", "dot", "doh")
 DNS_QUERY_LOG_BATCH_WINDOW_SECONDS = 0.02
@@ -422,6 +424,7 @@ class DnsRuntime:
         self._cache_hits = 0
         self._cache_misses = 0
         self._server_offsets: dict[str, int] = {}
+        self._upstream_server_failures: dict[tuple, tuple[int, float]] = {}
         self._policy_offsets: dict[int, int] = {}
         self._query_config_lock = threading.Lock()
         self._query_config_snapshot: tuple[float, dict | None] = (0.0, None)
@@ -1139,10 +1142,50 @@ class DnsRuntime:
         servers = group["servers"]
         if not servers:
             return []
+        now = time.monotonic()
         with self._lock:
             offset = self._server_offsets.get(group["name"], 0) % len(servers)
             self._server_offsets[group["name"]] = (offset + 1) % len(servers)
-        return servers[offset:] + servers[:offset]
+            ordered = servers[offset:] + servers[:offset]
+            available = []
+            cooling_down = []
+            for server in ordered:
+                key = self._upstream_server_key(group, server)
+                failure = self._upstream_server_failures.get(key)
+                if failure and failure[1] > now:
+                    cooling_down.append(server)
+                else:
+                    available.append(server)
+                    if failure:
+                        self._upstream_server_failures.pop(key, None)
+            return available + cooling_down if available else ordered
+
+    @staticmethod
+    def _upstream_server_key(group: dict, server: dict) -> tuple:
+        return (
+            group["name"],
+            group.get("transport", "udp"),
+            server["address"],
+            server["port"],
+            server.get("bootstrap_address", ""),
+            group.get("tls_server_name", ""),
+            group.get("source_address", ""),
+        )
+
+    def _record_upstream_result(self, group: dict, server: dict, *, success: bool) -> None:
+        key = self._upstream_server_key(group, server)
+        now = time.monotonic()
+        with self._lock:
+            if success:
+                self._upstream_server_failures.pop(key, None)
+                return
+            previous = self._upstream_server_failures.get(key)
+            failures = previous[0] + 1 if previous and previous[1] > now else 1
+            cooldown = min(
+                UPSTREAM_FAILURE_COOLDOWN_BASE_SECONDS * (2 ** min(failures - 1, 3)),
+                UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS,
+            )
+            self._upstream_server_failures[key] = (failures, now + cooldown)
 
     def _query_upstream(self, query: dns.message.Message, group: dict, server: dict) -> dns.message.Message:
         source_address = group.get("source_address") or None
@@ -1552,9 +1595,12 @@ class DnsRuntime:
             for server in self._ordered_servers(group):
                 try:
                     response = self._query_upstream(query, group, server)
-                    break
                 except UPSTREAM_QUERY_ERRORS:
+                    self._record_upstream_result(group, server, success=False)
                     response = None
+                    continue
+                self._record_upstream_result(group, server, success=True)
+                break
             if response is None:
                 response = self._servfail(query)
                 self._log(client_ip, qname, qtype, "上游超时", group["name"], "SERVFAIL", (time.monotonic() - started) * 1000)

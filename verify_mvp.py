@@ -131,6 +131,38 @@ def _mock_response(wire: bytes) -> bytes:
     return response.to_wire()
 
 
+def _verify_upstream_server_cooldown(runtime: DnsRuntime) -> None:
+    first = {"address": "198.51.100.10", "port": 53}
+    second = {"address": "198.51.100.11", "port": 53}
+    group = {"name": "cooldown-verify", "transport": "udp", "servers": [first, second]}
+    first_key = runtime._upstream_server_key(group, first)
+    second_key = runtime._upstream_server_key(group, second)
+
+    runtime._record_upstream_result(group, first, success=False)
+    with runtime._lock:
+        runtime._server_offsets[group["name"]] = 0
+    assert runtime._ordered_servers(group) == [second, first]
+
+    runtime._record_upstream_result(group, second, success=False)
+    with runtime._lock:
+        runtime._server_offsets[group["name"]] = 0
+    assert runtime._ordered_servers(group) == [first, second]
+
+    runtime._record_upstream_result(group, first, success=True)
+    with runtime._lock:
+        runtime._server_offsets[group["name"]] = 0
+    assert runtime._ordered_servers(group) == [first, second]
+
+    with runtime._lock:
+        failures, _retry_at = runtime._upstream_server_failures[second_key]
+        runtime._upstream_server_failures[second_key] = (failures, time.monotonic() - 1)
+        runtime._server_offsets[group["name"]] = 0
+    assert runtime._ordered_servers(group) == [first, second]
+    with runtime._lock:
+        assert first_key not in runtime._upstream_server_failures
+        assert second_key not in runtime._upstream_server_failures
+
+
 def _verify_udp_worker_pool() -> None:
     udp = dns_runtime._UDPServer(("127.0.0.1", 0), _BlockingUDPHandler, worker_count=2, queue_size=2)
     udp.release_requests = threading.Event()
@@ -702,6 +734,7 @@ def main() -> None:
 
     runtime = DnsRuntime(server.DB_PATH, port=0, timeout=1)
     _verify_upstream_source_parameters(runtime)
+    _verify_upstream_server_cooldown(runtime)
     assert runtime.info()["transports"] == ["udp", "tcp"]
     transfer_keyring_lookups: list[bool] = []
     original_transfer_keyring = runtime._transfer_tsig_keyring
@@ -1887,6 +1920,7 @@ def main() -> None:
             "parallel_dns_queries_write_logs_without_lock_errors": True,
             "asynchronous_query_logs_flush_before_state_read": True,
             "query_log_batch_deadline_race_uses_nonnegative_timeout": True,
+            "upstream_server_failures_use_cooldown_and_recover": True,
             "pending_apply_and_rollback": True,
             "config_backup_restore": True,
             "fresh_database_has_no_demo_policy": True,
