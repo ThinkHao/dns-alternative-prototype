@@ -771,6 +771,29 @@ class DnsRuntime:
                     groups[group["name"]] = group
                     if group["is_default"]:
                         default_group = group
+            for row in policies:
+                try:
+                    if row["action_type"] == "answer":
+                        row["_answer_rdata"] = dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.A, row["target"])
+                        if not row["domain"].startswith("*."):
+                            owner = dns.name.from_text(row["domain"].rstrip(".") + ".")
+                            row["_answer_rrset"] = dns.rrset.from_rdata(owner, row["ttl"], row["_answer_rdata"])
+                    elif row["action_type"] == "answer_aaaa":
+                        row["_answer_rdata"] = dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.AAAA, row["target"])
+                        if not row["domain"].startswith("*."):
+                            owner = dns.name.from_text(row["domain"].rstrip(".") + ".")
+                            row["_answer_rrset"] = dns.rrset.from_rdata(owner, row["ttl"], row["_answer_rdata"])
+                    elif row["action_type"] == "answer_pool":
+                        first_address = row["target"].split(",", 1)[0]
+                        rdtype = dns.rdatatype.AAAA if ":" in first_address else dns.rdatatype.A
+                        row["_answer_rdata_by_address"] = {
+                            address: dns.rdata.from_text(dns.rdataclass.IN, rdtype, address)
+                            for address in row["target"].split(",")
+                        }
+                except (dns.exception.DNSException, ValueError):
+                    # Keep serving legacy or manually edited rows through the normal parser path.
+                    row.pop("_answer_rdata", None)
+                    row.pop("_answer_rdata_by_address", None)
             exact_policies: dict[str, list[tuple[dict, ipaddress.IPv4Network | ipaddress.IPv6Network, bool, str]]] = {}
             suffix_policies: dict[str, list[tuple[dict, ipaddress.IPv4Network | ipaddress.IPv6Network, bool, str]]] = {}
             for row in policies:
@@ -1997,24 +2020,26 @@ class DnsRuntime:
 
     def _answer_simple_cache_hit(
         self, wire: bytes, client_ip: str, started: float, fields: tuple | None = None,
-    ) -> bytes | None:
+    ) -> tuple[bytes | None, list[dict] | None]:
         if fields is None:
             fields = self._simple_query_fields(wire)
         if fields is None:
-            return None
+            return None, None
         query_id, flags, name_labels, qname, rdtype, _rdclass, edns, payload, ednsflags = fields
         qtype = "A" if rdtype == dns.rdatatype.A else "AAAA"
         config = self._query_config()
+        matching_policies = []
         if config["exact_policies"] or config["suffix_policies"] or self._active_blocklists():
-            if self._matching_policies(client_ip, qname, qtype, config=config):
-                return None
+            matching_policies = self._matching_policies(client_ip, qname, qtype, config=config)
+            if matching_policies:
+                return None, matching_policies
         if config["zones_by_name"] and self._matching_zone(qname, config) is not None:
-            return None
+            return None, matching_policies
         if not self._recursion_allowed(client_ip):
-            return None
+            return None, matching_policies
         group = config["default_group"]
         if group is None:
-            return None
+            return None, matching_policies
 
         trust_upstream_ad = bool(group.get("trust_dnssec_ad", False)) and group.get("transport", "udp") in {"tls", "doh"}
         client_disables_dnssec = bool(flags & DNS_FLAG_CD)
@@ -2037,16 +2062,16 @@ class DnsRuntime:
             count_miss=False,
         )
         if cached is None:
-            return None
+            return None, matching_policies
         if isinstance(cached, bytes):
             rcode = dns.rcode.to_text(cached[3] & 0x0F)
             self._log(client_ip, qname, qtype, "上游缓存命中", "默认上游", rcode, (time.monotonic() - started) * 1000)
-            return cached
+            return cached, matching_policies
         if clear_cached_ad:
             cached.flags &= ~DNS_FLAG_AD
         rcode = dns.rcode.to_text(cached.rcode())
         self._log(client_ip, qname, qtype, "上游缓存命中", "默认上游", rcode, (time.monotonic() - started) * 1000)
-        return cached.to_wire()
+        return cached.to_wire(), matching_policies
 
     def _log(self, client_ip: str, qname: str, qtype: str, action: str, target: str, rcode: str, elapsed_ms: float) -> None:
         values = (client_ip, qname, qtype, action, target, rcode, round(elapsed_ms, 2), now_text())
@@ -2136,10 +2161,11 @@ class DnsRuntime:
         flight_key = None
         flight_owner = False
         flight_response_wire = None
+        matching_policies = None
         try:
             fields = self._simple_query_fields(wire)
             if fields is not None:
-                cached = self._answer_simple_cache_hit(wire, client_ip, started, fields)
+                cached, matching_policies = self._answer_simple_cache_hit(wire, client_ip, started, fields)
                 if cached is not None:
                     return cached
                 query = self._simple_query_message(fields)
@@ -2163,7 +2189,9 @@ class DnsRuntime:
                 self._log(client_ip, qname, qtype, "区域传送需 TCP", "UDP/DNS 消息", "REFUSED", (time.monotonic() - started) * 1000)
                 return response.to_wire()
             policy = None
-            for candidate in self._matching_policies(client_ip, qname, qtype):
+            if matching_policies is None:
+                matching_policies = self._matching_policies(client_ip, qname, qtype)
+            for candidate in matching_policies:
                 if candidate["action_type"] == "answer_pool":
                     candidate["healthy_addresses"] = self._healthy_policy_addresses(candidate)
                     if not candidate["healthy_addresses"]:
@@ -2183,17 +2211,41 @@ class DnsRuntime:
                 return response.to_wire()
             if policy and policy["action_type"] == "answer":
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
-                response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "A", policy["target"]))
+                rrset = policy.get("_answer_rrset")
+                if rrset is not None and question.name.to_text().rstrip(".") == policy["domain"].rstrip(".").lower():
+                    response.answer.append(rrset)
+                else:
+                    rdata = policy.get("_answer_rdata")
+                    if rdata is not None:
+                        response.answer.append(dns.rrset.from_rdata(question.name, policy["ttl"], rdata))
+                    else:
+                        response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "A", policy["target"]))
                 self._log(client_ip, qname, qtype, "固定 A", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
                 return response.to_wire()
             if policy and policy["action_type"] == "answer_aaaa":
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
-                response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "AAAA", policy["target"]))
+                rrset = policy.get("_answer_rrset")
+                if rrset is not None and question.name.to_text().rstrip(".") == policy["domain"].rstrip(".").lower():
+                    response.answer.append(rrset)
+                else:
+                    rdata = policy.get("_answer_rdata")
+                    if rdata is not None:
+                        response.answer.append(dns.rrset.from_rdata(question.name, policy["ttl"], rdata))
+                    else:
+                        response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "AAAA", policy["target"]))
                 self._log(client_ip, qname, qtype, "固定 AAAA", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
                 return response.to_wire()
             if policy and policy["action_type"] == "answer_pool":
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
-                response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", qtype, *self._ordered_policy_addresses(policy)))
+                addresses = self._ordered_policy_addresses(policy)
+                rdata_by_address = policy.get("_answer_rdata_by_address")
+                if rdata_by_address is not None:
+                    rrset = dns.rrset.RRset(question.name, dns.rdataclass.IN, dns.rdatatype.from_text(qtype))
+                    for address in addresses:
+                        rrset.add(rdata_by_address[address], policy["ttl"])
+                    response.answer.append(rrset)
+                else:
+                    response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", qtype, *addresses))
                 self._log(client_ip, qname, qtype, f"{qtype} 轮询", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
                 # dnspython shuffles RRset data by default; preserve the rotated order.
                 return response.to_wire(want_shuffle=False)

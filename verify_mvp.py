@@ -1731,9 +1731,10 @@ def main() -> None:
         fixed_id = created["policy"]["id"]
         status, _ = _api(base, f"/api/policies/{fixed_id}/enable", {})
         assert status == 200
-        assert runtime._answer_simple_cache_hit(
+        cached_response, matched_policies = runtime._answer_simple_cache_hit(
             dns.message.make_query("fixed.example.test", "A").to_wire(), "127.0.0.1", time.monotonic(),
-        ) is None
+        )
+        assert cached_response is None and matched_policies[0]["id"] == fixed_id
         assert runtime._matching_policies("::ffff:127.0.0.1", "fixed.example.test", "A")[0]["id"] == fixed_id
         status, mapped_policy = _api(base, "/api/policies", {"name": "映射地址匹配验证", "domain": "mapped.example.test", "network": "::ffff:7f00:1/128", "line": "内网", "action_type": "answer", "target": "198.51.100.47", "priority": 520, "ttl": 30})
         assert status == 201 and ipaddress.ip_network(mapped_policy["policy"]["network"], strict=False) == ipaddress.ip_network("::ffff:127.0.0.1/128")
