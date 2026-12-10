@@ -479,7 +479,9 @@
     const parseLogTimestamp = value => {
       const text = String(value ?? '');
       const normalized = text.includes(' ') && !text.includes('T') ? text.replace(' ', 'T') : text;
-      const date = new Date(normalized);
+      const hasTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(normalized);
+      const hasTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
+      const date = new Date(hasTime && !hasTimezone ? `${normalized}Z` : normalized);
       return Number.isNaN(date.getTime()) ? null : date;
     };
     const shortLogTime = value => {
