@@ -660,8 +660,22 @@ class DnsRuntime:
                     groups[group["name"]] = group
                     if group["is_default"]:
                         default_group = group
+            exact_policies: dict[str, list[tuple[dict, ipaddress.IPv4Network | ipaddress.IPv6Network, bool, str]]] = {}
+            suffix_policies: dict[str, list[tuple[dict, ipaddress.IPv4Network | ipaddress.IPv6Network, bool, str]]] = {}
+            for row in policies:
+                domain = row["domain"].rstrip(".").lower()
+                suffix_policy = domain.startswith("*.")
+                root = domain[2:] if suffix_policy else domain
+                try:
+                    network = ipaddress.ip_network(row["network"], strict=False)
+                except ValueError:
+                    continue
+                index = suffix_policies if suffix_policy else exact_policies
+                index.setdefault(root, []).append((row, network, suffix_policy, root))
             cached = {
                 "policies": policies,
+                "exact_policies": exact_policies,
+                "suffix_policies": suffix_policies,
                 "zones": zones,
                 "groups": groups,
                 "default_group": default_group,
@@ -714,23 +728,19 @@ class DnsRuntime:
         qname = qname.rstrip(".").encode("idna").decode("ascii").lower()
         local_now = now or datetime.now().astimezone()
         candidates = []
-        rows = self._query_config()["policies"]
-        for row in rows:
+        config = self._query_config()
+        exact_policies = config["exact_policies"]
+        suffix_policies = config["suffix_policies"]
+        matching_policies = list(exact_policies.get(qname, ()))
+        labels = qname.split(".")
+        for index in range(1, len(labels)):
+            matching_policies.extend(suffix_policies.get(".".join(labels[index:]), ()))
+        for row, network, suffix_policy, root in matching_policies:
             if not self._schedule_is_active(row["schedule_json"], local_now):
                 continue
             if row["expires_on"] and row["expires_on"] < local_now.date().isoformat():
                 continue
-            try:
-                network = ipaddress.ip_network(row["network"], strict=False)
-            except ValueError:
-                continue
             if not any(address.version == network.version and address in network for address in client_addresses):
-                continue
-            domain = row["domain"].rstrip(".").lower()
-            suffix_policy = domain.startswith("*.")
-            root = domain[2:] if suffix_policy else domain
-            matches = qname != root and qname.endswith("." + root) if suffix_policy else qname == root
-            if not matches:
                 continue
             if row["action_type"] in {"answer", "answer_aaaa", "answer_pool"}:
                 pool_aaaa = row["action_type"] == "answer_pool" and ":" in row["target"].split(",", 1)[0]
