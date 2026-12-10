@@ -718,7 +718,27 @@ class DnsRuntime:
                 ):
                     records_by_zone.setdefault(row["zone_id"], []).append(dict(row))
                 for zone in zones:
-                    zone["records"] = records_by_zone.get(zone["id"], [])
+                    records = records_by_zone.get(zone["id"], [])
+                    records_by_owner: dict[str, list[dict]] = {}
+                    existing_names = {zone["name"].lower() + "."}
+                    delegations_by_owner: dict[str, list[dict]] = {}
+                    zone_name = zone["name"].lower()
+                    for record in records:
+                        record_owner = record["owner"].lower()
+                        records_by_owner.setdefault(record_owner, []).append(record)
+                        current = record_owner.rstrip(".")
+                        while current == zone_name or current.endswith("." + zone_name):
+                            existing_names.add(current + ".")
+                            if current == zone_name:
+                                break
+                            current = current.split(".", 1)[1]
+                        delegated_owner = record_owner.rstrip(".")
+                        if record["type"] == "NS" and delegated_owner != zone_name:
+                            delegations_by_owner.setdefault(delegated_owner, []).append(record)
+                    zone["records"] = records
+                    zone["records_by_owner"] = records_by_owner
+                    zone["existing_names"] = existing_names
+                    zone["delegations_by_owner"] = delegations_by_owner
                 groups: dict[str, dict] = {}
                 default_group = None
                 for row in db.execute("SELECT * FROM upstream_groups"):
@@ -747,6 +767,7 @@ class DnsRuntime:
                 "exact_policies": exact_policies,
                 "suffix_policies": suffix_policies,
                 "zones": zones,
+                "zones_by_name": {zone["name"].lower(): zone for zone in zones},
                 "groups": groups,
                 "default_group": default_group,
             }
@@ -882,12 +903,13 @@ class DnsRuntime:
 
     def _matching_zone(self, qname: str) -> dict | None:
         normalized = qname.rstrip(".").lower()
-        zones = self._query_config()["zones"]
-        matches = [zone for zone in zones if normalized == zone["name"] or normalized.endswith("." + zone["name"])]
-        if not matches:
-            return None
-        zone = max(matches, key=lambda item: len(item["name"].split(".")))
-        return zone
+        zones_by_name = self._query_config()["zones_by_name"]
+        labels = normalized.split(".")
+        for index in range(len(labels)):
+            zone = zones_by_name.get(".".join(labels[index:]))
+            if zone is not None:
+                return zone
+        return None
 
     @staticmethod
     def _transfer_client_allowed(client_ip: str, cidrs: str) -> bool:
@@ -1063,26 +1085,24 @@ class DnsRuntime:
             rcode = dns.rcode.REFUSED
         else:
             bare_owner = owner.rstrip(".")
-            delegations: dict[str, list[dict]] = {}
-            records_by_owner: dict[str, list[dict]] = {}
-            for record in zone["records"]:
-                record_owner = record["owner"].lower()
-                records_by_owner.setdefault(record_owner, []).append(record)
-                delegated_owner = record_owner.rstrip(".")
-                if record["type"] == "NS" and delegated_owner != zone["name"].lower() and (
-                    bare_owner == delegated_owner or bare_owner.endswith("." + delegated_owner)
-                ):
-                    delegations.setdefault(delegated_owner, []).append(record)
-            if delegations:
-                delegated_owner = max(delegations, key=lambda name: name.count("."))
+            labels = bare_owner.split(".")
+            records_by_owner = zone["records_by_owner"]
+            delegated_owner = None
+            for index in range(len(labels)):
+                candidate = ".".join(labels[index:])
+                if candidate in zone["delegations_by_owner"]:
+                    delegated_owner = candidate
+                    break
+            if delegated_owner is not None:
+                delegations = zone["delegations_by_owner"][delegated_owner]
                 action = "权威委派"
                 response.authority.extend(
                     dns.rrset.from_text(delegated_owner + ".", ttl, "IN", "NS", *values)
-                    for ttl, values in self._group_zone_records(delegations[delegated_owner]).items()
+                    for ttl, values in self._group_zone_records(delegations).items()
                 )
                 glue: dict[tuple[str, str, int], list[str]] = {}
                 delegated_name = dns.name.from_text(delegated_owner + ".")
-                for ns_record in delegations[delegated_owner]:
+                for ns_record in delegations:
                     nameserver = dns.name.from_text(ns_record["value"], origin=dns.name.root)
                     if not nameserver.is_subdomain(delegated_name):
                         continue
@@ -1099,17 +1119,9 @@ class DnsRuntime:
                     response.answer.append(dns.rrset.from_text(origin, zone["default_ttl"], "IN", "SOA", soa))
                 else:
                     owner_records = records_by_owner.get(owner, [])
-                    existing_names = {origin}
-                    for record_owner in records_by_owner:
-                        current = record_owner.rstrip(".")
-                        while current == zone["name"] or current.endswith("." + zone["name"]):
-                            existing_names.add(current + ".")
-                            if current == zone["name"]:
-                                break
-                            current = current.split(".", 1)[1]
+                    existing_names = zone["existing_names"]
                     owner_exists = owner in existing_names
                     dname_match = None
-                    labels = bare_owner.split(".")
                     for index in range(1, len(labels)):
                         ancestor = ".".join(labels[index:]) + "."
                         dname_match = next(
