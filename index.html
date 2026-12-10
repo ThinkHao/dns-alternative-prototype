@@ -625,31 +625,34 @@
     function render() {
       const runtime = state.dns_runtime || {};
       const running = Boolean(runtime.running);
+      const authNeedsLogin = window.authRequired && !window.adminAuthenticated;
+      const apiUnavailable = authNeedsLogin ? '需要管理员登录' : 'API 未连接';
+      const connectOrLogin = authNeedsLogin ? '登录后显示' : '连接 API 后显示';
       renderBlocklists();
       renderQueryAnalytics();
       const enabledPolicies = state.policies.filter(policy => policy.status === '启用').length;
       const upstreamList = state.upstreams || [];
       const defaultUpstream = upstreamList.find(group => group.is_default);
       document.getElementById('overviewQps').textContent = state.recentQps === null ? '—' : state.recentQps.toFixed(2);
-      document.getElementById('overviewQpsFoot').textContent = !window.apiConnected ? 'API 未连接' : !running ? 'DNS 服务未运行' : state.recentQps === null ? '采样中，约 5 秒后显示' : '最近 5 秒平均';
-      document.getElementById('overviewDnsStatus').textContent = !window.apiConnected ? '未连接' : running ? '运行中' : '已停止';
+      document.getElementById('overviewQpsFoot').textContent = !window.apiConnected ? apiUnavailable : !running ? 'DNS 服务未运行' : state.recentQps === null ? '采样中，约 5 秒后显示' : '最近 5 秒平均';
+      document.getElementById('overviewDnsStatus').textContent = !window.apiConnected ? authNeedsLogin ? '需要登录' : '未连接' : running ? '运行中' : '已停止';
       document.getElementById('overviewDnsStatus').className = `metric-value${running ? ' good' : ''}`;
-      document.getElementById('overviewDnsEndpoint').textContent = runtime.endpoint || '—';
+      document.getElementById('overviewDnsEndpoint').textContent = runtime.endpoint || (authNeedsLogin ? '登录后显示' : '—');
       document.getElementById('overviewEnabledPolicies').textContent = window.apiConnected ? enabledPolicies : '—';
-      document.getElementById('overviewPolicyTotal').textContent = window.apiConnected ? `共 ${state.policies.length} 条策略` : '连接 API 后显示';
+      document.getElementById('overviewPolicyTotal').textContent = window.apiConnected ? `共 ${state.policies.length} 条策略` : connectOrLogin;
       document.getElementById('overviewUpstreamCount').textContent = window.apiConnected ? upstreamList.length : '—';
-      document.getElementById('overviewDefaultUpstream').textContent = window.apiConnected ? (defaultUpstream ? `默认：${defaultUpstream.name}` : '未设置默认上游') : '连接 API 后显示';
-      document.getElementById('overviewListener').textContent = runtime.endpoint || '—';
-      document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? 'API 未连接' : running ? '运行中' : '已停止';
+      document.getElementById('overviewDefaultUpstream').textContent = window.apiConnected ? (defaultUpstream ? `默认：${defaultUpstream.name}` : '未设置默认上游') : connectOrLogin;
+      document.getElementById('overviewListener').textContent = runtime.endpoint || (authNeedsLogin ? '登录后显示' : '—');
+      document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? apiUnavailable : running ? '运行中' : '已停止';
       document.getElementById('overviewCacheEntries').textContent = window.apiConnected ? Number(runtime.cache_entries || 0).toLocaleString('zh-CN') : '—';
       document.getElementById('clearCacheButton').disabled = !window.apiConnected || !running;
       document.getElementById('overviewDnsTransports').textContent = window.apiConnected && runtime.transports?.length ? runtime.transports.map(value => value.toUpperCase()).join(' / ') : '—';
       document.getElementById('overviewQueryCount').textContent = window.apiConnected ? Number(runtime.query_count || 0).toLocaleString('zh-CN') : '—';
-      document.getElementById('overviewLogs').innerHTML = window.apiConnected && state.logs.length ? state.logs.slice(0, 5).map(row => `<tr><td>${esc(shortLogTime(row[0]))}</td><td class="name">${esc(row[2])}<span class="sub">${esc(row[1])}</span></td><td>${esc(row[3])}<span class="sub">${esc(row[4])} · ${esc(row[5])} · ${esc(row[7])}</span></td><td>${esc(row[6])}</td></tr>`).join('') : `<tr><td colspan="4" class="empty">${window.apiConnected ? '暂无查询记录' : '连接并登录 API 后显示真实查询记录'}</td></tr>`;
-      document.getElementById('overviewDataLabel').textContent = window.apiConnected ? '本机实时数据' : window.authRequired && !window.adminAuthenticated ? '需要管理员登录' : '实时数据不可用';
-      document.getElementById('overviewDataNote').textContent = window.apiConnected ? 'QPS 根据本机 DNS 进程计数计算；请求列表来自本机查询日志。' : window.authRequired && !window.adminAuthenticated ? '登录后读取 DNS 运行状态、策略和查询日志。' : '管理 API 尚未响应；当前不显示模拟运行数据。';
-      document.getElementById('overviewPolicies').innerHTML = window.apiConnected ? state.policies.slice(0, 3).map(p => `<div class="policy-row"><div class="policy-title">${esc(p.name)}</div><div class="policy-match">${esc(p.domain)}<span class="sub">${esc(p.match)}</span></div><div class="policy-target">${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></div><span class="tag">${esc(p.status)}</span></div>`).join('') : '<div class="empty">连接并登录 API 后显示真实策略</div>';
-      document.getElementById('overviewEvents').innerHTML = window.apiConnected ? state.events.slice(0, 3).map(e => `<li>${esc(e.text)}<span class="event-time">${esc(localLogDateTime(e.time))}</span></li>`).join('') : '<li class="empty">连接并登录 API 后显示真实变更</li>';
+      document.getElementById('overviewLogs').innerHTML = window.apiConnected && state.logs.length ? state.logs.slice(0, 5).map(row => `<tr><td>${esc(shortLogTime(row[0]))}</td><td class="name">${esc(row[2])}<span class="sub">${esc(row[1])}</span></td><td>${esc(row[3])}<span class="sub">${esc(row[4])} · ${esc(row[5])} · ${esc(row[7])}</span></td><td>${esc(row[6])}</td></tr>`).join('') : `<tr><td colspan="4" class="empty">${window.apiConnected ? '暂无查询记录' : authNeedsLogin ? '登录后显示真实查询记录' : '连接并登录 API 后显示真实查询记录'}</td></tr>`;
+      document.getElementById('overviewDataLabel').textContent = window.apiConnected ? '本机实时数据' : authNeedsLogin ? '需要管理员登录' : '实时数据不可用';
+      document.getElementById('overviewDataNote').textContent = window.apiConnected ? 'QPS 根据本机 DNS 进程计数计算；请求列表来自本机查询日志。' : authNeedsLogin ? '登录后读取 DNS 运行状态、策略和查询日志。' : '管理 API 尚未响应；当前不显示模拟运行数据。';
+      document.getElementById('overviewPolicies').innerHTML = window.apiConnected ? state.policies.slice(0, 3).map(p => `<div class="policy-row"><div class="policy-title">${esc(p.name)}</div><div class="policy-match">${esc(p.domain)}<span class="sub">${esc(p.match)}</span></div><div class="policy-target">${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></div><span class="tag">${esc(p.status)}</span></div>`).join('') : `<div class="empty">${authNeedsLogin ? '登录后显示真实策略' : '连接并登录 API 后显示真实策略'}</div>`;
+      document.getElementById('overviewEvents').innerHTML = window.apiConnected ? state.events.slice(0, 3).map(e => `<li>${esc(e.text)}<span class="event-time">${esc(localLogDateTime(e.time))}</span></li>`).join('') : `<li class="empty">${authNeedsLogin ? '登录后显示真实变更' : '连接并登录 API 后显示真实变更'}</li>`;
       const policyFilter = (document.getElementById('policyFilter')?.value || '').trim().toLowerCase();
       const filtered = state.policies.filter(p => Object.values(p).join(' ').toLowerCase().includes(policyFilter));
       document.getElementById('policyTotal').textContent = `· ${filtered.length} 条`;
@@ -821,29 +824,31 @@
     function renderLiveState() {
       const runtime = state.dns_runtime || {};
       const running = Boolean(runtime.running);
+      const authNeedsLogin = window.authRequired && !window.adminAuthenticated;
+      const apiUnavailable = authNeedsLogin ? '需要管理员登录' : 'API 未连接';
       document.querySelector('.runtime').textContent = `DNS ${state.version || 'dev'} · ${new Date().toLocaleString('zh-CN', {hour12:false})}`;
       if (document.querySelector('[data-view="overview"]:not(.hidden)')) {
         document.getElementById('overviewQps').textContent = state.recentQps === null ? '—' : state.recentQps.toFixed(2);
-        document.getElementById('overviewQpsFoot').textContent = !window.apiConnected ? 'API 未连接' : !running ? 'DNS 服务未运行' : state.recentQps === null ? '采样中，约 5 秒后显示' : '最近 5 秒平均';
-        document.getElementById('overviewDnsStatus').textContent = !window.apiConnected ? '未连接' : running ? '运行中' : '已停止';
+        document.getElementById('overviewQpsFoot').textContent = !window.apiConnected ? apiUnavailable : !running ? 'DNS 服务未运行' : state.recentQps === null ? '采样中，约 5 秒后显示' : '最近 5 秒平均';
+        document.getElementById('overviewDnsStatus').textContent = !window.apiConnected ? authNeedsLogin ? '需要登录' : '未连接' : running ? '运行中' : '已停止';
         document.getElementById('overviewDnsStatus').className = `metric-value${running ? ' good' : ''}`;
-        document.getElementById('overviewDnsEndpoint').textContent = runtime.endpoint || '—';
-        document.getElementById('overviewListener').textContent = runtime.endpoint || '—';
-        document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? 'API 未连接' : running ? '运行中' : '已停止';
+        document.getElementById('overviewDnsEndpoint').textContent = runtime.endpoint || (authNeedsLogin ? '登录后显示' : '—');
+        document.getElementById('overviewListener').textContent = runtime.endpoint || (authNeedsLogin ? '登录后显示' : '—');
+        document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? apiUnavailable : running ? '运行中' : '已停止';
         document.getElementById('overviewCacheEntries').textContent = window.apiConnected ? Number(runtime.cache_entries || 0).toLocaleString('zh-CN') : '—';
         document.getElementById('clearCacheButton').disabled = !window.apiConnected || !running;
         document.getElementById('overviewDnsTransports').textContent = window.apiConnected && runtime.transports?.length ? runtime.transports.map(value => value.toUpperCase()).join(' / ') : '—';
         document.getElementById('overviewQueryCount').textContent = window.apiConnected ? Number(runtime.query_count || 0).toLocaleString('zh-CN') : '—';
-        document.getElementById('overviewLogs').innerHTML = window.apiConnected && state.logs.length ? state.logs.slice(0, 5).map(row => `<tr><td>${esc(shortLogTime(row[0]))}</td><td class="name">${esc(row[2])}<span class="sub">${esc(row[1])}</span></td><td>${esc(row[3])}<span class="sub">${esc(row[4])} · ${esc(row[5])} · ${esc(row[7])}</span></td><td>${esc(row[6])}</td></tr>`).join('') : `<tr><td colspan="4" class="empty">${window.apiConnected ? '暂无查询记录' : '连接并登录 API 后显示真实查询记录'}</td></tr>`;
-        document.getElementById('overviewDataLabel').textContent = window.apiConnected ? '本机实时数据' : window.authRequired && !window.adminAuthenticated ? '需要管理员登录' : '实时数据不可用';
-        document.getElementById('overviewDataNote').textContent = window.apiConnected ? 'QPS 根据本机 DNS 进程计数计算；请求列表来自本机查询日志。' : window.authRequired && !window.adminAuthenticated ? '登录后读取 DNS 运行状态、策略和查询日志。' : '管理 API 尚未响应；当前不显示模拟运行数据。';
+        document.getElementById('overviewLogs').innerHTML = window.apiConnected && state.logs.length ? state.logs.slice(0, 5).map(row => `<tr><td>${esc(shortLogTime(row[0]))}</td><td class="name">${esc(row[2])}<span class="sub">${esc(row[1])}</span></td><td>${esc(row[3])}<span class="sub">${esc(row[4])} · ${esc(row[5])} · ${esc(row[7])}</span></td><td>${esc(row[6])}</td></tr>`).join('') : `<tr><td colspan="4" class="empty">${window.apiConnected ? '暂无查询记录' : authNeedsLogin ? '登录后显示真实查询记录' : '连接并登录 API 后显示真实查询记录'}</td></tr>`;
+        document.getElementById('overviewDataLabel').textContent = window.apiConnected ? '本机实时数据' : authNeedsLogin ? '需要管理员登录' : '实时数据不可用';
+        document.getElementById('overviewDataNote').textContent = window.apiConnected ? 'QPS 根据本机 DNS 进程计数计算；请求列表来自本机查询日志。' : authNeedsLogin ? '登录后读取 DNS 运行状态、策略和查询日志。' : '管理 API 尚未响应；当前不显示模拟运行数据。';
       }
       if (document.querySelector('[data-view="upstreams"]:not(.hidden)')) {
         const upstreamList = state.upstreams || [];
         document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(renderUpstreamRow).join('') : '<tr><td colspan="5" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
       }
       const dns = state.dns_runtime;
-      document.getElementById('runtimeStatus').textContent = !window.apiConnected ? '本机 API 未连接' : dns?.running ? `本机 API 在线 · DNS ${dns.endpoint}` : '本机 API 在线 · DNS 未监听';
+      document.getElementById('runtimeStatus').textContent = !window.apiConnected ? apiUnavailable : dns?.running ? `本机 API 在线 · DNS ${dns.endpoint}` : '本机 API 在线 · DNS 未监听';
     }
     function applyLiveState(liveState, renderImmediately = true) {
       state.version = liveState.version || state.version || 'dev';
