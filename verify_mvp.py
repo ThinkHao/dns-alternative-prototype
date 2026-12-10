@@ -713,6 +713,7 @@ def main() -> None:
     assert 'id="uSourceAddress"' in console_html and "source_address:String(form.get('source_address')" in console_html
     assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
+    assert "if (!document.hidden) loadServerState();" in console_html and "visibilitychange" in console_html
     assert "recursor-01" not in console_html and "nodeTable" not in console_html
     try:
         DnsRuntime(server.DB_PATH, port=0, recursion_allow_cidrs=("not-a-cidr",))

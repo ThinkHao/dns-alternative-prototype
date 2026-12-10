@@ -1438,7 +1438,12 @@
     window.apiConnected = false;
     render();
     loadServerState().then(() => { window.apiConnected = document.getElementById('runtimeStatus').textContent.includes('API 在线'); });
-    window.setInterval(loadServerState, 5000);
+    window.setInterval(() => {
+      if (!document.hidden) loadServerState();
+    }, 5000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) loadServerState();
+    });
   </script>
 </body>
 </html>
