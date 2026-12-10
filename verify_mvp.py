@@ -1795,10 +1795,10 @@ def main() -> None:
         assert next(item for item in analytics_1h["response_codes"] if item["name"] == "NOERROR")["count"] >= 205
         status, _ = _api(base, "/api/analytics?hours=2")
         assert status == 400
-        status, log_page_1 = _api(base, "/api/logs?page=1")
-        assert status == 200 and log_page_1["page_size"] == 100 and log_page_1["retained_limit"] == 2000 and len(log_page_1["logs"]) == 100
+        status, log_page_1 = _api(base, "/api/logs?page=1&q=page-test-")
+        assert status == 200 and log_page_1["page_size"] == 100 and log_page_1["retained_limit"] == 2000 and len(log_page_1["logs"]) == 100 and log_page_1["total"] == 205
         assert log_page_1["logs"][0][2] == "page-test-204.example.test"
-        status, log_page_2 = _api(base, "/api/logs?page=2")
+        status, log_page_2 = _api(base, "/api/logs?page=2&q=page-test-")
         assert status == 200 and len(log_page_2["logs"]) == 100 and log_page_2["total"] == log_page_1["total"]
         status, log_match = _api(base, "/api/logs?q=page-test-204.example.test")
         assert status == 200 and log_match["total"] == 1 and log_match["logs"][0][2] == "page-test-204.example.test"
