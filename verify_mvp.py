@@ -976,8 +976,13 @@ def main() -> None:
         default_group = runtime._get_group()
         cache_key = runtime._cache_key(default_group, cache_query)
         with runtime._lock:
-            wire, stored_at, _expires_at = runtime._response_cache[cache_key]
-            runtime._response_cache[cache_key] = (wire, stored_at, time.monotonic() - 1)
+            wire, ttl_offsets, stored_at, _expires_at, response_has_no_edns = runtime._response_cache[cache_key]
+            assert ttl_offsets and response_has_no_edns
+        fast_cached_wire = runtime._cache_get(cache_key, cache_second_query.id, fast_wire=True)
+        assert isinstance(fast_cached_wire, bytes)
+        assert dns.message.from_wire(fast_cached_wire).id == cache_second_query.id
+        with runtime._lock:
+            runtime._response_cache[cache_key] = (wire, ttl_offsets, stored_at, time.monotonic() - 1, response_has_no_edns)
         cache_misses_before_expiry = runtime.info()["cache_misses"]
         refreshed_cache = dns.query.udp(cache_second_query, "127.0.0.1", port=runtime.port, timeout=2)
         assert refreshed_cache.answer[0][0].address == "203.0.113.8"
@@ -1007,8 +1012,8 @@ def main() -> None:
         assert nodata_second.rcode() == dns.rcode.NOERROR and 0 < nodata_soa.ttl <= 4
         missing_key = runtime._cache_key(default_group, missing_query)
         with runtime._lock:
-            wire, stored_at, _expires_at = runtime._response_cache[missing_key]
-            runtime._response_cache[missing_key] = (wire, stored_at, time.monotonic() - 1)
+            wire, ttl_offsets, stored_at, _expires_at, response_has_no_edns = runtime._response_cache[missing_key]
+            runtime._response_cache[missing_key] = (wire, ttl_offsets, stored_at, time.monotonic() - 1, response_has_no_edns)
         negative_cache_misses = runtime.info()["cache_misses"]
         negative_refresh = dns.query.udp(missing_second_query, "127.0.0.1", port=runtime.port, timeout=2)
         assert negative_refresh.rcode() == dns.rcode.NXDOMAIN

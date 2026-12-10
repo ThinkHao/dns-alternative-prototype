@@ -418,7 +418,7 @@ class DnsRuntime:
         self._log_accepting = False
         self._log_thread: threading.Thread | None = None
         self._query_log_write_errors = 0
-        self._response_cache: OrderedDict[tuple, tuple[bytes, float, float]] = OrderedDict()
+        self._response_cache: OrderedDict[tuple, tuple[bytes, tuple[int, ...], float, float, bool]] = OrderedDict()
         self._cache_hits = 0
         self._cache_misses = 0
         self._server_offsets: dict[str, int] = {}
@@ -1239,6 +1239,47 @@ class DnsRuntime:
                 response.ednsflags |= dns.flags.DO
 
     @staticmethod
+    def _wire_ttl_offsets(wire: bytes) -> tuple[int, ...]:
+        if len(wire) < 12:
+            raise ValueError("DNS 响应头不完整")
+
+        def skip_name(offset: int) -> int:
+            while offset < len(wire):
+                length = wire[offset]
+                if length & 0xC0 == 0xC0:
+                    if offset + 1 >= len(wire):
+                        raise ValueError("DNS 名称压缩指针不完整")
+                    return offset + 2
+                if length & 0xC0 or offset + 1 + length > len(wire):
+                    raise ValueError("DNS 名称编码无效")
+                offset += 1 + length
+                if length == 0:
+                    return offset
+            raise ValueError("DNS 名称不完整")
+
+        counts = struct.unpack_from("!4H", wire, 4)
+        offset = 12
+        for _ in range(counts[0]):
+            offset = skip_name(offset) + 4
+        if offset > len(wire):
+            raise ValueError("DNS 问题区不完整")
+
+        ttl_offsets = []
+        for count in counts[1:]:
+            for _ in range(count):
+                offset = skip_name(offset)
+                if offset + 10 > len(wire):
+                    raise ValueError("DNS 资源记录头不完整")
+                rdtype, _rdclass, _ttl = struct.unpack_from("!HHI", wire, offset)
+                rdlength = struct.unpack_from("!H", wire, offset + 8)[0]
+                if offset + 10 + rdlength > len(wire):
+                    raise ValueError("DNS 资源记录数据不完整")
+                if rdtype != dns.rdatatype.OPT:
+                    ttl_offsets.append(offset + 4)
+                offset += 10 + rdlength
+        return tuple(ttl_offsets)
+
+    @staticmethod
     def _has_message_signature(message: dns.message.Message) -> bool:
         return message.had_tsig or any(
             rrset.rdtype == dns.rdatatype.TSIG
@@ -1246,23 +1287,33 @@ class DnsRuntime:
             for rrset in message.additional
         )
 
-    def _cache_get(self, key: tuple, query_id: int) -> dns.message.Message | None:
+    def _cache_get(self, key: tuple, query_id: int, *, fast_wire: bool = False, clear_ad: bool = False) -> dns.message.Message | bytes | None:
         now = time.monotonic()
         with self._lock:
             cached = self._response_cache.get(key)
             if cached is None:
                 self._cache_misses += 1
                 return None
-            wire, stored_at, expires_at = cached
+            wire, ttl_offsets, stored_at, expires_at, response_has_no_edns = cached
             if expires_at <= now:
                 self._response_cache.pop(key, None)
                 self._cache_misses += 1
                 return None
             self._response_cache.move_to_end(key)
             self._cache_hits += 1
+        elapsed = int(now - stored_at)
+        if fast_wire and response_has_no_edns:
+            response_wire = bytearray(wire)
+            struct.pack_into("!H", response_wire, 0, query_id)
+            for ttl_offset in ttl_offsets:
+                ttl = struct.unpack_from("!I", response_wire, ttl_offset)[0]
+                struct.pack_into("!I", response_wire, ttl_offset, max(0, ttl - elapsed))
+            if clear_ad:
+                flags = struct.unpack_from("!H", response_wire, 2)[0] & ~dns.flags.AD
+                struct.pack_into("!H", response_wire, 2, flags)
+            return bytes(response_wire)
         response = dns.message.from_wire(wire)
         response.id = query_id
-        elapsed = int(now - stored_at)
         for section in (response.answer, response.authority, response.additional):
             for rrset in section:
                 if rrset.rdtype != dns.rdatatype.OPT:
@@ -1304,9 +1355,13 @@ class DnsRuntime:
         wire = cached_response.to_wire()
         if len(wire) > DNS_CACHE_MAX_RESPONSE_BYTES:
             return
+        try:
+            ttl_offsets = self._wire_ttl_offsets(wire)
+        except ValueError:
+            return
         stored_at = time.monotonic()
         with self._lock:
-            self._response_cache[key] = (wire, stored_at, stored_at + ttl)
+            self._response_cache[key] = (wire, ttl_offsets, stored_at, stored_at + ttl, cached_response.edns < 0)
             self._response_cache.move_to_end(key)
             while len(self._response_cache) > DNS_CACHE_MAX_ENTRIES:
                 self._response_cache.popitem(last=False)
@@ -1474,10 +1529,20 @@ class DnsRuntime:
                 else:
                     query.flags |= dns.flags.AD
             cache_key = self._cache_key(group, query)
-            cached = self._cache_get(cache_key, query.id) if cache_key is not None else None
+            clear_cached_ad = not trust_upstream_ad or not client_requests_dnssec_status or client_disables_dnssec
+            cached = self._cache_get(
+                cache_key,
+                query.id,
+                fast_wire=query.edns < 0,
+                clear_ad=clear_cached_ad,
+            ) if cache_key is not None else None
             if cached is not None:
+                if isinstance(cached, bytes):
+                    rcode = dns.rcode.to_text(cached[3] & 0x0F)
+                    self._log(client_ip, qname, qtype, "上游缓存命中", route_name, rcode, (time.monotonic() - started) * 1000)
+                    return cached
                 self._echo_dnssec_ok(query, cached)
-                if not trust_upstream_ad or not client_requests_dnssec_status or client_disables_dnssec:
+                if clear_cached_ad:
                     cached.flags &= ~dns.flags.AD
                 rcode = dns.rcode.to_text(cached.rcode())
                 self._log(client_ip, qname, qtype, "上游缓存命中", route_name, rcode, (time.monotonic() - started) * 1000)
