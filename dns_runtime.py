@@ -1221,6 +1221,21 @@ class DnsRuntime:
         )
         return response
 
+    def _query_upstream_group(self, query: dns.message.Message, group: dict) -> dns.message.Message | None:
+        last_servfail = None
+        for server in self._ordered_servers(group):
+            try:
+                response = self._query_upstream(query, group, server)
+            except UPSTREAM_QUERY_ERRORS:
+                self._record_upstream_result(group, server, success=False)
+                continue
+            self._record_upstream_result(group, server, success=True)
+            if response.rcode() == dns.rcode.SERVFAIL:
+                last_servfail = response
+                continue
+            return response
+        return last_servfail
+
     def test_upstream_group(self, group: dict) -> dict:
         def check(server: dict) -> dict:
             started = time.monotonic()
@@ -1591,24 +1606,16 @@ class DnsRuntime:
                 self._log(client_ip, qname, qtype, "上游缓存命中", route_name, rcode, (time.monotonic() - started) * 1000)
                 return cached.to_wire()
 
-            response = None
-            for server in self._ordered_servers(group):
-                try:
-                    response = self._query_upstream(query, group, server)
-                except UPSTREAM_QUERY_ERRORS:
-                    self._record_upstream_result(group, server, success=False)
-                    response = None
-                    continue
-                self._record_upstream_result(group, server, success=True)
-                break
+            response = self._query_upstream_group(query, group)
             if response is None:
                 response = self._servfail(query)
                 self._log(client_ip, qname, qtype, "上游超时", group["name"], "SERVFAIL", (time.monotonic() - started) * 1000)
             else:
                 rcode = dns.rcode.to_text(response.rcode())
-                if cache_key is not None:
+                if cache_key is not None and response.rcode() != dns.rcode.SERVFAIL:
                     self._cache_store(cache_key, response)
-                self._log(client_ip, qname, qtype, "上游转发", route_name, rcode, (time.monotonic() - started) * 1000)
+                action = "上游 SERVFAIL" if response.rcode() == dns.rcode.SERVFAIL else "上游转发"
+                self._log(client_ip, qname, qtype, action, route_name, rcode, (time.monotonic() - started) * 1000)
             self._echo_dnssec_ok(query, response)
             if not trust_upstream_ad or not client_requests_dnssec_status or client_disables_dnssec:
                 response.flags &= ~dns.flags.AD

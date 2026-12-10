@@ -163,6 +163,51 @@ def _verify_upstream_server_cooldown(runtime: DnsRuntime) -> None:
         assert second_key not in runtime._upstream_server_failures
 
 
+def _verify_upstream_servfail_fallback(runtime: DnsRuntime) -> None:
+    first = {"address": "198.51.100.20", "port": 53}
+    second = {"address": "198.51.100.21", "port": 53}
+    group = {"name": "servfail-fallback-verify", "transport": "udp", "servers": [first, second]}
+    query = dns.message.make_query("servfail-fallback.example.test", "A")
+    first_servfail = dns.message.make_response(query)
+    first_servfail.set_rcode(dns.rcode.SERVFAIL)
+    second_success = dns.message.make_response(query)
+    second_success.answer.append(dns.rrset.from_text(query.question[0].name, 30, "IN", "A", "192.0.2.21"))
+    second_servfail = dns.message.make_response(query)
+    second_servfail.set_rcode(dns.rcode.SERVFAIL)
+    nxdomain = dns.message.make_response(query)
+    nxdomain.set_rcode(dns.rcode.NXDOMAIN)
+
+    original_ordered_servers = runtime._ordered_servers
+    original_query_upstream = runtime._query_upstream
+    calls: list[str] = []
+    responses = {first["address"]: first_servfail, second["address"]: second_success}
+    runtime._ordered_servers = lambda current_group: list(current_group["servers"])
+
+    def mock_query_upstream(_query: dns.message.Message, _group: dict, server: dict) -> dns.message.Message:
+        calls.append(server["address"])
+        return responses[server["address"]]
+
+    runtime._query_upstream = mock_query_upstream
+    try:
+        assert runtime._query_upstream_group(query, group) is second_success
+        assert calls == [first["address"], second["address"]]
+        with runtime._lock:
+            assert runtime._upstream_server_key(group, first) not in runtime._upstream_server_failures
+
+        calls.clear()
+        responses[second["address"]] = second_servfail
+        assert runtime._query_upstream_group(query, group) is second_servfail
+        assert calls == [first["address"], second["address"]]
+
+        calls.clear()
+        responses[first["address"]] = nxdomain
+        assert runtime._query_upstream_group(query, group) is nxdomain
+        assert calls == [first["address"]]
+    finally:
+        runtime._ordered_servers = original_ordered_servers
+        runtime._query_upstream = original_query_upstream
+
+
 def _verify_udp_worker_pool() -> None:
     udp = dns_runtime._UDPServer(("127.0.0.1", 0), _BlockingUDPHandler, worker_count=2, queue_size=2)
     udp.release_requests = threading.Event()
@@ -735,6 +780,7 @@ def main() -> None:
     runtime = DnsRuntime(server.DB_PATH, port=0, timeout=1)
     _verify_upstream_source_parameters(runtime)
     _verify_upstream_server_cooldown(runtime)
+    _verify_upstream_servfail_fallback(runtime)
     assert runtime.info()["transports"] == ["udp", "tcp"]
     transfer_keyring_lookups: list[bool] = []
     original_transfer_keyring = runtime._transfer_tsig_keyring
@@ -1921,6 +1967,7 @@ def main() -> None:
             "asynchronous_query_logs_flush_before_state_read": True,
             "query_log_batch_deadline_race_uses_nonnegative_timeout": True,
             "upstream_server_failures_use_cooldown_and_recover": True,
+            "upstream_servfail_tries_alternate_servers": True,
             "pending_apply_and_rollback": True,
             "config_backup_restore": True,
             "fresh_database_has_no_demo_policy": True,
