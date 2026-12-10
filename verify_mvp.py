@@ -726,6 +726,8 @@ def _verify_upstream_source_parameters(runtime: DnsRuntime) -> None:
     same_query_new_id.id = (cache_query.id + 1) % 65536
     assert DnsRuntime._cache_key(cache_group, same_query_new_id) == cache_key
     assert DnsRuntime._cache_key(cache_group, dns.message.make_query("mixed.cache.example.test", "A")) != cache_key
+    binary_name = dns.name.Name((b"\xff", b"cache", b"example", b"test", b""))
+    assert DnsRuntime._cache_key(cache_group, dns.message.make_query(binary_name, "A")) is not None
     no_recursion_query = dns.message.make_query("MiXeD.cache.example.test", "A")
     no_recursion_query.flags &= ~dns.flags.RD
     assert DnsRuntime._cache_key(cache_group, no_recursion_query) != cache_key

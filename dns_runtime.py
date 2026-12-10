@@ -20,6 +20,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterator
 
@@ -38,6 +39,11 @@ import dns.rrset
 import dns.tsig
 import dns.tsigkeyring
 import dns.serial
+
+
+@lru_cache(maxsize=4096)
+def _parse_client_ip(client_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    return ipaddress.ip_address(client_ip.split("%", 1)[0])
 
 
 ACTIVE_STATUS = "启用"
@@ -762,13 +768,16 @@ class DnsRuntime:
 
     def _matching_policies(self, client_ip: str, qname: str, qtype: str, now: datetime | None = None) -> list[dict]:
         try:
-            client = ipaddress.ip_address(client_ip.split("%", 1)[0])
+            client = _parse_client_ip(client_ip)
         except ipaddress.AddressValueError:
             return []
         client_addresses = [client]
         if isinstance(client, ipaddress.IPv6Address) and client.ipv4_mapped:
             client_addresses.append(client.ipv4_mapped)
-        qname = qname.rstrip(".").encode("idna").decode("ascii").lower()
+        qname = qname.rstrip(".")
+        if not qname.isascii():
+            qname = qname.encode("idna").decode("ascii")
+        qname = qname.lower()
         local_now = now or datetime.now().astimezone()
         candidates = []
         config = self._query_config()
@@ -835,7 +844,7 @@ class DnsRuntime:
 
     def _recursion_allowed(self, client_ip: str) -> bool:
         try:
-            client = ipaddress.ip_address(client_ip.split("%", 1)[0])
+            client = _parse_client_ip(client_ip)
         except ipaddress.AddressValueError:
             return False
         addresses = [client]
@@ -1418,7 +1427,7 @@ class DnsRuntime:
         return (
             group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""),
             group.get("source_address", ""), bool(group.get("trust_dnssec_ad", False)), servers,
-            query.opcode(), query.flags, question.name.to_text(), question.rdtype, question.rdclass,
+            query.opcode(), query.flags, question.name.labels, question.rdtype, question.rdclass,
             query.edns, query.payload, query.ednsflags,
         )
 
