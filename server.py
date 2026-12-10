@@ -1855,7 +1855,7 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/api/health":
             runtime = RUNTIME.info() if RUNTIME else {"running": False, "endpoint": dns_endpoint()}
             ok = bool(RUNTIME and runtime.get("running"))
-            return self.send_json(200 if ok else 503, {"ok": ok, "version": VERSION, "mode": "local-mvp", "dns_runtime": runtime, "dnsdist_connected": False, "production_nodes_connected": False})
+            return self.send_json(200 if ok else 503, {"ok": ok, "version": VERSION, "mode": "local-mvp", "dns_runtime": runtime, "dnsdist_connected": None, "production_nodes_connected": None})
         if path not in {"/", "/index.html"}:
             return self.send_error(404)
         return super().do_GET()
@@ -2369,7 +2369,7 @@ class Handler(SimpleHTTPRequestHandler):
                 "warnings": [f"无法生成完整 dnsdist 候选配置：{exc}", "期望配置 JSON 与规则片段仍可查看；请修复上游定义后重新预览。"],
                 "config": "-- dnsdist candidate config unavailable; see the preview warnings.\n",
             }
-        return self.send_json(200, {"passed": True, "pending_count": len(pending), "policies": pending, "artifact": artifact, "engine_preview": engine_preview, "dnsdist_lab_preview": lab_config_preview, "dnsdist_connected": False, "production_nodes_connected": False})
+        return self.send_json(200, {"passed": True, "pending_count": len(pending), "policies": pending, "artifact": artifact, "engine_preview": engine_preview, "dnsdist_lab_preview": lab_config_preview, "dnsdist_connected": None, "production_nodes_connected": None})
 
     def apply_pending(self) -> None:
         stamp = now_text()
@@ -2385,7 +2385,7 @@ class Handler(SimpleHTTPRequestHandler):
                 save_revision(db, "本地 DNS 应用前", stamp)
                 db.execute("UPDATE policies SET status='启用' WHERE status='待发布' AND (expires_on='' OR expires_on>=?)", (today,))
             db.execute("INSERT INTO events(message,actor,created_at) VALUES(?,?,?)", (f"应用 {len(pending)} 条待发布策略到本机 DNS", "管理员", stamp))
-        return self.send_json(200, {"state": read_state(), "applied_count": len(pending), "production_nodes_connected": False})
+        return self.send_json(200, {"state": read_state(), "applied_count": len(pending), "production_nodes_connected": None})
 
     def rollback(self, payload: dict) -> None:
         try:

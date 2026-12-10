@@ -1036,6 +1036,7 @@ def main() -> None:
         server.RUNTIME = runtime
         status, health = _api(base, "/api/health")
         assert status == 200 and health["dns_runtime"]["running"]
+        assert health["dnsdist_connected"] is None and health["production_nodes_connected"] is None
         _verify_management_auth(base)
         status, initial = _api(base, "/api/state")
         assert status == 200 and initial["policies"] == [] and initial["upstreams"] == []
@@ -1893,6 +1894,7 @@ def main() -> None:
         http_health_fallback = dns.query.udp(dns.message.make_query("health.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         assert http_health_fallback.answer[0][0].address == "203.0.113.8"
         status, health_preview = _api(base, "/api/preview", {})
+        assert health_preview["dnsdist_connected"] is None and health_preview["production_nodes_connected"] is None
         assert status == 200 and any("仅由本机 Python DNS 运行时执行" in warning for warning in health_preview["dnsdist_lab_preview"]["warnings"])
         assert any("dnsdist 规则片段不支持时间调度" in warning and "工作时段策略验证" in warning for warning in health_preview["dnsdist_lab_preview"]["warnings"])
         assert "工作时段策略验证" not in health_preview["dnsdist_lab_preview"]["config"]
@@ -1964,6 +1966,7 @@ def main() -> None:
         assert status == 201 and expired_draft["policy"]["expired"]
         status, apply_result = _api(base, "/api/apply", {})
         assert status == 200 and apply_result["applied_count"] == 1
+        assert apply_result["production_nodes_connected"] is None
         pending_expired = next(policy for policy in apply_result["state"]["policies"] if policy["name"] == expired_draft_payload["name"])
         assert pending_expired["status"] == "待发布" and pending_expired["expired"]
         applied = dns.query.udp(dns.message.make_query("apply.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
