@@ -75,7 +75,7 @@ DNS_SIMPLE_QUERY_FLAGS = int(dns.flags.RD | dns.flags.AD | dns.flags.CD)
 DNS_FLAG_AD = int(dns.flags.AD)
 DNS_FLAG_CD = int(dns.flags.CD)
 DNS_SIMPLE_QUERY_LABEL_RE = re.compile(rb"[A-Za-z0-9_-]+\Z")
-UPSTREAM_QUERY_ERRORS = (dns.exception.DNSException, OSError, ValueError)
+UPSTREAM_QUERY_ERRORS = (dns.exception.DNSException, OSError, EOFError, ValueError)
 PROXY_V2_SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"
 _HTTPX2 = getattr(dns.query, "httpx2", None)
 if _HTTPX2:
