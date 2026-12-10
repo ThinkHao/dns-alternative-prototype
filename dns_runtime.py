@@ -815,14 +815,14 @@ class DnsRuntime:
         previous_weekday = ((weekday - 2) % 7) + 1
         return current < end and previous_weekday in weekdays
 
-    def _matching_policies(self, client_ip: str, qname: str, qtype: str, now: datetime | None = None) -> list[dict]:
+    def _matching_policies(self, client_ip: str, qname: str, qtype: str, now: datetime | None = None, config: dict | None = None) -> list[dict]:
         qname = qname.rstrip(".")
         if not qname.isascii():
             qname = qname.encode("idna").decode("ascii")
         qname = qname.lower()
         local_now = now
         candidates = []
-        config = self._query_config()
+        config = config if config is not None else self._query_config()
         exact_policies = config["exact_policies"]
         suffix_policies = config["suffix_policies"]
         matching_policies = list(exact_policies.get(qname, ()))
@@ -908,8 +908,9 @@ class DnsRuntime:
             addresses.append(client.ipv4_mapped)
         return any(address.version == network.version and address in network for address in addresses for network in self.recursion_allow_networks)
 
-    def _matching_zone(self, qname: str) -> dict | None:
-        zones_by_name = self._query_config()["zones_by_name"]
+    def _matching_zone(self, qname: str, config: dict | None = None) -> dict | None:
+        config = config if config is not None else self._query_config()
+        zones_by_name = config["zones_by_name"]
         if not zones_by_name:
             return None
         normalized = qname.rstrip(".").lower()
@@ -1750,11 +1751,15 @@ class DnsRuntime:
             return None
         query_id, flags, name_labels, qname, rdtype, _rdclass, edns, payload, ednsflags = fields
         qtype = "A" if rdtype == dns.rdatatype.A else "AAAA"
-        if self._matching_policies(client_ip, qname, qtype) or self._matching_zone(qname) is not None:
+        config = self._query_config()
+        if config["exact_policies"] or config["suffix_policies"] or self._active_blocklists():
+            if self._matching_policies(client_ip, qname, qtype, config=config):
+                return None
+        if config["zones_by_name"] and self._matching_zone(qname, config) is not None:
             return None
         if not self._recursion_allowed(client_ip):
             return None
-        group = self._get_group()
+        group = config["default_group"]
         if group is None:
             return None
 
