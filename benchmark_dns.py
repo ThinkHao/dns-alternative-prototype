@@ -12,6 +12,7 @@ import secrets
 import socket
 import time
 
+import dns.inet
 import dns.message
 import dns.query
 import dns.rcode
@@ -33,7 +34,7 @@ def _request(server: str, port: int, name: str, rdtype: int, protocol: str, time
     try:
         query = dns.message.make_query(name, rdtype)
         if protocol == "udp":
-            response = dns.query.udp(query, server, port=port, timeout=timeout)
+            response = dns.query.udp(query, server, port=port, timeout=timeout, sock=sock)
         else:
             response = dns.query.tcp(query, server, port=port, timeout=timeout, sock=sock)
         return (time.perf_counter() - started) * 1000, dns.rcode.to_text(response.rcode()), None
@@ -77,6 +78,43 @@ def _run_reused_tcp(args: argparse.Namespace, query_name, query_type: int) -> tu
             sock.close()
 
 
+def _run_reused_udp(args: argparse.Namespace, query_name, query_type: int) -> tuple[list[tuple[float, str | None, str | None]], int, float]:
+    worker_count = min(args.concurrency, args.queries)
+    sockets: list[socket.socket] = []
+    try:
+        family = dns.inet.af_for_address(args.server)
+        for _ in range(worker_count):
+            sock = socket.socket(family, socket.SOCK_DGRAM)
+            sock.setblocking(False)
+            sockets.append(sock)
+
+        warmup_failures = 0
+        for index in range(args.warmup):
+            sample = _request(args.server, args.port, query_name(index, warmup=True), query_type, "udp", args.timeout, sockets[index % worker_count])
+            warmup_failures += sample[2] is not None
+
+        started = time.perf_counter()
+
+        def run_worker(worker_index: int) -> list[tuple[float, str | None, str | None]]:
+            sock = sockets[worker_index]
+            return [
+                _request(args.server, args.port, query_name(index), query_type, "udp", args.timeout, sock)
+                for index in range(worker_index, args.queries, worker_count)
+            ]
+
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            worker_samples = list(pool.map(run_worker, range(worker_count)))
+        duration = time.perf_counter() - started
+        samples = [sample for group in worker_samples for sample in group]
+        return samples, warmup_failures, duration
+    except (OSError, ValueError) as exc:
+        failed = (0.0, None, type(exc).__name__)
+        return [failed] * args.queries, args.warmup, 0.0
+    finally:
+        for sock in sockets:
+            sock.close()
+
+
 def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
     query_type = dns.rdatatype.from_text(args.type)
     run_id = secrets.token_hex(4)
@@ -90,6 +128,8 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
 
     if protocol == "tcp" and args.tcp_connection == "reuse":
         samples, warmup_failures, duration = _run_reused_tcp(args, query_name, query_type)
+    elif protocol == "udp" and args.udp_socket == "reuse":
+        samples, warmup_failures, duration = _run_reused_udp(args, query_name, query_type)
     else:
         warmup_failures = sum(
             _request(args.server, args.port, query_name(index, warmup=True), query_type, protocol, args.timeout)[2] is not None
@@ -116,6 +156,8 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         "protocol": protocol.upper(),
         "tcp_connection_mode": args.tcp_connection if protocol == "tcp" else "not-applicable",
         "tcp_connection_setup_included": protocol == "tcp" and args.tcp_connection == "new",
+        "udp_socket_mode": args.udp_socket if protocol == "udp" else "not-applicable",
+        "udp_socket_setup_included": protocol == "udp" and args.udp_socket == "new",
         "query": f"{args.name} {args.type.upper()}",
         "queries": args.queries,
         "concurrency": args.concurrency,
@@ -139,6 +181,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=53, help="DNS UDP/TCP port")
     parser.add_argument("--protocol", choices=("udp", "tcp", "both"), default="both")
     parser.add_argument("--tcp-connection", choices=("new", "reuse"), default="new", help="open one connection per query or reuse one per worker")
+    parser.add_argument("--udp-socket", choices=("new", "reuse"), default="new", help="open one socket per query or reuse one socket per worker")
     parser.add_argument("--queries", type=_positive_int, default=1000)
     parser.add_argument("--concurrency", type=_positive_int, default=16)
     parser.add_argument("--warmup", type=int, default=12)
