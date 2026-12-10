@@ -783,7 +783,7 @@ class DnsRuntime:
         if not qname.isascii():
             qname = qname.encode("idna").decode("ascii")
         qname = qname.lower()
-        local_now = now or datetime.now().astimezone()
+        local_now = now
         candidates = []
         config = self._query_config()
         exact_policies = config["exact_policies"]
@@ -793,10 +793,13 @@ class DnsRuntime:
         for index in range(1, len(labels)):
             matching_policies.extend(suffix_policies.get(".".join(labels[index:]), ()))
         for row, network, suffix_policy, root in matching_policies:
-            if not self._schedule_is_active(row["schedule_json"], local_now):
-                continue
-            if row["expires_on"] and row["expires_on"] < local_now.date().isoformat():
-                continue
+            if row["schedule_json"] or row["expires_on"]:
+                if local_now is None:
+                    local_now = datetime.now().astimezone()
+                if not self._schedule_is_active(row["schedule_json"], local_now):
+                    continue
+                if row["expires_on"] and row["expires_on"] < local_now.date().isoformat():
+                    continue
             if not any(address.version == network.version and address in network for address in client_addresses):
                 continue
             if row["action_type"] in {"answer", "answer_aaaa", "answer_pool"}:

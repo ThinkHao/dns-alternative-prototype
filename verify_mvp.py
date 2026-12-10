@@ -803,9 +803,36 @@ def _verify_query_log_batch_size() -> None:
     assert stopped.is_set() and runtime._log_queue.unfinished_tasks == 0
 
 
+def _verify_policy_matching_skips_clock_without_temporal_rules() -> None:
+    runtime = object.__new__(DnsRuntime)
+    policy = {
+        "id": 1, "name": "warm-cache-policy", "schedule_json": "", "expires_on": "",
+        "action_type": "answer", "target": "192.0.2.1", "priority": 100,
+    }
+    runtime._query_config = lambda: {
+        "exact_policies": {"cache.example.test": [(policy, ipaddress.ip_network("127.0.0.0/8"), False, "cache.example.test")]},
+        "suffix_policies": {},
+    }
+    runtime._active_blocklists = lambda: []
+
+    class _UnexpectedClock:
+        @staticmethod
+        def now(*_args, **_kwargs):
+            raise AssertionError("政策没有排期或到期日时不应读取系统时间")
+
+    original_datetime = dns_runtime.datetime
+    dns_runtime.datetime = _UnexpectedClock
+    try:
+        matches = DnsRuntime._matching_policies(runtime, "127.0.0.1", "cache.example.test", "A")
+    finally:
+        dns_runtime.datetime = original_datetime
+    assert [match["id"] for match in matches] == [policy["id"]]
+
+
 def main() -> None:
     _verify_log_batch_deadline_race()
     _verify_query_log_batch_size()
+    _verify_policy_matching_skips_clock_without_temporal_rules()
     _verify_legacy_migration()
     _verify_query_log_retention()
     server.init_db()
@@ -2144,6 +2171,7 @@ def main() -> None:
             "policy_toggle_updates_runtime": True,
             "policy_edit_and_rollback": True,
             "weekly_policy_schedule_and_fallback": True,
+            "policy_matching_skips_clock_without_temporal_rules": True,
             "dnsdist_preview_excludes_scheduled_policies": True,
             "overnight_policy_schedule_boundaries": True,
             "policy_schedule_backup_restore": True,
