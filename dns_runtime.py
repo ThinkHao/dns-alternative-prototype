@@ -283,6 +283,7 @@ class _TCPHandler(socketserver.StreamRequestHandler):
 
     def setup(self):
         self.request.settimeout(self.timeout)
+        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         super().setup()
 
     def handle(self):
