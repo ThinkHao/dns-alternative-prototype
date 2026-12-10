@@ -464,6 +464,7 @@
     let logSearchTimer = null;
     let queryLogRetentionLimit = 2000;
     let serverStateRequestInFlight = false;
+    let loginPromptSuppressed = false;
     const API_REQUEST_TIMEOUT_MS = 5000;
     const QUERY_LOG_PAGE_SIZE = 100;
     const titles = { overview: '运行总览', policies: '解析策略', upstreams: '上游组', zones: '权威域名', nodes: '节点集群', logs: '查询日志', audit: '变更记录' };
@@ -803,7 +804,27 @@
       button.style.display = window.authRequired ? '' : 'none';
       button.textContent = window.adminAuthenticated ? '退出登录' : '管理员登录';
     }
+    function clearAuthenticatedState() {
+      window.apiConnected = false;
+      state.pending = [];
+      state.revisions = [];
+      state.analytics = null;
+      state.dns_runtime = null;
+      state.recentQps = null;
+      state.events = [];
+      state.policies = [];
+      state.upstreams = [];
+      state.zones = [];
+      state.logs = [];
+      queryLogRows = [];
+      queryLogTotal = 0;
+      queryLogPage = 1;
+      queryLogRequest += 1;
+      analyticsRequest += 1;
+      querySamples = [];
+    }
     function showAuthDialog() {
+      loginPromptSuppressed = false;
       const modal = document.getElementById('authModal');
       if (!modal.open) modal.showModal();
       document.getElementById('adminPassword').focus();
@@ -814,7 +835,12 @@
       try {
         const response = await fetch('/api/logout', {method:'POST'});
         if (!response.ok) throw new Error('退出登录失败');
-        await loadServerState();
+        loginPromptSuppressed = true;
+        syncAuthControl({auth_required:window.authRequired, authenticated:false});
+        clearAuthenticatedState();
+        document.getElementById('runtimeStatus').textContent = '已退出登录';
+        render();
+        toast('已退出登录');
       } catch (error) { toast(error.message); }
     }
     async function submitAdminLogin(event) {
@@ -827,6 +853,7 @@
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || '登录失败');
         passwordInput.value = '';
+        loginPromptSuppressed = false;
         document.getElementById('authModal').close();
         await loadServerState();
       } catch (exception) { error.textContent = exception.message; }
@@ -847,17 +874,13 @@
         const session = await sessionResponse.json();
         syncAuthControl(session);
         if (window.authRequired && !window.adminAuthenticated) {
-          window.apiConnected = false;
-          queryLogRows = [];
-          queryLogTotal = 0;
-          state.analytics = null;
-          state.dns_runtime = null;
-          state.recentQps = null;
+          clearAuthenticatedState();
           document.getElementById('runtimeStatus').textContent = '需要管理员登录';
           render();
-          showAuthDialog();
+          if (!loginPromptSuppressed) showAuthDialog();
           return;
         }
+        loginPromptSuppressed = false;
         if (document.getElementById('authModal').open) document.getElementById('authModal').close();
         const response = await fetchWithTimeout('/api/state', {cache:'no-store'});
         if (!response.ok) throw new Error('本机 API 不可用');
