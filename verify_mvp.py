@@ -441,6 +441,20 @@ def _verify_runtime_log_timestamp_second_cache() -> None:
     assert parsed.tzinfo is not None and parsed.microsecond == 0
 
 
+def _verify_empty_authoritative_zone_fast_path() -> None:
+    runtime = object.__new__(DnsRuntime)
+    runtime._query_config = lambda: {"zones_by_name": {}}
+
+    class _UnexpectedName(str):
+        def rstrip(self, *_args):
+            raise AssertionError("无权威区域时不应规范化或拆分查询名称")
+
+    assert DnsRuntime._matching_zone(runtime, _UnexpectedName("www.example.test")) is None
+    zone = {"name": "example.test"}
+    runtime._query_config = lambda: {"zones_by_name": {"example.test": zone}}
+    assert DnsRuntime._matching_zone(runtime, "www.example.test.") is zone
+
+
 def _verify_proxy_protocol_v2() -> None:
     for protocol in (0x1, 0x2):
         header = _proxy_v2_header("198.51.100.42", "127.0.0.1", protocol)
@@ -861,6 +875,7 @@ def _verify_policy_matching_skips_clock_without_temporal_rules() -> None:
 
 def main() -> None:
     _verify_runtime_log_timestamp_second_cache()
+    _verify_empty_authoritative_zone_fast_path()
     _verify_log_batch_deadline_race()
     _verify_query_log_batch_size()
     _verify_policy_matching_skips_clock_without_temporal_rules()
@@ -2289,6 +2304,7 @@ def main() -> None:
             "query_analytics_windows_top_domains_clients_and_response_codes": True,
             "parallel_dns_queries_write_logs_without_lock_errors": True,
             "runtime_log_timestamp_second_cache_preserves_local_iso_time": True,
+            "empty_authoritative_zone_matching_fast_path": True,
             "asynchronous_query_logs_flush_before_state_read": True,
             "live_dashboard_and_paginated_logs_do_not_wait_for_log_writer": True,
             "query_log_batch_deadline_race_uses_nonnegative_timeout": True,

@@ -909,8 +909,10 @@ class DnsRuntime:
         return any(address.version == network.version and address in network for address in addresses for network in self.recursion_allow_networks)
 
     def _matching_zone(self, qname: str) -> dict | None:
-        normalized = qname.rstrip(".").lower()
         zones_by_name = self._query_config()["zones_by_name"]
+        if not zones_by_name:
+            return None
+        normalized = qname.rstrip(".").lower()
         labels = normalized.split(".")
         for index in range(len(labels)):
             zone = zones_by_name.get(".".join(labels[index:]))
