@@ -731,6 +731,19 @@ def read_state() -> dict:
     return {"policies": policies, "upstreams": upstreams, "upstream_stats": upstream_stats, "zones": zones, "blocklists": blocklists, "logs": logs, "events": events, "revision": revision, "revisions": revisions, "version": VERSION, "mode": "local-mvp", "dns_runtime": dns_runtime}
 
 
+def read_live_state() -> dict:
+    if RUNTIME:
+        RUNTIME.flush_logs()
+    with connect() as db:
+        logs = [
+            [row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]]
+            for row in db.execute("SELECT * FROM query_logs ORDER BY id DESC LIMIT 5")
+        ]
+    dns_runtime = RUNTIME.info() if RUNTIME else {"running": False, "host": DNS_HOST, "port": DNS_PORT, "endpoint": dns_endpoint(), "transports": [], "query_count": 0}
+    upstream_stats = RUNTIME.upstream_stats() if RUNTIME else []
+    return {"logs": logs, "upstream_stats": upstream_stats, "version": VERSION, "dns_runtime": dns_runtime}
+
+
 def query_analytics(hours: int) -> dict:
     if RUNTIME:
         RUNTIME.flush_logs()
@@ -1817,6 +1830,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(200, query_analytics(hours))
         if path == "/api/state":
             return self.send_json(200, read_state())
+        if path == "/api/live-state":
+            return self.send_json(200, read_live_state())
         match = re.fullmatch(r"/api/zones/(\d+)/export", path)
         if match:
             with connect() as db:

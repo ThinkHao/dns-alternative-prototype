@@ -429,6 +429,7 @@
 
   <script>
     const state = {
+      version: 'dev',
       pending: [],
       revisions: [],
       analytics: null,
@@ -466,6 +467,10 @@
     let logSearchTimer = null;
     let queryLogRetentionLimit = 2000;
     let serverStateRequestInFlight = false;
+    let runtimeStateRequestInFlight = false;
+    let lastFullStateRefreshAt = 0;
+    let lastQueryLogsRefreshAt = 0;
+    let lastQueryAnalyticsRefreshAt = 0;
     let loginPromptSuppressed = false;
     const API_REQUEST_TIMEOUT_MS = 5000;
     const QUERY_LOG_PAGE_SIZE = 100;
@@ -540,6 +545,7 @@
     }
     async function loadQueryAnalytics() {
       const requestId = ++analyticsRequest;
+      lastQueryAnalyticsRefreshAt = performance.now();
       if (!window.apiConnected) { state.analytics = null; render(); return; }
       const hours = document.getElementById('analyticsHours').value;
       try {
@@ -553,6 +559,7 @@
     }
     async function loadQueryLogs(resetPage = false) {
       const requestId = ++queryLogRequest;
+      lastQueryLogsRefreshAt = performance.now();
       if (resetPage) queryLogPage = 1;
       if (!window.apiConnected) { queryLogRows = []; queryLogTotal = 0; render(); return; }
       const query = document.getElementById('logFilter').value.trim();
@@ -809,16 +816,38 @@
     }
     function editUpstream(name) { openUpstreamModal(name); }
     function closeUpstreamModal() { document.getElementById('upstreamModal').close(); }
-    function applyServerState(serverState) {
-      state.policies = serverState.policies;
-      state.upstreams = serverState.upstreams || [];
-      state.upstream_stats = serverState.upstream_stats || [];
-      state.zones = serverState.zones || [];
-      state.blocklists = serverState.blocklists || [];
-      state.logs = serverState.logs || [];
-      state.events = serverState.events || [];
-      state.revisions = serverState.revisions || [];
-      state.dns_runtime = serverState.dns_runtime || {};
+    function renderLiveState() {
+      const runtime = state.dns_runtime || {};
+      const running = Boolean(runtime.running);
+      document.querySelector('.runtime').textContent = `DNS ${state.version || 'dev'} · ${new Date().toLocaleString('zh-CN', {hour12:false})}`;
+      if (document.querySelector('[data-view="overview"]:not(.hidden)')) {
+        document.getElementById('overviewQps').textContent = state.recentQps === null ? '—' : state.recentQps.toFixed(2);
+        document.getElementById('overviewQpsFoot').textContent = !window.apiConnected ? 'API 未连接' : !running ? 'DNS 服务未运行' : state.recentQps === null ? '采样中，约 5 秒后显示' : '最近 5 秒平均';
+        document.getElementById('overviewDnsStatus').textContent = !window.apiConnected ? '未连接' : running ? '运行中' : '已停止';
+        document.getElementById('overviewDnsStatus').className = `metric-value${running ? ' good' : ''}`;
+        document.getElementById('overviewDnsEndpoint').textContent = runtime.endpoint || '—';
+        document.getElementById('overviewListener').textContent = runtime.endpoint || '—';
+        document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? 'API 未连接' : running ? '运行中' : '已停止';
+        document.getElementById('overviewCacheEntries').textContent = window.apiConnected ? Number(runtime.cache_entries || 0).toLocaleString('zh-CN') : '—';
+        document.getElementById('clearCacheButton').disabled = !window.apiConnected || !running;
+        document.getElementById('overviewDnsTransports').textContent = window.apiConnected && runtime.transports?.length ? runtime.transports.map(value => value.toUpperCase()).join(' / ') : '—';
+        document.getElementById('overviewQueryCount').textContent = window.apiConnected ? Number(runtime.query_count || 0).toLocaleString('zh-CN') : '—';
+        document.getElementById('overviewLogs').innerHTML = window.apiConnected && state.logs.length ? state.logs.slice(0, 5).map(row => `<tr><td>${esc(shortLogTime(row[0]))}</td><td class="name">${esc(row[2])}<span class="sub">${esc(row[1])}</span></td><td>${esc(row[3])}<span class="sub">${esc(row[4])} · ${esc(row[5])} · ${esc(row[7])}</span></td><td>${esc(row[6])}</td></tr>`).join('') : `<tr><td colspan="4" class="empty">${window.apiConnected ? '暂无查询记录' : '连接并登录 API 后显示真实查询记录'}</td></tr>`;
+        document.getElementById('overviewDataLabel').textContent = window.apiConnected ? '本机实时数据' : window.authRequired && !window.adminAuthenticated ? '需要管理员登录' : '实时数据不可用';
+        document.getElementById('overviewDataNote').textContent = window.apiConnected ? 'QPS 根据本机 DNS 进程计数计算；请求列表来自本机查询日志。' : window.authRequired && !window.adminAuthenticated ? '登录后读取 DNS 运行状态、策略和查询日志。' : '管理 API 尚未响应；当前不显示模拟运行数据。';
+      }
+      if (document.querySelector('[data-view="upstreams"]:not(.hidden)')) {
+        const upstreamList = state.upstreams || [];
+        document.getElementById('upstreamTable').innerHTML = upstreamList.length ? upstreamList.map(renderUpstreamRow).join('') : '<tr><td colspan="5" class="empty">尚未配置上游组；请添加至少一个组并设置默认回退</td></tr>';
+      }
+      const dns = state.dns_runtime;
+      document.getElementById('runtimeStatus').textContent = !window.apiConnected ? '本机 API 未连接' : dns?.running ? `本机 API 在线 · DNS ${dns.endpoint}` : '本机 API 在线 · DNS 未监听';
+    }
+    function applyLiveState(liveState, renderImmediately = true) {
+      state.version = liveState.version || state.version || 'dev';
+      state.dns_runtime = liveState.dns_runtime || {};
+      state.upstream_stats = liveState.upstream_stats || [];
+      state.logs = liveState.logs || [];
       const sampleTime = performance.now();
       const queryCount = Number(state.dns_runtime.query_count || 0);
       if (!state.dns_runtime.running) querySamples = [];
@@ -828,13 +857,21 @@
       const baseline = [...querySamples].reverse().find(sample => sampleTime - sample.time >= 5000);
       state.recentQps = state.dns_runtime.running && baseline ? (queryCount - baseline.count) / ((sampleTime - baseline.time) / 1000) : null;
       window.apiConnected = true;
+      if (renderImmediately) renderLiveState();
+    }
+    function applyServerState(serverState) {
+      state.policies = serverState.policies;
+      state.upstreams = serverState.upstreams || [];
+      state.zones = serverState.zones || [];
+      state.blocklists = serverState.blocklists || [];
+      state.events = serverState.events || [];
+      state.revisions = serverState.revisions || [];
+      lastFullStateRefreshAt = performance.now();
       state.pending = state.policies.filter(policy => policy.status === '待发布' && !policy.expired).map(policy => ({
         name: policy.name, domain: policy.domain, network: policy.network, line: policy.line, action_type:policy.action_type, priority:policy.priority,
         target: policy.target, ttl: policy.ttl_seconds
       }));
-      const dns = serverState.dns_runtime;
-      document.getElementById('runtimeStatus').textContent = dns?.running ? `本机 API 在线 · DNS ${dns.endpoint}` : '本机 API 在线 · DNS 未监听';
-      document.querySelector('.runtime').textContent = `DNS ${serverState.version || 'dev'} · ${new Date().toLocaleString('zh-CN', {hour12:false})}`;
+      applyLiveState(serverState, false);
       render();
     }
     function syncAuthControl(session) {
@@ -906,9 +943,40 @@
       try { return await fetch(url, {...options, signal:controller.signal}); }
       finally { window.clearTimeout(timeout); }
     }
+    async function loadLiveState() {
+      if (serverStateRequestInFlight || runtimeStateRequestInFlight) return;
+      if (!window.apiConnected || (window.authRequired && !window.adminAuthenticated)) return loadServerState();
+      runtimeStateRequestInFlight = true;
+      try {
+        const response = await fetchWithTimeout('/api/live-state', {cache:'no-store'});
+        if (response.status === 401) {
+          window.apiConnected = false;
+          await loadServerState();
+          return;
+        }
+        if (!response.ok) throw new Error('本机 API 不可用');
+        applyLiveState(await response.json());
+        if (document.querySelector('[data-view="logs"]:not(.hidden)')) {
+          const now = performance.now();
+          if (now - lastQueryLogsRefreshAt >= 15000) await loadQueryLogs();
+          if (now - lastQueryAnalyticsRefreshAt >= 60000) await loadQueryAnalytics();
+        }
+      } catch (error) {
+        window.apiConnected = false;
+        queryLogRows = [];
+        queryLogTotal = 0;
+        state.analytics = null;
+        state.dns_runtime = null;
+        state.recentQps = null;
+        querySamples = [];
+        document.getElementById('runtimeStatus').textContent = error.name === 'AbortError' ? '本机 API 响应超时' : '本机 API 未连接';
+        renderLiveState();
+      } finally { runtimeStateRequestInFlight = false; }
+    }
     async function loadServerState() {
       if (serverStateRequestInFlight) return;
       serverStateRequestInFlight = true;
+      lastFullStateRefreshAt = performance.now();
       if (!window.apiConnected) document.getElementById('runtimeStatus').textContent = '正在连接本机 API';
       try {
         const sessionResponse = await fetchWithTimeout('/api/session', {cache:'no-store'});
@@ -1439,7 +1507,9 @@
     render();
     loadServerState().then(() => { window.apiConnected = document.getElementById('runtimeStatus').textContent.includes('API 在线'); });
     window.setInterval(() => {
-      if (!document.hidden) loadServerState();
+      if (document.hidden) return;
+      if (!window.apiConnected || performance.now() - lastFullStateRefreshAt >= 60000) loadServerState();
+      else loadLiveState();
     }, 5000);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) loadServerState();

@@ -534,6 +534,7 @@ def _verify_management_auth(base: str) -> None:
         status, session, _ = _auth_api(opener, base, "/api/session")
         assert status == 200 and session == {"auth_required": True, "authenticated": False}
         assert _auth_api(opener, base, "/api/state")[0] == 401
+        assert _auth_api(opener, base, "/api/live-state")[0] == 401
         assert _auth_api(opener, base, "/api/config/export")[0] == 401
         assert _auth_api(opener, base, "/api/logs")[0] == 401
         assert _auth_api(opener, base, "/api/upstreams/test", {"name": "auth-probe", "servers": ["127.0.0.1"]})[0] == 401
@@ -714,6 +715,7 @@ def main() -> None:
     assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
     assert "if (!document.hidden) loadServerState();" in console_html and "visibilitychange" in console_html
+    assert "loadLiveState" in console_html and "/api/live-state" in console_html
     assert "recursor-01" not in console_html and "nodeTable" not in console_html
     try:
         DnsRuntime(server.DB_PATH, port=0, recursion_allow_cidrs=("not-a-cidr",))
@@ -848,6 +850,10 @@ def main() -> None:
         status, initial = _api(base, "/api/state")
         assert status == 200 and initial["policies"] == [] and initial["upstreams"] == []
         assert initial["upstream_stats"] == []
+        status, initial_live = _api(base, "/api/live-state")
+        assert status == 200 and initial_live["dns_runtime"]["running"] and initial_live["logs"] == []
+        assert set(initial_live) == {"logs", "upstream_stats", "version", "dns_runtime"}
+        assert len(initial_live["logs"]) <= 5
         config_before_upstream = runtime._query_config()
 
         status, _ = _api(base, "/api/upstreams", {"name": "lab-upstream", "servers": [{"address": "127.0.0.1", "port": mock_port}], "source_address": "127.0.0.1", "is_default": True})
@@ -869,10 +875,12 @@ def main() -> None:
         stats_query = dns.message.make_query("upstream-stats-live.example.test", "A")
         stats_answer = dns.query.udp(stats_query, "127.0.0.1", port=runtime.port, timeout=2)
         assert stats_answer.answer[0][0].address == "203.0.113.8"
-        status, forwarded_stats_state = _api(base, "/api/state")
+        status, forwarded_stats_state = _api(base, "/api/live-state")
         forwarded_stats = next(item for item in forwarded_stats_state["upstream_stats"] if item["group_name"] == "lab-upstream")
         assert status == 200 and forwarded_stats["attempts"] == 1 and forwarded_stats["responses"] == 1
         assert forwarded_stats["last_rcode"] == "NOERROR" and forwarded_stats["last_latency_ms"] is not None
+        assert set(forwarded_stats_state) == {"logs", "upstream_stats", "version", "dns_runtime"}
+        assert len(forwarded_stats_state["logs"]) <= 5
         status, _ = _api(base, "/api/upstreams", {"name": "ipv6-upstream", "servers": [f"[::1]:{mock_ipv6_port}"]})
         assert status == 201
         status, tls_group_result = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test", "source_address": "127.0.0.2", "egress_line": "中国联通", "trust_dnssec_ad": True})
