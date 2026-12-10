@@ -63,10 +63,15 @@ DNS_QUERY_DURATION_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1
 DNS_QUERY_DURATION_TRANSPORTS = ("udp", "tcp", "dot", "doh")
 DNS_UPSTREAM_QUERY_TRANSPORTS = ("udp", "tls", "doh")
 DNS_QUERY_LOG_BATCH_WINDOW_SECONDS = 0.02
+DNS_QUERY_LOG_BATCH_SIZE = 256
 UDP_WORKER_COUNT = 32
 UDP_QUEUE_SIZE = 256
 TCP_WORKER_COUNT = 32
 TCP_QUEUE_SIZE = 128
+DNS_SIMPLE_QUERY_FLAGS = int(dns.flags.RD | dns.flags.AD | dns.flags.CD)
+DNS_FLAG_AD = int(dns.flags.AD)
+DNS_FLAG_CD = int(dns.flags.CD)
+DNS_SIMPLE_QUERY_LABEL_RE = re.compile(rb"[A-Za-z0-9_-]+\Z")
 UPSTREAM_QUERY_ERRORS = (dns.exception.DNSException, OSError, ValueError)
 PROXY_V2_SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"
 _HTTPX2 = getattr(dns.query, "httpx2", None)
@@ -1412,6 +1417,25 @@ class DnsRuntime:
         return addresses[offset:] + addresses[:offset]
 
     @staticmethod
+    def _cache_key_from_fields(
+        group: dict,
+        opcode: int,
+        flags: int,
+        name_labels: tuple[bytes, ...],
+        rdtype: int,
+        rdclass: int,
+        edns: int,
+        payload: int,
+        ednsflags: int,
+    ) -> tuple:
+        servers = tuple((server["address"], server["port"], server.get("bootstrap_address", "")) for server in group["servers"])
+        return (
+            group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""),
+            group.get("source_address", ""), bool(group.get("trust_dnssec_ad", False)), servers,
+            opcode, flags, name_labels, rdtype, rdclass, edns, payload, ednsflags,
+        )
+
+    @staticmethod
     def _cache_key(group: dict, query: dns.message.Message) -> tuple | None:
         if (
             DnsRuntime._has_message_signature(query)
@@ -1423,13 +1447,80 @@ class DnsRuntime:
         ):
             return None
         question = query.question[0]
-        servers = tuple((server["address"], server["port"], server.get("bootstrap_address", "")) for server in group["servers"])
-        return (
-            group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""),
-            group.get("source_address", ""), bool(group.get("trust_dnssec_ad", False)), servers,
-            query.opcode(), query.flags, question.name.labels, question.rdtype, question.rdclass,
-            query.edns, query.payload, query.ednsflags,
+        return DnsRuntime._cache_key_from_fields(
+            group,
+            query.opcode(),
+            query.flags,
+            question.name.labels,
+            question.rdtype,
+            question.rdclass,
+            query.edns,
+            query.payload,
+            query.ednsflags,
         )
+
+    @staticmethod
+    def _simple_query_fields(wire: bytes) -> tuple | None:
+        if len(wire) < 17:
+            return None
+        query_id, flags, question_count, answer_count, authority_count, additional_count = struct.unpack_from("!6H", wire)
+        if (
+            flags & 0x8000
+            or flags & 0x7800
+            or flags & ~DNS_SIMPLE_QUERY_FLAGS
+            or question_count != 1
+            or answer_count
+            or authority_count
+            or additional_count > 1
+        ):
+            return None
+
+        offset = 12
+        labels = []
+        name_length = 1
+        terminated = False
+        while offset < len(wire):
+            label_length = wire[offset]
+            offset += 1
+            if label_length == 0:
+                terminated = True
+                break
+            if label_length & 0xC0 or label_length > 63 or offset + label_length > len(wire):
+                return None
+            label = wire[offset:offset + label_length]
+            if DNS_SIMPLE_QUERY_LABEL_RE.fullmatch(label) is None:
+                return None
+            labels.append(label)
+            name_length += label_length + 1
+            if name_length > 255:
+                return None
+            offset += label_length
+        if not terminated or offset + 4 > len(wire):
+            return None
+
+        rdtype, rdclass = struct.unpack_from("!HH", wire, offset)
+        offset += 4
+        if rdtype not in (dns.rdatatype.A, dns.rdatatype.AAAA) or rdclass != dns.rdataclass.IN:
+            return None
+
+        edns = -1
+        payload = 0
+        ednsflags = 0
+        if additional_count == 0:
+            if offset != len(wire):
+                return None
+        else:
+            if len(wire) - offset != 11 or wire[offset] != 0:
+                return None
+            opt_type, payload, opt_ttl, option_length = struct.unpack_from("!HHIH", wire, offset + 1)
+            extended_rcode = (opt_ttl >> 24) & 0xFF
+            edns = (opt_ttl >> 16) & 0xFF
+            ednsflags = opt_ttl & 0xFFFF
+            if opt_type != dns.rdatatype.OPT or option_length != 0 or extended_rcode or edns or ednsflags:
+                return None
+
+        qname = ".".join(label.decode("ascii") for label in labels)
+        return query_id, flags, tuple(labels) + (b"",), qname, rdtype, rdclass, edns, payload, ednsflags
 
     @staticmethod
     def _echo_dnssec_ok(query: dns.message.Message, response: dns.message.Message) -> None:
@@ -1488,17 +1579,19 @@ class DnsRuntime:
             for rrset in message.additional
         )
 
-    def _cache_get(self, key: tuple, query_id: int, *, fast_wire: bool = False, clear_ad: bool = False) -> dns.message.Message | bytes | None:
+    def _cache_get(self, key: tuple, query_id: int, *, fast_wire: bool = False, clear_ad: bool = False, count_miss: bool = True) -> dns.message.Message | bytes | None:
         now = time.monotonic()
         with self._lock:
             cached = self._response_cache.get(key)
             if cached is None:
-                self._cache_misses += 1
+                if count_miss:
+                    self._cache_misses += 1
                 return None
             wire, ttl_offsets, stored_at, expires_at, response_has_no_edns = cached
             if expires_at <= now:
                 self._response_cache.pop(key, None)
-                self._cache_misses += 1
+                if count_miss:
+                    self._cache_misses += 1
                 return None
             self._response_cache.move_to_end(key)
             self._cache_hits += 1
@@ -1510,7 +1603,7 @@ class DnsRuntime:
                 ttl = struct.unpack_from("!I", response_wire, ttl_offset)[0]
                 struct.pack_into("!I", response_wire, ttl_offset, max(0, ttl - elapsed))
             if clear_ad:
-                flags = struct.unpack_from("!H", response_wire, 2)[0] & ~dns.flags.AD
+                flags = struct.unpack_from("!H", response_wire, 2)[0] & ~DNS_FLAG_AD
                 struct.pack_into("!H", response_wire, 2, flags)
             return bytes(response_wire)
         response = dns.message.from_wire(wire)
@@ -1573,6 +1666,52 @@ class DnsRuntime:
         response.set_rcode(dns.rcode.SERVFAIL)
         return response
 
+    def _answer_simple_cache_hit(self, wire: bytes, client_ip: str, started: float) -> bytes | None:
+        fields = self._simple_query_fields(wire)
+        if fields is None:
+            return None
+        query_id, flags, name_labels, qname, rdtype, _rdclass, edns, payload, ednsflags = fields
+        qtype = "A" if rdtype == dns.rdatatype.A else "AAAA"
+        if self._matching_policies(client_ip, qname, qtype) or self._matching_zone(qname) is not None:
+            return None
+        if not self._recursion_allowed(client_ip):
+            return None
+        group = self._get_group()
+        if group is None:
+            return None
+
+        trust_upstream_ad = bool(group.get("trust_dnssec_ad", False)) and group.get("transport", "udp") in {"tls", "doh"}
+        client_disables_dnssec = bool(flags & DNS_FLAG_CD)
+        client_requests_dnssec_status = bool(flags & DNS_FLAG_AD)
+        cache_flags = flags
+        if trust_upstream_ad:
+            if client_disables_dnssec:
+                cache_flags &= ~DNS_FLAG_AD
+            else:
+                cache_flags |= DNS_FLAG_AD
+        key = self._cache_key_from_fields(
+            group, 0, cache_flags, name_labels, rdtype, dns.rdataclass.IN, edns, payload, ednsflags,
+        )
+        clear_cached_ad = not trust_upstream_ad or not client_requests_dnssec_status or client_disables_dnssec
+        cached = self._cache_get(
+            key,
+            query_id,
+            fast_wire=edns < 0,
+            clear_ad=clear_cached_ad,
+            count_miss=False,
+        )
+        if cached is None:
+            return None
+        if isinstance(cached, bytes):
+            rcode = dns.rcode.to_text(cached[3] & 0x0F)
+            self._log(client_ip, qname, qtype, "上游缓存命中", "默认上游", rcode, (time.monotonic() - started) * 1000)
+            return cached
+        if clear_cached_ad:
+            cached.flags &= ~DNS_FLAG_AD
+        rcode = dns.rcode.to_text(cached.rcode())
+        self._log(client_ip, qname, qtype, "上游缓存命中", "默认上游", rcode, (time.monotonic() - started) * 1000)
+        return cached.to_wire()
+
     def _log(self, client_ip: str, qname: str, qtype: str, action: str, target: str, rcode: str, elapsed_ms: float) -> None:
         values = (client_ip, qname, qtype, action, target, rcode, round(elapsed_ms, 2), now_text())
         with self._log_lock:
@@ -1607,7 +1746,7 @@ class DnsRuntime:
             batch = [value]
             control = None
             deadline = time.monotonic() + DNS_QUERY_LOG_BATCH_WINDOW_SECONDS
-            while len(batch) < 64 and time.monotonic() < deadline:
+            while len(batch) < DNS_QUERY_LOG_BATCH_SIZE and time.monotonic() < deadline:
                 try:
                     next_kind, next_value = self._log_queue.get(timeout=max(0.0, deadline - time.monotonic()))
                 except queue.Empty:
@@ -1656,6 +1795,9 @@ class DnsRuntime:
     def _answer(self, wire: bytes, client_ip: str) -> bytes | None:
         started = time.monotonic()
         try:
+            cached = self._answer_simple_cache_hit(wire, client_ip, started)
+            if cached is not None:
+                return cached
             query = dns.message.from_wire(wire)
             if query.opcode() != dns.opcode.QUERY or len(query.question) != 1:
                 response = dns.message.make_response(query, recursion_available=False)

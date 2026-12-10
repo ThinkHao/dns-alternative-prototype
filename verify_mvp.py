@@ -722,12 +722,20 @@ def _verify_upstream_source_parameters(runtime: DnsRuntime) -> None:
 
     cache_query = dns.message.make_query("MiXeD.cache.example.test", "A")
     cache_key = DnsRuntime._cache_key(cache_group, cache_query)
+    simple_fields = DnsRuntime._simple_query_fields(cache_query.to_wire())
+    assert simple_fields is not None
+    assert simple_fields[2] == cache_query.question[0].name.labels
+    assert DnsRuntime._cache_key_from_fields(
+        cache_group, 0, simple_fields[1], simple_fields[2], simple_fields[4], simple_fields[5],
+        simple_fields[6], simple_fields[7], simple_fields[8],
+    ) == cache_key
     same_query_new_id = dns.message.make_query("MiXeD.cache.example.test", "A")
     same_query_new_id.id = (cache_query.id + 1) % 65536
     assert DnsRuntime._cache_key(cache_group, same_query_new_id) == cache_key
     assert DnsRuntime._cache_key(cache_group, dns.message.make_query("mixed.cache.example.test", "A")) != cache_key
     binary_name = dns.name.Name((b"\xff", b"cache", b"example", b"test", b""))
     assert DnsRuntime._cache_key(cache_group, dns.message.make_query(binary_name, "A")) is not None
+    assert DnsRuntime._simple_query_fields(dns.message.make_query(binary_name, "A").to_wire()) is None
     no_recursion_query = dns.message.make_query("MiXeD.cache.example.test", "A")
     no_recursion_query.flags &= ~dns.flags.RD
     assert DnsRuntime._cache_key(cache_group, no_recursion_query) != cache_key
@@ -739,12 +747,21 @@ def _verify_upstream_source_parameters(runtime: DnsRuntime) -> None:
     assert DnsRuntime._cache_key(cache_group, authenticated_data_query) != cache_key
     plain_edns_query = dns.message.make_query("MiXeD.cache.example.test", "A")
     plain_edns_query.use_edns(edns=0)
+    plain_edns_fields = DnsRuntime._simple_query_fields(plain_edns_query.to_wire())
+    assert plain_edns_fields is not None
+    assert DnsRuntime._cache_key_from_fields(
+        cache_group, 0, plain_edns_fields[1], plain_edns_fields[2], plain_edns_fields[4], plain_edns_fields[5],
+        plain_edns_fields[6], plain_edns_fields[7], plain_edns_fields[8],
+    ) == DnsRuntime._cache_key(cache_group, plain_edns_query)
     dnssec_edns_query = dns.message.make_query("MiXeD.cache.example.test", "A")
     dnssec_edns_query.use_edns(edns=0, ednsflags=dns.flags.DO)
+    assert DnsRuntime._simple_query_fields(dnssec_edns_query.to_wire()) is None
     assert DnsRuntime._cache_key(cache_group, plain_edns_query) != DnsRuntime._cache_key(cache_group, dnssec_edns_query)
     additional_query = dns.message.make_query("MiXeD.cache.example.test", "A")
-    additional_query.additional.append(dns.rrset.from_text("glue.cache.example.test", 30, "IN", "A", "192.0.2.1"))
+    additional_query.additional.append(dns.rrset.from_text("glue.cache.example.test.", 30, "IN", "A", "192.0.2.1"))
     assert DnsRuntime._cache_key(cache_group, additional_query) is None
+    assert DnsRuntime._simple_query_fields(additional_query.to_wire()) is None
+    assert DnsRuntime._simple_query_fields(dns.message.make_query("cache.example.test", "TXT").to_wire()) is None
 
 
 def _verify_log_batch_deadline_race() -> None:
@@ -767,8 +784,28 @@ def _verify_log_batch_deadline_race() -> None:
     assert runtime._log_queue.unfinished_tasks == 0
 
 
+def _verify_query_log_batch_size() -> None:
+    runtime = object.__new__(DnsRuntime)
+    runtime._log_queue = queue.Queue()
+    for index in range(300):
+        runtime._log_queue.put(("log", (index,)))
+    stopped = threading.Event()
+    runtime._log_queue.put(("stop", stopped))
+    batches: list[int] = []
+    runtime._write_log_batch = lambda batch: batches.append(len(batch))
+    original_time = dns_runtime.time
+    dns_runtime.time = SimpleNamespace(monotonic=lambda: 0.0)
+    try:
+        runtime._log_loop()
+    finally:
+        dns_runtime.time = original_time
+    assert batches == [dns_runtime.DNS_QUERY_LOG_BATCH_SIZE, 300 - dns_runtime.DNS_QUERY_LOG_BATCH_SIZE]
+    assert stopped.is_set() and runtime._log_queue.unfinished_tasks == 0
+
+
 def main() -> None:
     _verify_log_batch_deadline_race()
+    _verify_query_log_batch_size()
     _verify_legacy_migration()
     _verify_query_log_retention()
     server.init_db()
@@ -1179,6 +1216,15 @@ def main() -> None:
         fast_cached_wire = runtime._cache_get(cache_key, cache_second_query.id, fast_wire=True)
         assert isinstance(fast_cached_wire, bytes)
         assert dns.message.from_wire(fast_cached_wire).id == cache_second_query.id
+        edns_cache_query = dns.message.make_query("edns-cache.example.test", "A")
+        edns_cache_query.use_edns(edns=0)
+        edns_cache_first = dns.query.udp(edns_cache_query, "127.0.0.1", port=runtime.port, timeout=2)
+        edns_cache_second_query = dns.message.make_query("edns-cache.example.test", "A")
+        edns_cache_second_query.use_edns(edns=0)
+        edns_cache_second_query.id = (edns_cache_query.id + 1) % 65536
+        edns_cache_second = dns.query.udp(edns_cache_second_query, "127.0.0.1", port=runtime.port, timeout=2)
+        assert edns_cache_first.answer[0][0].address == edns_cache_second.answer[0][0].address == "203.0.113.8"
+        assert edns_cache_second.id == edns_cache_second_query.id
         with runtime._lock:
             runtime._response_cache[cache_key] = (wire, ttl_offsets, stored_at, time.monotonic() - 1, response_has_no_edns)
         cache_misses_before_expiry = runtime.info()["cache_misses"]
@@ -1241,6 +1287,9 @@ def main() -> None:
         fixed_id = created["policy"]["id"]
         status, _ = _api(base, f"/api/policies/{fixed_id}/enable", {})
         assert status == 200
+        assert runtime._answer_simple_cache_hit(
+            dns.message.make_query("fixed.example.test", "A").to_wire(), "127.0.0.1", time.monotonic(),
+        ) is None
         assert runtime._matching_policies("::ffff:127.0.0.1", "fixed.example.test", "A")[0]["id"] == fixed_id
         status, mapped_policy = _api(base, "/api/policies", {"name": "映射地址匹配验证", "domain": "mapped.example.test", "network": "::ffff:7f00:1/128", "line": "内网", "action_type": "answer", "target": "198.51.100.47", "priority": 520, "ttl": 30})
         assert status == 201 and ipaddress.ip_network(mapped_policy["policy"]["network"], strict=False) == ipaddress.ip_network("::ffff:127.0.0.1/128")
