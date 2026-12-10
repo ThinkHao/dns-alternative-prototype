@@ -703,6 +703,17 @@ def main() -> None:
     runtime = DnsRuntime(server.DB_PATH, port=0, timeout=1)
     _verify_upstream_source_parameters(runtime)
     assert runtime.info()["transports"] == ["udp", "tcp"]
+    transfer_keyring_lookups: list[bool] = []
+    original_transfer_keyring = runtime._transfer_tsig_keyring
+
+    def track_transfer_keyring() -> dict:
+        transfer_keyring_lookups.append(True)
+        return original_transfer_keyring()
+
+    runtime._transfer_tsig_keyring = track_transfer_keyring
+    assert runtime.authoritative_transfer(dns.message.make_query("ordinary.example.test", "A").to_wire(), "127.0.0.1") is None
+    assert not transfer_keyring_lookups
+    runtime._transfer_tsig_keyring = original_transfer_keyring
     runtime.start()
     with runtime._connect() as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
@@ -1881,6 +1892,7 @@ def main() -> None:
             "query_logs": len(logs),
             "dnsdist_preview": preview["dnsdist_lab_preview"]["complete_config"],
             "proxy_protocol_v2_ipv4_ipv6_udp_tcp_and_loopback_guard": True,
+            "ordinary_tcp_queries_skip_transfer_tsig_lookup": True,
             "tcp_listener_backlog": dns_runtime._TCPServer.request_queue_size,
         }, ensure_ascii=False))
     finally:

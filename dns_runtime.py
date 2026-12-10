@@ -885,6 +885,22 @@ class DnsRuntime:
         ]
 
     def authoritative_transfer(self, wire: bytes, client_ip: str) -> list[bytes] | None:
+        if len(wire) < 12:
+            return None
+        try:
+            flags = struct.unpack_from("!H", wire, 2)[0]
+            question_count = struct.unpack_from("!H", wire, 4)[0]
+            if flags & 0x7800 or question_count != 1:
+                return None
+            _qname, name_length = dns.name.from_wire(wire, 12)
+            question_offset = 12 + name_length
+            if len(wire) < question_offset + 4:
+                return None
+            rdtype = struct.unpack_from("!H", wire, question_offset)[0]
+        except (dns.exception.DNSException, struct.error):
+            return None
+        if rdtype not in {dns.rdatatype.AXFR, dns.rdatatype.IXFR}:
+            return None
         try:
             keyring = self._transfer_tsig_keyring()
             query = dns.message.from_wire(wire, keyring=keyring or None)
@@ -893,8 +909,6 @@ class DnsRuntime:
         if query.opcode() != dns.opcode.QUERY or len(query.question) != 1:
             return None
         question = query.question[0]
-        if question.rdtype not in {dns.rdatatype.AXFR, dns.rdatatype.IXFR}:
-            return None
 
         started = time.monotonic()
         qname = question.name.to_text().rstrip(".").lower()
