@@ -1845,18 +1845,24 @@ def main() -> None:
         assert 'dns_alternative_dns_transport_enabled{transport="dot"} 0' in metrics
         assert f"dns_alternative_dns_queries_total {runtime.info()['query_count']}" in metrics
         assert "# TYPE dns_alternative_dns_query_duration_seconds histogram" in metrics
+        assert "# TYPE dns_alternative_upstream_query_duration_seconds histogram" in metrics
         for transport in ("udp", "tcp", "dot", "doh"):
             assert f'dns_alternative_dns_query_duration_seconds_bucket{{transport="{transport}",le="+Inf"}}' in metrics
             assert f'dns_alternative_dns_query_duration_seconds_count{{transport="{transport}"}}' in metrics
             for metric in ("dns_alternative_dns_handler_duration_seconds", "dns_alternative_dns_worker_dispatch_wait_seconds"):
                 assert f'{metric}_bucket{{transport="{transport}",le="+Inf"}}' in metrics
                 assert f'{metric}_count{{transport="{transport}"}}' in metrics
+        for transport in dns_runtime.DNS_UPSTREAM_QUERY_TRANSPORTS:
+            assert f'dns_alternative_upstream_query_duration_seconds_bucket{{transport="{transport}",le="+Inf"}}' in metrics
+            assert f'dns_alternative_upstream_query_duration_seconds_count{{transport="{transport}"}}' in metrics
         assert "# TYPE dns_alternative_dns_handler_duration_seconds histogram" in metrics
         assert "# TYPE dns_alternative_dns_worker_dispatch_wait_seconds histogram" in metrics
         udp_latency_count = next(line for line in metrics.splitlines() if line.startswith('dns_alternative_dns_query_duration_seconds_count{transport="udp"} '))
         tcp_latency_count = next(line for line in metrics.splitlines() if line.startswith('dns_alternative_dns_query_duration_seconds_count{transport="tcp"} '))
         assert int(udp_latency_count.rsplit(" ", 1)[1]) > 0
         assert int(tcp_latency_count.rsplit(" ", 1)[1]) > 0
+        upstream_latency_count = next(line for line in metrics.splitlines() if line.startswith('dns_alternative_upstream_query_duration_seconds_count{transport="udp"} '))
+        assert int(upstream_latency_count.rsplit(" ", 1)[1]) > 0
         for metric in ("dns_alternative_dns_handler_duration_seconds", "dns_alternative_dns_worker_dispatch_wait_seconds"):
             for transport in ("udp", "tcp"):
                 line = next(item for item in metrics.splitlines() if item.startswith(f'{metric}_count{{transport="{transport}"}} '))

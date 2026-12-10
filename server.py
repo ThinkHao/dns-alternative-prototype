@@ -36,7 +36,7 @@ import dns.rdatatype
 import dns.zone
 
 from dnsdist_compiler import compile_fragment, compile_lab_config
-from dns_runtime import DNS_QUERY_DURATION_BUCKETS, DNS_QUERY_DURATION_TRANSPORTS
+from dns_runtime import DNS_QUERY_DURATION_BUCKETS, DNS_QUERY_DURATION_TRANSPORTS, DNS_UPSTREAM_QUERY_TRANSPORTS
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -800,12 +800,13 @@ def prometheus_metrics() -> str:
         upstream_count = db.execute("SELECT COUNT(*) FROM upstream_groups").fetchone()[0]
     runtime = RUNTIME.info() if RUNTIME else {"running": False, "query_count": 0, "target_health": {}, "transports": []}
     duration_stats = RUNTIME.query_duration_stats() if RUNTIME else {}
+    upstream_duration_stats = RUNTIME.upstream_query_duration_stats() if RUNTIME else {}
     handler_duration_stats = RUNTIME.handler_duration_stats() if RUNTIME else {}
     dispatch_wait_stats = RUNTIME.worker_dispatch_wait_stats() if RUNTIME else {}
 
-    def histogram_lines(metric_name: str, stats_by_transport: dict) -> list[str]:
+    def histogram_lines(metric_name: str, stats_by_transport: dict, transports=DNS_QUERY_DURATION_TRANSPORTS) -> list[str]:
         result = []
-        for transport in DNS_QUERY_DURATION_TRANSPORTS:
+        for transport in transports:
             stats = stats_by_transport.get(transport, {"buckets": [], "count": 0, "sum": 0.0})
             for bound, count in zip(DNS_QUERY_DURATION_BUCKETS, stats["buckets"]):
                 result.append(f'{metric_name}_bucket{{transport="{transport}",le="{bound:g}"}} {count}')
@@ -815,6 +816,7 @@ def prometheus_metrics() -> str:
         return result
 
     duration_lines = histogram_lines("dns_alternative_dns_query_duration_seconds", duration_stats)
+    upstream_duration_lines = histogram_lines("dns_alternative_upstream_query_duration_seconds", upstream_duration_stats, DNS_UPSTREAM_QUERY_TRANSPORTS)
     handler_duration_lines = histogram_lines("dns_alternative_dns_handler_duration_seconds", handler_duration_stats)
     dispatch_wait_lines = histogram_lines("dns_alternative_dns_worker_dispatch_wait_seconds", dispatch_wait_stats)
     health = {"healthy": 0, "unhealthy": 0, "unknown": 0}
@@ -831,6 +833,9 @@ def prometheus_metrics() -> str:
         "# HELP dns_alternative_dns_query_duration_seconds DNS query processing time inside the server.",
         "# TYPE dns_alternative_dns_query_duration_seconds histogram",
         *duration_lines,
+        "# HELP dns_alternative_upstream_query_duration_seconds Time spent waiting for each upstream DNS attempt, including failed attempts.",
+        "# TYPE dns_alternative_upstream_query_duration_seconds histogram",
+        *upstream_duration_lines,
         "# HELP dns_alternative_dns_handler_duration_seconds DNS handler time from message receipt to response write.",
         "# TYPE dns_alternative_dns_handler_duration_seconds histogram",
         *handler_duration_lines,

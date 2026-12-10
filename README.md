@@ -1,6 +1,6 @@
 # 域衡 DNS 替代品
 
-当前正式版本：**v1.0.0**。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
+当前正式版本：**v1.0.16**。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
 
 ## 功能范围
 
@@ -399,9 +399,9 @@ python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol tcp --tcp-connec
 python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol both --queries 100 --concurrency 8 --warmup 1 --name example.com --type A --unique-names
 ```
 
-脚本逐协议输出 JSON，包括成功数、RCODE、QPS、P50/P95/P99 和最大延迟。TCP 的 `--tcp-connection new` 会将每次建连时间计入查询延迟，`reuse` 则预先建立连接并由每个 worker 连续发送查询；可用两种模式观察连接建立与往返时延的影响。服务的 `/metrics` 还提供内部查询耗时、worker 调度等待和响应写出耗时直方图；对比压测前后的计数差值，可区分请求处理与 worker 排队时间。`--unique-names` 为每个请求生成不同的随机子域名，减少缓存命中，用于近似观察上游未命中路径。示例中的 `example.com` 应替换为你控制的测试域名；请求会进入真实 DNS 链路并写入查询日志，确认测试范围后再限制请求量，只在测试实例运行。
+脚本逐协议输出 JSON，包括成功数、RCODE、QPS、P50/P95/P99 和最大延迟。TCP 的 `--tcp-connection new` 会将每次建连时间计入查询延迟，`reuse` 则预先建立连接并由每个 worker 连续发送查询；可用两种模式观察连接建立与往返时延的影响。服务的 `/metrics` 还提供 DNS 处理、上游等待、worker 调度和响应写出耗时直方图；对比压测前后的计数差值，可判断延迟主要来自上游、请求处理还是 worker 排队。上游耗时按传输类型聚合，不带域名、客户端或上游地址标签。`--unique-names` 为每个请求生成不同的随机子域名，减少缓存命中，用于近似观察上游未命中路径。示例中的 `example.com` 应替换为你控制的测试域名；请求会进入真实 DNS 链路并写入查询日志，确认测试范围后再限制请求量，只在测试实例运行。
 
-当前正式版为 [v1.0.15](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.15)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.15` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 离线镜像包及 SHA256 文件，供无法直连 GHCR 的主机经可信通道导入。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
+当前正式版为 [v1.0.16](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.16)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.16` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 离线镜像包及 SHA256 文件，供无法直连 GHCR 的主机经可信通道导入。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
 ## 产品参考
 

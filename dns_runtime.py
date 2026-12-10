@@ -53,6 +53,7 @@ UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS = 120.0
 UPSTREAM_SERVER_STATS_MAX_ENTRIES = 2048
 DNS_QUERY_DURATION_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 DNS_QUERY_DURATION_TRANSPORTS = ("udp", "tcp", "dot", "doh")
+DNS_UPSTREAM_QUERY_TRANSPORTS = ("udp", "tls", "doh")
 DNS_QUERY_LOG_BATCH_WINDOW_SECONDS = 0.02
 UDP_WORKER_COUNT = 32
 UDP_QUEUE_SIZE = 256
@@ -436,6 +437,8 @@ class DnsRuntime:
         self._query_duration_lock = threading.Lock()
         self._query_duration_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_QUERY_DURATION_TRANSPORTS}
         self._query_duration_sums = {transport: 0.0 for transport in DNS_QUERY_DURATION_TRANSPORTS}
+        self._upstream_query_duration_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_UPSTREAM_QUERY_TRANSPORTS}
+        self._upstream_query_duration_sums = {transport: 0.0 for transport in DNS_UPSTREAM_QUERY_TRANSPORTS}
         self._worker_dispatch_wait_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_QUERY_DURATION_TRANSPORTS}
         self._worker_dispatch_wait_sums = {transport: 0.0 for transport in DNS_QUERY_DURATION_TRANSPORTS}
         self._handler_duration_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_QUERY_DURATION_TRANSPORTS}
@@ -594,6 +597,9 @@ class DnsRuntime:
 
     def query_duration_stats(self) -> dict[str, dict]:
         return self._duration_stats(self._query_duration_bins, self._query_duration_sums)
+
+    def upstream_query_duration_stats(self) -> dict[str, dict]:
+        return self._duration_stats(self._upstream_query_duration_bins, self._upstream_query_duration_sums)
 
     def worker_dispatch_wait_stats(self) -> dict[str, dict]:
         return self._duration_stats(self._worker_dispatch_wait_bins, self._worker_dispatch_wait_sums)
@@ -1184,6 +1190,13 @@ class DnsRuntime:
         rcode: int | None = None,
         error: str | None = None,
     ) -> None:
+        if latency_ms is not None:
+            self._record_duration(
+                self._upstream_query_duration_bins,
+                self._upstream_query_duration_sums,
+                group.get("transport", "udp"),
+                max(0.0, float(latency_ms)) / 1000,
+            )
         key = self._upstream_server_key(group, server)
         now = time.monotonic()
         with self._lock:
