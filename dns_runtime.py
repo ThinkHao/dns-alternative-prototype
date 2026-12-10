@@ -56,6 +56,8 @@ DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
 DOT_UPSTREAM_CONNECTION_CACHE_SIZE = 4
 DOT_UPSTREAM_CONNECTION_IDLE_SECONDS = 30.0
+DOH_UPSTREAM_CLIENT_CACHE_SIZE = 4
+DOH_UPSTREAM_CLIENT_IDLE_SECONDS = 30.0
 UPSTREAM_FAILURE_COOLDOWN_BASE_SECONDS = 15.0
 UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS = 120.0
 UPSTREAM_LATENCY_EWMA_WEIGHT = 0.5
@@ -387,6 +389,9 @@ class DnsRuntime:
         self._dot_tls_context_value: ssl.SSLContext | None = None
         self._dot_tls_connections_lock = threading.Lock()
         self._dot_tls_connections: set[ssl.SSLSocket] = set()
+        self._doh_http_local = threading.local()
+        self._doh_clients_lock = threading.Lock()
+        self._doh_clients: dict[int, object] = {}
         self.proxy_protocol = proxy_protocol
         if query_log_retention_limit < 0:
             raise ValueError("查询日志留存上限必须为非负整数。")
@@ -515,6 +520,7 @@ class DnsRuntime:
             server.shutdown()
             server.server_close()
         self._close_all_dot_tls_connections()
+        self._close_all_doh_clients()
         for thread in self.threads:
             thread.join(timeout=2)
         if self._health_thread:
@@ -1370,6 +1376,8 @@ class DnsRuntime:
             source_family = socket.AF_UNSPEC
             if source_address:
                 source_family = socket.AF_INET6 if ":" in source_address else socket.AF_INET
+            if _HTTPX2 and threading.current_thread().name.startswith(("dns-runtime-udp_", "dns-runtime-tcp_", "dns-runtime-dot_")):
+                return self._query_doh_upstream_reusing_client(query, group, server, source_address, source_family)
             return dns.query.https(
                 query,
                 where=server["address"],
@@ -1523,6 +1531,115 @@ class DnsRuntime:
         cache = self._dot_tls_cache()
         if key in cache and cache[key][0] is connection:
             cache[key] = (connection, time.monotonic())
+            cache.move_to_end(key)
+        return response
+
+    def _doh_client_cache(self) -> OrderedDict:
+        cache = getattr(self._doh_http_local, "clients", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._doh_http_local.clients = cache
+        return cache
+
+    @staticmethod
+    def _close_doh_client(client: object) -> None:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+    def _drop_doh_client(self, key: tuple, client: object) -> None:
+        cache = self._doh_client_cache()
+        cached = cache.get(key)
+        if cached is not None and cached[0] is client:
+            cache.pop(key, None)
+        with self._doh_clients_lock:
+            self._doh_clients.pop(id(client), None)
+        self._close_doh_client(client)
+
+    def _new_doh_client(self, server: dict, source_address: str | None, source_family: int):
+        # Mirror dns.query.https() transport settings while keeping its HTTP client alive.
+        transport = dns.query._HTTPTransport(
+            local_address=source_address,
+            http1=True,
+            http2=True,
+            verify=True,
+            local_port=0,
+            bootstrap_address=server.get("bootstrap_address"),
+            resolver=None,
+            family=source_family,
+        )
+        return _HTTPX2.Client(http1=True, http2=True, verify=True, transport=transport)
+
+    def _get_doh_client(self, key: tuple, server: dict, source_address: str | None, source_family: int, force_new: bool = False):
+        cache = self._doh_client_cache()
+        now = time.monotonic()
+        for cached_key, (cached_client, last_used) in tuple(cache.items()):
+            if now - last_used > DOH_UPSTREAM_CLIENT_IDLE_SECONDS:
+                cache.pop(cached_key, None)
+                with self._doh_clients_lock:
+                    self._doh_clients.pop(id(cached_client), None)
+                self._close_doh_client(cached_client)
+        if not force_new:
+            cached = cache.pop(key, None)
+            if cached is not None:
+                client, _last_used = cached
+                cache[key] = (client, now)
+                return client, True
+        client = self._new_doh_client(server, source_address, source_family)
+        cache[key] = (client, now)
+        with self._doh_clients_lock:
+            self._doh_clients[id(client)] = client
+        while len(cache) > DOH_UPSTREAM_CLIENT_CACHE_SIZE:
+            _evicted_key, (evicted_client, _last_used) = cache.popitem(last=False)
+            with self._doh_clients_lock:
+                self._doh_clients.pop(id(evicted_client), None)
+            self._close_doh_client(evicted_client)
+        return client, False
+
+    def _close_all_doh_clients(self) -> None:
+        with self._doh_clients_lock:
+            clients = tuple(self._doh_clients.values())
+            self._doh_clients.clear()
+        for client in clients:
+            self._close_doh_client(client)
+
+    def _query_doh_upstream_reusing_client(self, query: dns.message.Message, group: dict, server: dict, source_address: str | None, source_family: int) -> dns.message.Message:
+        key = (server["address"], server["port"], source_address or "", server.get("bootstrap_address", ""), source_family)
+        client, reused = self._get_doh_client(key, server, source_address, source_family)
+        try:
+            response = dns.query.https(
+                query,
+                where=server["address"],
+                timeout=self.timeout,
+                source=source_address,
+                family=source_family,
+                verify=True,
+                bootstrap_address=server.get("bootstrap_address"),
+                session=client,
+            )
+        except (OSError, EOFError, _HTTPX2.RequestError):
+            self._drop_doh_client(key, client)
+            if not reused:
+                raise
+            client, _reused = self._get_doh_client(key, server, source_address, source_family, force_new=True)
+            try:
+                response = dns.query.https(
+                    query,
+                    where=server["address"],
+                    timeout=self.timeout,
+                    source=source_address,
+                    family=source_family,
+                    verify=True,
+                    bootstrap_address=server.get("bootstrap_address"),
+                    session=client,
+                )
+            except (OSError, EOFError, _HTTPX2.RequestError):
+                self._drop_doh_client(key, client)
+                raise
+        cache = self._doh_client_cache()
+        if key in cache and cache[key][0] is client:
+            cache[key] = (client, time.monotonic())
             cache.move_to_end(key)
         return response
 

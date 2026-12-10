@@ -148,6 +148,62 @@ class _DotUpstreamServer(socketserver.ThreadingTCPServer):
         return tls_socket, client_address
 
 
+class _DoHUpstreamHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_POST(self):
+        try:
+            query = dns.message.from_wire(self.rfile.read(int(self.headers["Content-Length"])))
+        except (ValueError, dns.exception.DNSException):
+            self.send_error(400)
+            return
+        with self.server.query_count_lock:
+            self.server.query_count += 1
+        response = dns.message.make_response(query)
+        response.answer.append(dns.rrset.from_text(query.question[0].name, 30, "IN", "A", "192.0.2.81"))
+        wire = response.to_wire()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/dns-message")
+        self.send_header("Content-Length", str(len(wire)))
+        if query.question[0].name.to_text() == "close-after-answer.example.test.":
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self.end_headers()
+        self.wfile.write(wire)
+
+    def log_message(self, _format, *_args):
+        return
+
+
+class _DoHUpstreamServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, server_address, cert_file: Path, key_file: Path):
+        self.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.tls_context.set_alpn_protocols(["http/1.1"])
+        self.tls_context.load_cert_chain(str(cert_file), str(key_file))
+        self.connection_count = 0
+        self.query_count = 0
+        self.connection_count_lock = threading.Lock()
+        self.query_count_lock = threading.Lock()
+        self.peer_addresses: list[str] = []
+        super().__init__(server_address, _DoHUpstreamHandler)
+
+    def get_request(self):
+        raw_socket, client_address = super().get_request()
+        try:
+            tls_socket = self.tls_context.wrap_socket(raw_socket, server_side=True)
+        except (OSError, ssl.SSLError):
+            raw_socket.close()
+            raise
+        with self.connection_count_lock:
+            self.connection_count += 1
+            self.peer_addresses.append(client_address[0])
+        return tls_socket, client_address
+
+
 class _HealthTCP6Server(_HealthTCPServer):
     address_family = socket.AF_INET6
 
@@ -733,6 +789,7 @@ def _verify_legacy_migration() -> None:
     server.init_db()
     _verify_client_dot()
     _verify_dot_upstream_connection_reuse()
+    _verify_doh_upstream_client_reuse()
     with server.connect() as db:
         stamp = server.now_text()
         legacy_group = db.execute("SELECT transport,tls_server_name,source_address,trust_dnssec_ad FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
@@ -824,6 +881,89 @@ def _verify_dot_upstream_connection_reuse() -> None:
     finally:
         dns.query.make_ssl_context = original_make_ssl_context
         runtime._close_all_dot_tls_connections()
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
+
+
+def _verify_doh_upstream_client_reuse() -> None:
+    cert_file = APP_DIR / "testdata" / "dot-test-cert.pem"
+    key_file = APP_DIR / "testdata" / "dot-test-key.pem"
+    original_transport = dns.query._HTTPTransport
+    upstream = _DoHUpstreamServer(("127.0.0.1", 0), cert_file, key_file)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    runtime = object.__new__(DnsRuntime)
+    runtime.timeout = 2
+    runtime._doh_http_local = threading.local()
+    runtime._doh_clients_lock = threading.Lock()
+    runtime._doh_clients = {}
+    server_info = {
+        "address": f"https://localhost:{upstream.server_address[1]}/dns-query",
+        "port": upstream.server_address[1],
+        "bootstrap_address": "127.0.0.1",
+    }
+    group = {"transport": "doh", "source_address": "127.0.0.1"}
+    wrong_name_server = {**server_info, "address": server_info["address"].replace("localhost", "wrong.example.test")}
+    transport_parameters: list[dict] = []
+
+    class _TrustedLocalHTTPTransport(original_transport):
+        def __init__(self, *args, **kwargs):
+            transport_parameters.append(dict(kwargs))
+            assert kwargs["verify"] is True
+            assert kwargs["local_address"] == "127.0.0.1"
+            assert kwargs["bootstrap_address"] == "127.0.0.1"
+            assert kwargs["family"] == socket.AF_INET
+            kwargs["verify"] = ssl.create_default_context(cafile=str(cert_file))
+            super().__init__(*args, **kwargs)
+
+    worker_errors: list[BaseException] = []
+
+    def run_worker_queries() -> None:
+        for name in ("one.example.test", "two.example.test"):
+            response = runtime._query_upstream(dns.message.make_query(name, "A"), group, server_info)
+            assert response.answer[0][0].address == "192.0.2.81"
+        with upstream.connection_count_lock:
+            assert upstream.connection_count == 1, "DoH worker did not reuse its TLS HTTP connection"
+            assert upstream.peer_addresses == ["127.0.0.1"]
+
+        closed_query = dns.message.make_query("close-after-answer.example.test", "A")
+        assert runtime._query_upstream(closed_query, group, server_info).answer
+        retry_query = dns.message.make_query("after-reconnect.example.test", "A")
+        assert runtime._query_upstream(retry_query, group, server_info).answer
+        with upstream.connection_count_lock:
+            assert upstream.connection_count == 2, "DoH closed keepalive connection should be replaced"
+
+        try:
+            runtime._query_upstream(dns.message.make_query("bad-name.example.test", "A"), group, wrong_name_server)
+        except dns_runtime._HTTPX2.RequestError as error:
+            causes = []
+            current = error
+            while current is not None:
+                causes.append(str(current).lower())
+                current = current.__cause__ or current.__context__
+            assert any(any(term in cause for term in ("certificate", "cert", "hostname", "verify")) for cause in causes), causes
+        else:
+            raise AssertionError("DoH upstream accepted a certificate with a mismatched endpoint hostname")
+
+    def guarded_worker_queries() -> None:
+        try:
+            run_worker_queries()
+        except BaseException as error:
+            worker_errors.append(error)
+
+    dns.query._HTTPTransport = _TrustedLocalHTTPTransport
+    worker = threading.Thread(target=guarded_worker_queries, name="dns-runtime-udp_test")
+    try:
+        worker.start()
+        worker.join(timeout=15)
+        assert not worker.is_alive(), "DoH session reuse verification timed out"
+        if worker_errors:
+            raise worker_errors[0]
+        assert len(transport_parameters) in (2, 3), f"unexpected DoH client creation count: {len(transport_parameters)}"
+    finally:
+        dns.query._HTTPTransport = original_transport
+        runtime._close_all_doh_clients()
         upstream.shutdown()
         upstream.server_close()
         upstream_thread.join(timeout=2)
@@ -1412,6 +1552,7 @@ def main() -> None:
         status, _ = _api(base, f"/api/policies/{doh_policy['policy']['id']}/enable", {})
         assert status == 200
         original_https = dns.query.https
+        original_doh_reuse = runtime._query_doh_upstream_reusing_client
         https_calls = []
 
         def mock_https_query(query, where, timeout, source=None, family=socket.AF_UNSPEC, verify=True, bootstrap_address=None):
@@ -1422,7 +1563,19 @@ def main() -> None:
             response.flags |= dns.flags.AD
             return response
 
+        def mock_doh_reuse(query, _group, upstream_server, source_address, source_family):
+            return mock_https_query(
+                query,
+                where=upstream_server["address"],
+                timeout=runtime.timeout,
+                source=source_address,
+                family=source_family,
+                verify=True,
+                bootstrap_address=upstream_server.get("bootstrap_address"),
+            )
+
         dns.query.https = mock_https_query
+        runtime._query_doh_upstream_reusing_client = mock_doh_reuse
         try:
             doh_upstream_query = dns.message.make_query("doh-route.example.test", "A")
             doh_upstream_answer = dns.query.udp(doh_upstream_query, "127.0.0.1", port=runtime.port, timeout=2)
@@ -1434,6 +1587,7 @@ def main() -> None:
             doh_failure_answer = dns.query.udp(dns.message.make_query("doh-route.example.test", "AAAA"), "127.0.0.1", port=runtime.port, timeout=2)
         finally:
             dns.query.https = original_https
+            runtime._query_doh_upstream_reusing_client = original_doh_reuse
         assert doh_upstream_answer.answer[0][0].address == doh_upstream_answer_2.answer[0][0].address == "203.0.113.8"
         assert not (doh_upstream_answer.flags & dns.flags.AD) and not (doh_upstream_answer_2.flags & dns.flags.AD)
         assert doh_ad_answer.flags & dns.flags.AD
