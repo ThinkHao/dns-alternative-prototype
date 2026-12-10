@@ -404,11 +404,11 @@ def _verify_query_log_retention() -> None:
         runtime._lock = threading.Lock()
         runtime._query_log_write_errors = 0
         stamp = server.now_text()
-        batch = [("192.0.2.1", f"retention-{index}.example.test", "A", "测试", "192.0.2.2", "NOERROR", 1.0, stamp) for index in range(5)]
+        batch = [("192.0.2.1", f"retention-{index}.example.test", "A", "测试", "192.0.2.2", "NOERROR", 1.0, stamp) for index in range(205)]
         runtime._write_log_batch(batch)
         with runtime._connect() as db:
             names = [row[0] for row in db.execute("SELECT qname FROM query_logs ORDER BY id")]
-        assert names == ["retention-2.example.test", "retention-3.example.test", "retention-4.example.test"]
+        assert names == ["retention-202.example.test", "retention-203.example.test", "retention-204.example.test"]
         runtime.query_log_retention_limit = 0
         runtime._write_log_batch(batch[:2])
         with runtime._connect() as db:

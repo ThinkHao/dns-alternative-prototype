@@ -64,6 +64,7 @@ DNS_QUERY_DURATION_TRANSPORTS = ("udp", "tcp", "dot", "doh")
 DNS_UPSTREAM_QUERY_TRANSPORTS = ("udp", "tls", "doh")
 DNS_QUERY_LOG_BATCH_WINDOW_SECONDS = 0.02
 DNS_QUERY_LOG_BATCH_SIZE = 256
+DNS_QUERY_LOG_INSERT_CHUNK_SIZE = 100
 UDP_WORKER_COUNT = 32
 UDP_QUEUE_SIZE = 256
 TCP_WORKER_COUNT = 32
@@ -1783,10 +1784,12 @@ class DnsRuntime:
     def _write_log_batch(self, batch: list[tuple]) -> None:
         try:
             with self._connect() as db:
-                db.executemany(
-                    "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                    batch,
-                )
+                insert_sql = "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES"
+                for offset in range(0, len(batch), DNS_QUERY_LOG_INSERT_CHUNK_SIZE):
+                    rows = batch[offset:offset + DNS_QUERY_LOG_INSERT_CHUNK_SIZE]
+                    placeholders = ",".join(["(?,?,?,?,?,?,?,?)"] * len(rows))
+                    values = tuple(value for row in rows for value in row)
+                    db.execute(insert_sql + placeholders, values)
                 if self.query_log_retention_limit:
                     db.execute(
                         "DELETE FROM query_logs WHERE id NOT IN "
