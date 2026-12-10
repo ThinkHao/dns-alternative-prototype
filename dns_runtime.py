@@ -152,7 +152,7 @@ class _BoundedRequestMixIn:
             if request_socket:
                 self._in_flight_sockets.add(request_socket)
         try:
-            self._executor.submit(self._process_request, request, client_address)
+            self._executor.submit(self._process_request, request, client_address, wait_started)
         except Exception:
             with self._stats_lock:
                 self._in_flight_requests -= 1
@@ -161,9 +161,12 @@ class _BoundedRequestMixIn:
             self._request_slots.release()
             raise
 
-    def _process_request(self, request, client_address):
+    def _process_request(self, request, client_address, queued_at: float):
         with self._stats_lock:
             self._active_requests += 1
+        runtime = getattr(self, "runtime", None)
+        if runtime is not None:
+            runtime._record_worker_dispatch_wait(getattr(self, "transport", "udp"), time.monotonic() - queued_at)
         try:
             try:
                 if not self._stopping.is_set():
@@ -261,6 +264,7 @@ class _TLSServer(_TCPServer):
 
 class _UDPHandler(socketserver.BaseRequestHandler):
     def handle(self):
+        handler_started = time.monotonic()
         wire, sock = self.request
         client_ip = self.client_address[0]
         if getattr(self.server, "proxy_protocol", False):
@@ -271,6 +275,7 @@ class _UDPHandler(socketserver.BaseRequestHandler):
         response = self.server.runtime.answer(wire, client_ip, transport="udp")
         if response:
             sock.sendto(response, self.client_address)
+        self.server.runtime._record_handler_duration("udp", time.monotonic() - handler_started)
 
 
 class _TCPHandler(socketserver.StreamRequestHandler):
@@ -319,6 +324,7 @@ class _TCPHandler(socketserver.StreamRequestHandler):
             for response in responses:
                 self.wfile.write(struct.pack("!H", len(response)) + response)
                 self.wfile.flush()
+            self.server.runtime._record_handler_duration(transport, time.monotonic() - transfer_started)
 
     def _read_exactly(self, length: int) -> bytes | None:
         chunks = bytearray()
@@ -424,6 +430,10 @@ class DnsRuntime:
         self._query_duration_lock = threading.Lock()
         self._query_duration_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_QUERY_DURATION_TRANSPORTS}
         self._query_duration_sums = {transport: 0.0 for transport in DNS_QUERY_DURATION_TRANSPORTS}
+        self._worker_dispatch_wait_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_QUERY_DURATION_TRANSPORTS}
+        self._worker_dispatch_wait_sums = {transport: 0.0 for transport in DNS_QUERY_DURATION_TRANSPORTS}
+        self._handler_duration_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_QUERY_DURATION_TRANSPORTS}
+        self._handler_duration_sums = {transport: 0.0 for transport in DNS_QUERY_DURATION_TRANSPORTS}
         self._health_stop = threading.Event()
         self._health_thread: threading.Thread | None = None
         self._health_checked_at: dict[int, float] = {}
@@ -542,18 +552,27 @@ class DnsRuntime:
             return False
 
     def _record_query_duration(self, transport: str, duration: float) -> None:
-        if transport not in self._query_duration_bins:
+        self._record_duration(self._query_duration_bins, self._query_duration_sums, transport, duration)
+
+    def _record_worker_dispatch_wait(self, transport: str, duration: float) -> None:
+        self._record_duration(self._worker_dispatch_wait_bins, self._worker_dispatch_wait_sums, transport, duration)
+
+    def _record_handler_duration(self, transport: str, duration: float) -> None:
+        self._record_duration(self._handler_duration_bins, self._handler_duration_sums, transport, duration)
+
+    def _record_duration(self, bins_by_transport: dict[str, list[int]], sums_by_transport: dict[str, float], transport: str, duration: float) -> None:
+        if transport not in bins_by_transport:
             return
         value = max(0.0, duration)
         bucket = bisect.bisect_left(DNS_QUERY_DURATION_BUCKETS, value)
         with self._query_duration_lock:
-            self._query_duration_bins[transport][bucket] += 1
-            self._query_duration_sums[transport] += value
+            bins_by_transport[transport][bucket] += 1
+            sums_by_transport[transport] += value
 
-    def query_duration_stats(self) -> dict[str, dict]:
+    def _duration_stats(self, bins_by_transport: dict[str, list[int]], sums_by_transport: dict[str, float]) -> dict[str, dict]:
         with self._query_duration_lock:
             stats = {}
-            for transport, bins in self._query_duration_bins.items():
+            for transport, bins in bins_by_transport.items():
                 cumulative = []
                 count = 0
                 for bucket_count in bins[:-1]:
@@ -563,9 +582,18 @@ class DnsRuntime:
                 stats[transport] = {
                     "buckets": cumulative,
                     "count": count,
-                    "sum": self._query_duration_sums[transport],
+                    "sum": sums_by_transport[transport],
                 }
             return stats
+
+    def query_duration_stats(self) -> dict[str, dict]:
+        return self._duration_stats(self._query_duration_bins, self._query_duration_sums)
+
+    def worker_dispatch_wait_stats(self) -> dict[str, dict]:
+        return self._duration_stats(self._worker_dispatch_wait_bins, self._worker_dispatch_wait_sums)
+
+    def handler_duration_stats(self) -> dict[str, dict]:
+        return self._duration_stats(self._handler_duration_bins, self._handler_duration_sums)
 
     def _health_loop(self) -> None:
         while not self._health_stop.is_set():
