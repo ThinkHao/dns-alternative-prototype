@@ -776,13 +776,6 @@ class DnsRuntime:
         return current < end and previous_weekday in weekdays
 
     def _matching_policies(self, client_ip: str, qname: str, qtype: str, now: datetime | None = None) -> list[dict]:
-        try:
-            client = _parse_client_ip(client_ip)
-        except ipaddress.AddressValueError:
-            return []
-        client_addresses = [client]
-        if isinstance(client, ipaddress.IPv6Address) and client.ipv4_mapped:
-            client_addresses.append(client.ipv4_mapped)
         qname = qname.rstrip(".")
         if not qname.isascii():
             qname = qname.encode("idna").decode("ascii")
@@ -793,9 +786,20 @@ class DnsRuntime:
         exact_policies = config["exact_policies"]
         suffix_policies = config["suffix_policies"]
         matching_policies = list(exact_policies.get(qname, ()))
-        labels = qname.split(".")
-        for index in range(1, len(labels)):
-            matching_policies.extend(suffix_policies.get(".".join(labels[index:]), ()))
+        if suffix_policies:
+            labels = qname.split(".")
+            for index in range(1, len(labels)):
+                matching_policies.extend(suffix_policies.get(".".join(labels[index:]), ()))
+        active_blocklists = self._active_blocklists()
+        if not matching_policies and not active_blocklists:
+            return []
+        try:
+            client = _parse_client_ip(client_ip)
+        except ipaddress.AddressValueError:
+            return []
+        client_addresses = [client]
+        if isinstance(client, ipaddress.IPv6Address) and client.ipv4_mapped:
+            client_addresses.append(client.ipv4_mapped)
         for row, network, suffix_policy, root in matching_policies:
             if row["schedule_json"] or row["expires_on"]:
                 if local_now is None:
@@ -812,7 +816,7 @@ class DnsRuntime:
                 if qtype != expected_qtype:
                     continue
             candidates.append({**dict(row), "prefix": network.prefixlen, "exact": not suffix_policy, "domain_length": len(root)})
-        for source in self._active_blocklists():
+        for source in active_blocklists:
             matching_networks = [network for network in source["networks"] if any(address.version == network.version and address in network for address in client_addresses)]
             if not matching_networks:
                 continue
