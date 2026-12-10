@@ -416,11 +416,9 @@ class DnsRuntime:
         self._server_offsets: dict[str, int] = {}
         self._policy_offsets: dict[int, int] = {}
         self._query_config_lock = threading.Lock()
-        self._query_config_loaded_at = 0.0
-        self._query_config_cache: dict | None = None
+        self._query_config_snapshot: tuple[float, dict | None] = (0.0, None)
         self._blocklist_cache_lock = threading.Lock()
-        self._blocklist_cache_loaded_at = 0.0
-        self._blocklist_cache: list[dict] = []
+        self._blocklist_cache_snapshot: tuple[float, list[dict]] = (0.0, [])
         self._query_count = 0
         self._query_duration_lock = threading.Lock()
         self._query_duration_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_QUERY_DURATION_TRANSPORTS}
@@ -631,16 +629,20 @@ class DnsRuntime:
             runtimes = tuple(_RUNTIME_REGISTRY.get(self._query_config_registry_key, ()))
         for runtime in runtimes or (self,):
             with runtime._query_config_lock:
-                runtime._query_config_cache = None
-                runtime._query_config_loaded_at = 0.0
+                runtime._query_config_snapshot = (0.0, None)
             with runtime._blocklist_cache_lock:
-                runtime._blocklist_cache_loaded_at = 0.0
+                runtime._blocklist_cache_snapshot = (0.0, [])
 
     def _query_config(self) -> dict:
         now = time.monotonic()
+        loaded_at, cached = self._query_config_snapshot
+        if cached is not None and now - loaded_at < 1.0:
+            return cached
         with self._query_config_lock:
-            if self._query_config_cache is not None and now - self._query_config_loaded_at < 1.0:
-                return self._query_config_cache
+            loaded_at, cached = self._query_config_snapshot
+            now = time.monotonic()
+            if cached is not None and now - loaded_at < 1.0:
+                return cached
             with self._connect() as db:
                 policies = [dict(row) for row in db.execute("SELECT * FROM policies WHERE status=?", (ACTIVE_STATUS,))]
                 zones = [dict(row) for row in db.execute("SELECT * FROM zones WHERE status='启用'")]
@@ -658,14 +660,14 @@ class DnsRuntime:
                     groups[group["name"]] = group
                     if group["is_default"]:
                         default_group = group
-            self._query_config_cache = {
+            cached = {
                 "policies": policies,
                 "zones": zones,
                 "groups": groups,
                 "default_group": default_group,
             }
-            self._query_config_loaded_at = time.monotonic()
-            return self._query_config_cache
+            self._query_config_snapshot = (time.monotonic(), cached)
+            return cached
 
     @staticmethod
     def _schedule_is_active(schedule_json: str, now: datetime) -> bool:
@@ -757,9 +759,14 @@ class DnsRuntime:
 
     def _active_blocklists(self) -> list[dict]:
         now = time.monotonic()
+        loaded_at, cached = self._blocklist_cache_snapshot
+        if now - loaded_at < 0.5:
+            return cached
         with self._blocklist_cache_lock:
-            if now - self._blocklist_cache_loaded_at < 0.5:
-                return self._blocklist_cache
+            loaded_at, cached = self._blocklist_cache_snapshot
+            now = time.monotonic()
+            if now - loaded_at < 0.5:
+                return cached
             with self._connect() as db:
                 rows = db.execute("SELECT id,name,match_mode,client_networks_json,priority,domains_json FROM domain_blocklists WHERE status='启用'").fetchall()
             cache = []
@@ -770,9 +777,8 @@ class DnsRuntime:
                 except (ValueError, TypeError, json.JSONDecodeError):
                     continue
                 cache.append({"id": row["id"], "name": row["name"], "match_mode": row["match_mode"], "client_networks": [str(value) for value in networks], "networks": networks, "priority": row["priority"], "domains": domains})
-            self._blocklist_cache = cache
-            self._blocklist_cache_loaded_at = now
-            return self._blocklist_cache
+            self._blocklist_cache_snapshot = (time.monotonic(), cache)
+            return cache
 
     def _recursion_allowed(self, client_ip: str) -> bool:
         try:
