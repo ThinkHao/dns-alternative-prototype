@@ -469,7 +469,22 @@
     const QUERY_LOG_PAGE_SIZE = 100;
     const titles = { overview: '运行总览', policies: '解析策略', upstreams: '上游组', zones: '权威域名', nodes: '节点集群', logs: '查询日志', audit: '变更记录' };
     const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    const shortLogTime = value => { const text = String(value); return text.includes('T') ? text.split('T').pop().slice(0, 8) : text.slice(0, 8); };
+    const parseLogTimestamp = value => {
+      const text = String(value ?? '');
+      const normalized = text.includes(' ') && !text.includes('T') ? text.replace(' ', 'T') : text;
+      const date = new Date(normalized);
+      return Number.isNaN(date.getTime()) ? null : date;
+    };
+    const shortLogTime = value => {
+      const text = String(value ?? '');
+      const date = parseLogTimestamp(text);
+      return date ? date.toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false}) : text.slice(0, 8);
+    };
+    const localLogDateTime = value => {
+      const text = String(value ?? '');
+      const date = parseLogTimestamp(text);
+      return date ? date.toLocaleString('zh-CN', {year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false}) : text;
+    };
     const targetLabel = policy => {
       if (policy.action_type === 'forward') return `上游组 ${policy.target}`;
       if (policy.action_type.startsWith('block_')) return `拦截 ${policy.target}`;
@@ -600,7 +615,7 @@
       document.getElementById('overviewDataLabel').textContent = window.apiConnected ? '本机实时数据' : window.authRequired && !window.adminAuthenticated ? '需要管理员登录' : '实时数据不可用';
       document.getElementById('overviewDataNote').textContent = window.apiConnected ? 'QPS 根据本机 DNS 进程计数计算；请求列表来自本机查询日志。' : window.authRequired && !window.adminAuthenticated ? '登录后读取 DNS 运行状态、策略和查询日志。' : '管理 API 尚未响应；当前不显示模拟运行数据。';
       document.getElementById('overviewPolicies').innerHTML = window.apiConnected ? state.policies.slice(0, 3).map(p => `<div class="policy-row"><div class="policy-title">${esc(p.name)}</div><div class="policy-match">${esc(p.domain)}<span class="sub">${esc(p.match)}</span></div><div class="policy-target">${esc(p.line)}<span class="sub">${esc(targetLabel(p))}</span></div><span class="tag">${esc(p.status)}</span></div>`).join('') : '<div class="empty">连接并登录 API 后显示真实策略</div>';
-      document.getElementById('overviewEvents').innerHTML = window.apiConnected ? state.events.slice(0, 3).map(e => `<li>${esc(e.text)}<span class="event-time">${esc(e.time)}</span></li>`).join('') : '<li class="empty">连接并登录 API 后显示真实变更</li>';
+      document.getElementById('overviewEvents').innerHTML = window.apiConnected ? state.events.slice(0, 3).map(e => `<li>${esc(e.text)}<span class="event-time">${esc(localLogDateTime(e.time))}</span></li>`).join('') : '<li class="empty">连接并登录 API 后显示真实变更</li>';
       const policyFilter = (document.getElementById('policyFilter')?.value || '').trim().toLowerCase();
       const filtered = state.policies.filter(p => Object.values(p).join(' ').toLowerCase().includes(policyFilter));
       document.getElementById('policyTotal').textContent = `· ${filtered.length} 条`;
@@ -617,7 +632,7 @@
       }).join('') : '<tr><td colspan="6" class="empty">暂无权威区域；连接本机 API 后可创建区域</td></tr>';
       if (runtime?.endpoint) document.getElementById('dnsEndpointNote').textContent = `本机 DNS 入口 ${runtime.endpoint}（UDP/TCP）；默认上游组需由你配置。`;
       const logs = filteredQueryLogs();
-        document.getElementById('logTable').innerHTML = logs.length ? logs.map(row => `<tr>${row.map((cell, i) => `<td class="${i === 2 ? 'name' : ''}">${esc(cell)}</td>`).join('')}</tr>`).join('') : '<tr><td colspan="8" class="empty">没有匹配的日志</td></tr>';
+        document.getElementById('logTable').innerHTML = logs.length ? logs.map(row => `<tr>${row.map((cell, i) => `<td class="${i === 2 ? 'name' : ''}">${esc(i === 0 ? localLogDateTime(cell) : cell)}</td>`).join('')}</tr>`).join('') : '<tr><td colspan="8" class="empty">没有匹配的日志</td></tr>';
       const logTotal = window.apiConnected ? queryLogTotal : logs.length;
       const logPages = Math.max(1, Math.ceil(logTotal / QUERY_LOG_PAGE_SIZE));
       const retentionSummary = queryLogRetentionLimit === 0 ? '未设留存上限' : `留存上限 ${queryLogRetentionLimit.toLocaleString('zh-CN')} 条`;
@@ -625,10 +640,10 @@
       document.getElementById('queryLogPageLabel').textContent = `第 ${Math.min(queryLogPage, logPages)} / ${logPages} 页`;
       document.getElementById('queryLogPrev').disabled = !window.apiConnected || queryLogPage <= 1;
       document.getElementById('queryLogNext').disabled = !window.apiConnected || queryLogPage >= logPages;
-      const eventsMarkup = state.events.map(e => `<li>${esc(e.text)}<span class="event-time">${esc(e.time)}</span></li>`).join('');
+      const eventsMarkup = state.events.map(e => `<li>${esc(e.text)}<span class="event-time">${esc(localLogDateTime(e.time))}</span></li>`).join('');
       document.getElementById('auditEvents').innerHTML = eventsMarkup;
       document.getElementById('rollbackButton').disabled = !window.apiConnected || !state.revisions.length;
-      document.getElementById('rollbackButton').title = state.revisions.length ? `${state.revisions[0].kind} · ${state.revisions[0].created_at}` : '尚无可回滚快照';
+      document.getElementById('rollbackButton').title = state.revisions.length ? `${state.revisions[0].kind} · ${localLogDateTime(state.revisions[0].created_at)}` : '尚无可回滚快照';
     }
     function syncActionFields() {
       const action = document.getElementById('pAction').value;
@@ -1123,7 +1138,7 @@
     async function rollbackConfig() {
       if (!window.apiConnected || !state.revisions.length) { toast('没有可回滚的配置快照'); return; }
       const revision = state.revisions[0];
-      if (!window.confirm(`恢复到快照 #${revision.id}（${revision.kind}，${revision.created_at}）？`)) return;
+      if (!window.confirm(`恢复到快照 #${revision.id}（${revision.kind}，${localLogDateTime(revision.created_at)}）？`)) return;
       try {
         const response = await fetch('/api/rollback', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({revision_id:revision.id})});
         const result = await response.json();
