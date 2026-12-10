@@ -101,6 +101,53 @@ class _HealthTCPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = False
 
 
+class _DotUpstreamHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        while True:
+            try:
+                length_bytes = _socket_read_exactly(self.request, 2)
+            except (OSError, AssertionError):
+                return
+            query_length = struct.unpack("!H", length_bytes)[0]
+            try:
+                query = dns.message.from_wire(_socket_read_exactly(self.request, query_length))
+            except (OSError, AssertionError, dns.exception.DNSException):
+                return
+            response = dns.message.make_response(query)
+            response.answer.append(dns.rrset.from_text(query.question[0].name, 30, "IN", "A", "192.0.2.80"))
+            wire = response.to_wire()
+            try:
+                self.request.sendall(struct.pack("!H", len(wire)) + wire)
+            except OSError:
+                return
+            if query.question[0].name.to_text() == "close-after-answer.example.test.":
+                return
+
+
+class _DotUpstreamServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, server_address, cert_file: Path, key_file: Path):
+        self.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.tls_context.load_cert_chain(str(cert_file), str(key_file))
+        self.connection_count = 0
+        self.connection_count_lock = threading.Lock()
+        super().__init__(server_address, _DotUpstreamHandler)
+
+    def get_request(self):
+        raw_socket, client_address = super().get_request()
+        try:
+            tls_socket = self.tls_context.wrap_socket(raw_socket, server_side=True)
+        except (OSError, ssl.SSLError):
+            raw_socket.close()
+            raise
+        with self.connection_count_lock:
+            self.connection_count += 1
+        return tls_socket, client_address
+
+
 class _HealthTCP6Server(_HealthTCPServer):
     address_family = socket.AF_INET6
 
@@ -685,6 +732,7 @@ def _verify_legacy_migration() -> None:
         db.execute("INSERT INTO zones(name,serial,default_ttl,status,created_at,updated_at) VALUES(?,?,?,?,?,?)", ("legacy.example.test", 42, 300, "启用", stamp, stamp))
     server.init_db()
     _verify_client_dot()
+    _verify_dot_upstream_connection_reuse()
     with server.connect() as db:
         stamp = server.now_text()
         legacy_group = db.execute("SELECT transport,tls_server_name,source_address,trust_dnssec_ad FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
@@ -708,6 +756,77 @@ def _verify_legacy_migration() -> None:
     assert states["旧模拟策略"]["schedule_json"] == ""
     assert states["旧模拟策略"]["expires_on"] == ""
     server.DB_PATH = original_path
+
+
+def _verify_dot_upstream_connection_reuse() -> None:
+    cert_file = APP_DIR / "testdata" / "dot-test-cert.pem"
+    key_file = APP_DIR / "testdata" / "dot-test-key.pem"
+    original_make_ssl_context = dns.query.make_ssl_context
+    upstream = _DotUpstreamServer(("127.0.0.1", 0), cert_file, key_file)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    runtime = object.__new__(DnsRuntime)
+    runtime.timeout = 2
+    runtime._dot_tls_local = threading.local()
+    runtime._dot_tls_context_lock = threading.Lock()
+    runtime._dot_tls_context_value = None
+    runtime._dot_tls_connections_lock = threading.Lock()
+    runtime._dot_tls_connections = set()
+    server_info = {"address": "127.0.0.1", "port": upstream.server_address[1]}
+    group = {"transport": "tls", "tls_server_name": "localhost"}
+    wrong_name_group = {"transport": "tls", "tls_server_name": "wrong.example.test"}
+
+    def trusted_test_context(verify=True, check_hostname=True, alpns=None):
+        assert verify is True and check_hostname is True and alpns == ["dot"]
+        context = ssl.create_default_context(cafile=str(cert_file))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.set_alpn_protocols(alpns)
+        return context
+
+    def run_worker_queries() -> None:
+        for name in ("one.example.test", "two.example.test"):
+            query = dns.message.make_query(name, "A")
+            response = runtime._query_upstream(query, group, server_info)
+            assert response.answer[0][0].address == "192.0.2.80"
+        with upstream.connection_count_lock:
+            assert upstream.connection_count == 1, "DoT worker did not reuse its authenticated TLS connection"
+
+        closed_query = dns.message.make_query("close-after-answer.example.test", "A")
+        assert runtime._query_upstream(closed_query, group, server_info).answer
+        retry_query = dns.message.make_query("after-reconnect.example.test", "A")
+        assert runtime._query_upstream(retry_query, group, server_info).answer
+        with upstream.connection_count_lock:
+            assert upstream.connection_count == 2, "DoT stale-connection retry should establish one replacement connection"
+
+        try:
+            runtime._query_upstream(dns.message.make_query("bad-name.example.test", "A"), wrong_name_group, server_info)
+        except ssl.SSLCertVerificationError:
+            pass
+        else:
+            raise AssertionError("DoT upstream accepted a certificate with a mismatched TLS server name")
+
+    worker_errors: list[BaseException] = []
+
+    def guarded_worker_queries() -> None:
+        try:
+            run_worker_queries()
+        except BaseException as error:
+            worker_errors.append(error)
+
+    dns.query.make_ssl_context = trusted_test_context
+    worker = threading.Thread(target=guarded_worker_queries, name="dns-runtime-udp_test")
+    try:
+        worker.start()
+        worker.join(timeout=10)
+        assert not worker.is_alive(), "DoT connection reuse verification timed out"
+        if worker_errors:
+            raise worker_errors[0]
+    finally:
+        dns.query.make_ssl_context = original_make_ssl_context
+        runtime._close_all_dot_tls_connections()
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
 
 
 def _verify_upstream_source_parameters(runtime: DnsRuntime) -> None:
@@ -1232,6 +1351,7 @@ def main() -> None:
         status, _ = _api(base, f"/api/policies/{dot_policy['policy']['id']}/enable", {})
         assert status == 200
         original_tls = dns.query.tls
+        original_dot_reuse = runtime._query_dot_upstream_reusing_connection
         tls_calls = []
 
         def mock_tls_query(query, where, timeout, port, source=None, server_hostname=None, verify=True):
@@ -1240,7 +1360,19 @@ def main() -> None:
             response.flags |= dns.flags.AD
             return response
 
+        def mock_dot_reuse(query, group, upstream_server, source_address):
+            return mock_tls_query(
+                query,
+                where=upstream_server["address"],
+                timeout=runtime.timeout,
+                port=upstream_server["port"],
+                source=source_address,
+                server_hostname=group.get("tls_server_name") or upstream_server["address"],
+                verify=True,
+            )
+
         dns.query.tls = mock_tls_query
+        runtime._query_dot_upstream_reusing_connection = mock_dot_reuse
         try:
             dot_query = dns.message.make_query("dot-route.example.test", "A")
             dot_query.flags |= dns.flags.AD
@@ -1254,6 +1386,7 @@ def main() -> None:
             cd_answer = dns.query.udp(cd_query, "127.0.0.1", port=runtime.port, timeout=2)
         finally:
             dns.query.tls = original_tls
+            runtime._query_dot_upstream_reusing_connection = original_dot_reuse
         assert dot_answer.answer[0][0].address == "203.0.113.8" and (dot_answer.flags & dns.flags.AD)
         assert not (dot_silent_answer.flags & dns.flags.AD)
         assert do_answer.ednsflags & dns.flags.DO, f"expected DNSSEC OK response bit, received EDNS={do_answer.edns} flags={do_answer.ednsflags}"

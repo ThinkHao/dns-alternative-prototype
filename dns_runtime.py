@@ -54,6 +54,8 @@ DEFAULT_RECURSION_ALLOW_CIDRS = (
 )
 DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
+DOT_UPSTREAM_CONNECTION_CACHE_SIZE = 4
+DOT_UPSTREAM_CONNECTION_IDLE_SECONDS = 30.0
 UPSTREAM_FAILURE_COOLDOWN_BASE_SECONDS = 15.0
 UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS = 120.0
 UPSTREAM_LATENCY_EWMA_WEIGHT = 0.5
@@ -380,6 +382,11 @@ class DnsRuntime:
         self.host = host
         self.port = port
         self.timeout = timeout
+        self._dot_tls_local = threading.local()
+        self._dot_tls_context_lock = threading.Lock()
+        self._dot_tls_context_value: ssl.SSLContext | None = None
+        self._dot_tls_connections_lock = threading.Lock()
+        self._dot_tls_connections: set[ssl.SSLSocket] = set()
         self.proxy_protocol = proxy_protocol
         if query_log_retention_limit < 0:
             raise ValueError("查询日志留存上限必须为非负整数。")
@@ -507,6 +514,7 @@ class DnsRuntime:
                 continue
             server.shutdown()
             server.server_close()
+        self._close_all_dot_tls_connections()
         for thread in self.threads:
             thread.join(timeout=2)
         if self._health_thread:
@@ -1372,6 +1380,8 @@ class DnsRuntime:
                 bootstrap_address=server.get("bootstrap_address"),
             )
         if group.get("transport", "udp") == "tls":
+            if threading.current_thread().name.startswith(("dns-runtime-udp_", "dns-runtime-tcp_", "dns-runtime-dot_")):
+                return self._query_dot_upstream_reusing_connection(query, group, server, source_address)
             return dns.query.tls(
                 query,
                 where=server["address"],
@@ -1388,6 +1398,132 @@ class DnsRuntime:
             timeout=self.timeout,
             source=source_address,
         )
+        return response
+
+    def _dot_tls_context(self) -> ssl.SSLContext:
+        context = self._dot_tls_context_value
+        if context is None:
+            with self._dot_tls_context_lock:
+                context = self._dot_tls_context_value
+                if context is None:
+                    context = dns.query.make_ssl_context(verify=True, check_hostname=True, alpns=["dot"])
+                    self._dot_tls_context_value = context
+        return context
+
+    def _new_dot_tls_socket(self, group: dict, server: dict, source_address: str | None) -> ssl.SSLSocket:
+        address = server["address"]
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        raw_socket = socket.socket(family, socket.SOCK_STREAM)
+        tls_socket = None
+        try:
+            raw_socket.settimeout(self.timeout)
+            if source_address:
+                raw_socket.bind((source_address, 0))
+            raw_socket.connect((address, server["port"]))
+            raw_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            tls_socket = self._dot_tls_context().wrap_socket(
+                raw_socket,
+                server_hostname=group.get("tls_server_name") or address,
+                do_handshake_on_connect=False,
+            )
+            tls_socket.settimeout(self.timeout)
+            tls_socket.do_handshake()
+            tls_socket.setblocking(False)
+            return tls_socket
+        except Exception:
+            if tls_socket is not None:
+                self._close_dot_tls_socket(tls_socket)
+            raw_socket.close()
+            raise
+
+    def _dot_tls_cache(self) -> OrderedDict:
+        cache = getattr(self._dot_tls_local, "connections", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._dot_tls_local.connections = cache
+        return cache
+
+    @staticmethod
+    def _close_dot_tls_socket(connection: ssl.SSLSocket) -> None:
+        try:
+            connection.close()
+        except OSError:
+            pass
+
+    def _drop_dot_tls_socket(self, key: tuple, connection: ssl.SSLSocket) -> None:
+        cache = self._dot_tls_cache()
+        cached = cache.get(key)
+        if cached is not None and cached[0] is connection:
+            cache.pop(key, None)
+        with self._dot_tls_connections_lock:
+            self._dot_tls_connections.discard(connection)
+        self._close_dot_tls_socket(connection)
+
+    def _get_dot_tls_socket(self, key: tuple, group: dict, server: dict, source_address: str | None, force_new: bool = False) -> tuple[ssl.SSLSocket, bool]:
+        cache = self._dot_tls_cache()
+        now = time.monotonic()
+        for cached_key, (cached_socket, last_used) in tuple(cache.items()):
+            if now - last_used > DOT_UPSTREAM_CONNECTION_IDLE_SECONDS or cached_socket.fileno() < 0:
+                cache.pop(cached_key, None)
+                with self._dot_tls_connections_lock:
+                    self._dot_tls_connections.discard(cached_socket)
+                self._close_dot_tls_socket(cached_socket)
+        if not force_new:
+            cached = cache.pop(key, None)
+            if cached is not None:
+                connection, _last_used = cached
+                cache[key] = (connection, now)
+                return connection, True
+        connection = self._new_dot_tls_socket(group, server, source_address)
+        cache[key] = (connection, now)
+        with self._dot_tls_connections_lock:
+            self._dot_tls_connections.add(connection)
+        while len(cache) > DOT_UPSTREAM_CONNECTION_CACHE_SIZE:
+            _evicted_key, (evicted_socket, _last_used) = cache.popitem(last=False)
+            with self._dot_tls_connections_lock:
+                self._dot_tls_connections.discard(evicted_socket)
+            self._close_dot_tls_socket(evicted_socket)
+        return connection, False
+
+    def _close_all_dot_tls_connections(self) -> None:
+        with self._dot_tls_connections_lock:
+            connections = tuple(self._dot_tls_connections)
+            self._dot_tls_connections.clear()
+        for connection in connections:
+            self._close_dot_tls_socket(connection)
+
+    def _query_dot_upstream_reusing_connection(self, query: dns.message.Message, group: dict, server: dict, source_address: str | None) -> dns.message.Message:
+        server_hostname = group.get("tls_server_name") or server["address"]
+        key = (server["address"], server["port"], source_address or "", server_hostname.lower().rstrip("."))
+        connection, reused = self._get_dot_tls_socket(key, group, server, source_address)
+        try:
+            response = dns.query.tls(
+                query,
+                where=server["address"],
+                port=server["port"],
+                timeout=self.timeout,
+                sock=connection,
+            )
+        except UPSTREAM_QUERY_ERRORS:
+            self._drop_dot_tls_socket(key, connection)
+            if not reused:
+                raise
+            connection, _reused = self._get_dot_tls_socket(key, group, server, source_address, force_new=True)
+            try:
+                response = dns.query.tls(
+                    query,
+                    where=server["address"],
+                    port=server["port"],
+                    timeout=self.timeout,
+                    sock=connection,
+                )
+            except UPSTREAM_QUERY_ERRORS:
+                self._drop_dot_tls_socket(key, connection)
+                raise
+        cache = self._dot_tls_cache()
+        if key in cache and cache[key][0] is connection:
+            cache[key] = (connection, time.monotonic())
+            cache.move_to_end(key)
         return response
 
     def _query_upstream_group(self, query: dns.message.Message, group: dict) -> dns.message.Message | None:
