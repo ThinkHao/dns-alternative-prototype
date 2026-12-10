@@ -49,6 +49,13 @@ from dns_runtime import DnsRuntime, parse_proxy_v2_header
 class _MockUDPHandler(socketserver.BaseRequestHandler):
     def handle(self):
         wire, sock = self.request
+        request_count_lock = getattr(self.server, "request_count_lock", None)
+        if request_count_lock is not None:
+            with request_count_lock:
+                self.server.request_count += 1
+        response_delay_seconds = getattr(self.server, "response_delay_seconds", 0.0)
+        if response_delay_seconds:
+            time.sleep(response_delay_seconds)
         client_sources = getattr(self.server, "client_sources", None)
         if client_sources is not None:
             client_sources.put(self.client_address[0])
@@ -941,6 +948,9 @@ def main() -> None:
         raise AssertionError("unsupported upstream transport should be rejected")
     mock_udp = _UDPServer(("127.0.0.1", 0), _MockUDPHandler)
     mock_udp.client_sources = queue.Queue()
+    mock_udp.request_count_lock = threading.Lock()
+    mock_udp.request_count = 0
+    mock_udp.response_delay_seconds = 0.0
     mock_port = mock_udp.server_address[1]
     threading.Thread(target=mock_udp.serve_forever, daemon=True).start()
     mock_ipv6 = _IPv6UDPServer(("::1", 0), _MockUDPHandler)
@@ -1020,6 +1030,69 @@ def main() -> None:
         config_after_upstream = runtime._query_config()
         assert config_after_upstream is not config_before_upstream
         assert runtime._get_group()["name"] == "lab-upstream"
+        with mock_udp.request_count_lock:
+            coalescing_requests_before = mock_udp.request_count
+        mock_udp.response_delay_seconds = 0.1
+
+        def query_coalesced_miss(item: tuple[str, int]) -> tuple[int, str]:
+            transport, index = item
+            query = dns.message.make_query("coalesced-miss.example.test", "A")
+            query.id = 1000 + index
+            answer = (
+                dns.query.udp(query, "127.0.0.1", port=runtime.port, timeout=3)
+                if transport == "udp"
+                else dns.query.tcp(query, "127.0.0.1", port=runtime.port, timeout=3)
+            )
+            return answer.id, answer.answer[0][0].address
+
+        try:
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                coalesced_answers = list(pool.map(query_coalesced_miss, [
+                    *(("udp", index) for index in range(8)),
+                    *(("tcp", index + 8) for index in range(8)),
+                ]))
+        finally:
+            mock_udp.response_delay_seconds = 0.0
+        with mock_udp.request_count_lock:
+            coalescing_upstream_requests = mock_udp.request_count - coalescing_requests_before
+        assert coalesced_answers == [(1000 + index, "203.0.113.8") for index in range(16)]
+        assert coalescing_upstream_requests == 1, coalescing_upstream_requests
+        cacheable_coalescing_upstream_requests = coalescing_upstream_requests
+
+        with mock_udp.request_count_lock:
+            uncached_coalescing_requests_before = mock_udp.request_count
+        mock_udp.response_delay_seconds = 0.1
+
+        def query_coalesced_negative(index: int) -> tuple[int, int]:
+            query = dns.message.make_query("missing-without-soa.example.test", "A")
+            query.id = 2000 + index
+            answer = (
+                dns.query.udp(query, "127.0.0.1", port=runtime.port, timeout=3)
+                if index < 8
+                else dns.query.tcp(query, "127.0.0.1", port=runtime.port, timeout=3)
+            )
+            assert not any(rrset.rdtype == dns.rdatatype.SOA for rrset in answer.authority)
+            return answer.id, answer.rcode()
+
+        try:
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                coalesced_negative_answers = list(pool.map(query_coalesced_negative, range(16)))
+        finally:
+            mock_udp.response_delay_seconds = 0.0
+        with mock_udp.request_count_lock:
+            uncached_coalescing_upstream_requests = mock_udp.request_count - uncached_coalescing_requests_before
+        assert coalesced_negative_answers == [(2000 + index, dns.rcode.NXDOMAIN) for index in range(16)]
+        assert uncached_coalescing_upstream_requests == 1, uncached_coalescing_upstream_requests
+        coalescing_upstream_requests += uncached_coalescing_upstream_requests
+        followup_uncached = dns.query.udp(
+            dns.message.make_query("missing-without-soa.example.test", "A"),
+            "127.0.0.1", port=runtime.port, timeout=3,
+        )
+        assert followup_uncached.rcode() == dns.rcode.NXDOMAIN
+        with mock_udp.request_count_lock:
+            uncached_followup_requests = mock_udp.request_count - uncached_coalescing_requests_before
+        assert uncached_followup_requests == 2, uncached_followup_requests
+        coalescing_upstream_requests += 1
         status, upstream_test = _api(base, "/api/upstreams/test", {"name": "probe-only", "servers": [{"address": "127.0.0.1", "port": mock_port}]})
         assert status == 200 and upstream_test["ok"] and upstream_test["query"] == "example.com. A"
         probe_result = upstream_test["results"][0]
@@ -1030,13 +1103,13 @@ def main() -> None:
         status, upstream_state = _api(base, "/api/state")
         assert status == 200 and "probe-only" not in {group["name"] for group in upstream_state["upstreams"]}
         lab_server_stats = next(item for item in upstream_state["upstream_stats"] if item["group_name"] == "lab-upstream")
-        assert lab_server_stats["attempts"] == 0  # Manual connectivity probes do not count as forwarded DNS traffic.
+        assert lab_server_stats["attempts"] == coalescing_upstream_requests  # Manual connectivity probes add no attempts.
         stats_query = dns.message.make_query("upstream-stats-live.example.test", "A")
         stats_answer = dns.query.udp(stats_query, "127.0.0.1", port=runtime.port, timeout=2)
         assert stats_answer.answer[0][0].address == "203.0.113.8"
         status, forwarded_stats_state = _api(base, "/api/live-state")
         forwarded_stats = next(item for item in forwarded_stats_state["upstream_stats"] if item["group_name"] == "lab-upstream")
-        assert status == 200 and forwarded_stats["attempts"] == 1 and forwarded_stats["responses"] == 1
+        assert status == 200 and forwarded_stats["attempts"] == coalescing_upstream_requests + 1 and forwarded_stats["responses"] == coalescing_upstream_requests + 1
         assert forwarded_stats["last_rcode"] == "NOERROR" and forwarded_stats["last_latency_ms"] is not None
         assert set(forwarded_stats_state) == {"logs", "upstream_stats", "version", "dns_runtime"}
         assert len(forwarded_stats_state["logs"]) <= 5
@@ -2172,6 +2245,11 @@ def main() -> None:
             "upstream_negative_without_soa_is_not_cached": True,
             "upstream_cache_bypasses_tsig_and_edns_options": True,
             "upstream_cache_manual_clear_auth_audit_and_metrics": True,
+            "concurrent_cache_miss_coalescing_udp_tcp": (
+                cacheable_coalescing_upstream_requests == 1
+                and uncached_coalescing_upstream_requests == 1
+                and uncached_followup_requests == 2
+            ),
             "policy_domain_block_nxdomain_refused": True,
             "local_blocklist_preview_import_idna_hosts_suffix_matching_and_dnsdist_export": True,
             "blocklist_client_cidr_and_priority_exception": True,

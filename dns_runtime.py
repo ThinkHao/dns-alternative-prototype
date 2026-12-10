@@ -82,6 +82,15 @@ _RUNTIME_REGISTRY_LOCK = threading.Lock()
 _RUNTIME_REGISTRY: dict[str, weakref.WeakSet] = {}
 
 
+class _InFlightDNSQuery:
+    __slots__ = ("event", "response_wire", "completed_at")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.response_wire: bytes | None = None
+        self.completed_at: float | None = None
+
+
 def parse_proxy_v2_header(payload: bytes, expected_protocol: int, trusted_peer_ip: str | None = None) -> tuple[str, bytes]:
     if len(payload) < 16 or payload[:12] != PROXY_V2_SIGNATURE:
         raise ValueError("缺少有效的 PROXY v2 头。")
@@ -437,6 +446,8 @@ class DnsRuntime:
         self._log_thread: threading.Thread | None = None
         self._query_log_write_errors = 0
         self._response_cache: OrderedDict[tuple, tuple[bytes, tuple[int, ...], float, float, bool]] = OrderedDict()
+        self._inflight_queries_lock = threading.Lock()
+        self._inflight_queries: dict[tuple, _InFlightDNSQuery] = {}
         self._cache_hits = 0
         self._cache_misses = 0
         self._server_offsets: dict[str, int] = {}
@@ -1684,6 +1695,25 @@ class DnsRuntime:
             while len(self._response_cache) > DNS_CACHE_MAX_ENTRIES:
                 self._response_cache.popitem(last=False)
 
+    def _join_inflight_query(self, key: tuple) -> tuple[_InFlightDNSQuery, bool]:
+        with self._inflight_queries_lock:
+            flight = self._inflight_queries.get(key)
+            if flight is not None:
+                return flight, False
+            flight = _InFlightDNSQuery()
+            self._inflight_queries[key] = flight
+            return flight, True
+
+    def _complete_inflight_query(
+        self, key: tuple, flight: _InFlightDNSQuery, response_wire: bytes | None,
+    ) -> None:
+        with self._inflight_queries_lock:
+            flight.response_wire = response_wire
+            flight.completed_at = time.monotonic()
+            if self._inflight_queries.get(key) is flight:
+                del self._inflight_queries[key]
+            flight.event.set()
+
     @staticmethod
     def _servfail(query: dns.message.Message) -> dns.message.Message:
         response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
@@ -1823,6 +1853,10 @@ class DnsRuntime:
 
     def _answer(self, wire: bytes, client_ip: str) -> bytes | None:
         started = time.monotonic()
+        flight = None
+        flight_key = None
+        flight_owner = False
+        flight_response_wire = None
         try:
             fields = self._simple_query_fields(wire)
             if fields is not None:
@@ -1924,6 +1958,79 @@ class DnsRuntime:
                 self._log(client_ip, qname, qtype, "上游缓存命中", route_name, rcode, (time.monotonic() - started) * 1000)
                 return cached.to_wire()
 
+            if cache_key is not None:
+                flight_key = cache_key
+                flight, flight_owner = self._join_inflight_query(cache_key)
+                if not flight_owner:
+                    flight.event.wait()
+                    if flight.response_wire is not None:
+                        cached = self._cache_get(
+                            cache_key,
+                            query.id,
+                            fast_wire=query.edns < 0,
+                            clear_ad=clear_cached_ad,
+                            count_miss=False,
+                        )
+                        if cached is not None:
+                            if isinstance(cached, bytes):
+                                rcode = dns.rcode.to_text(cached[3] & 0x0F)
+                                self._log(client_ip, qname, qtype, "上游并发合并", route_name, rcode, (time.monotonic() - started) * 1000)
+                                return cached
+                            self._echo_dnssec_ok(query, cached)
+                            if clear_cached_ad:
+                                cached.flags &= ~dns.flags.AD
+                            rcode = dns.rcode.to_text(cached.rcode())
+                            self._log(client_ip, qname, qtype, "上游并发合并", route_name, rcode, (time.monotonic() - started) * 1000)
+                            return cached.to_wire()
+
+                        shared_wire = bytearray(flight.response_wire)
+                        completed_at = flight.completed_at
+                        if completed_at is None:
+                            completed_at = time.monotonic()
+                        elapsed = int(max(0.0, time.monotonic() - completed_at))
+                        try:
+                            ttl_offsets = self._wire_ttl_offsets(shared_wire)
+                        except ValueError:
+                            ttl_offsets = ()
+                        for ttl_offset in ttl_offsets:
+                            ttl = struct.unpack_from("!I", shared_wire, ttl_offset)[0]
+                            struct.pack_into("!I", shared_wire, ttl_offset, max(0, ttl - elapsed))
+                        struct.pack_into("!H", shared_wire, 0, query.id)
+                        if clear_cached_ad:
+                            flags = struct.unpack_from("!H", shared_wire, 2)[0] & ~DNS_FLAG_AD
+                            struct.pack_into("!H", shared_wire, 2, flags)
+                        shared_response = bytes(shared_wire)
+                        rcode = dns.rcode.to_text(shared_response[3] & 0x0F)
+                        self._log(client_ip, qname, qtype, "上游并发合并", route_name, rcode, (time.monotonic() - started) * 1000)
+                        return shared_response
+            if flight_owner:
+                cached = self._cache_get(
+                    cache_key,
+                    query.id,
+                    fast_wire=query.edns < 0,
+                    clear_ad=False,
+                    count_miss=False,
+                )
+                if cached is not None:
+                    if isinstance(cached, bytes):
+                        flight_response_wire = cached
+                        response_wire = cached
+                        if clear_cached_ad:
+                            response_wire_buffer = bytearray(response_wire)
+                            flags = struct.unpack_from("!H", response_wire_buffer, 2)[0] & ~DNS_FLAG_AD
+                            struct.pack_into("!H", response_wire_buffer, 2, flags)
+                            response_wire = bytes(response_wire_buffer)
+                        rcode = dns.rcode.to_text(response_wire[3] & 0x0F)
+                        self._log(client_ip, qname, qtype, "上游缓存命中", route_name, rcode, (time.monotonic() - started) * 1000)
+                        return response_wire
+                    self._echo_dnssec_ok(query, cached)
+                    flight_response_wire = cached.to_wire()
+                    if clear_cached_ad:
+                        cached.flags &= ~dns.flags.AD
+                    rcode = dns.rcode.to_text(cached.rcode())
+                    self._log(client_ip, qname, qtype, "上游缓存命中", route_name, rcode, (time.monotonic() - started) * 1000)
+                    return cached.to_wire()
+
             response = self._query_upstream_group(query, group)
             if response is None:
                 response = self._servfail(query)
@@ -1935,8 +2042,13 @@ class DnsRuntime:
                 action = "上游 SERVFAIL" if response.rcode() == dns.rcode.SERVFAIL else "上游转发"
                 self._log(client_ip, qname, qtype, action, route_name, rcode, (time.monotonic() - started) * 1000)
             self._echo_dnssec_ok(query, response)
+            if flight_owner:
+                flight_response_wire = response.to_wire()
             if not trust_upstream_ad or not client_requests_dnssec_status or client_disables_dnssec:
                 response.flags &= ~dns.flags.AD
             return response.to_wire()
         except (dns.exception.DNSException, ValueError, struct.error):
             return None
+        finally:
+            if flight_owner and flight is not None and flight_key is not None:
+                self._complete_inflight_query(flight_key, flight, flight_response_wire)
