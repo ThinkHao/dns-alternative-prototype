@@ -1,6 +1,6 @@
 # 域衡 DNS 替代品
 
-当前正式版本：**v1.0.17**。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
+当前正式版本：**v1.0.18**。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
 
 ## 功能范围
 
@@ -9,7 +9,7 @@
 - 策略可选设置到期日，到期日当天仍有效，服务器本地日期进入次日后停止命中并从发布预览排除；留空表示长期有效。到期日及其编辑记录可通过配置快照和审计事件追溯，修改到期日可恢复。dnsdist 规则片段不支持到期调度，因此所有带到期日的策略都不会导出到该片段，仅由本机 Python DNS 运行时执行。
 - 策略动作支持固定 A/AAAA、2–16 个同类型 IPv4 或 IPv6 地址的 A/AAAA 多地址轮询、上游转发及域名拦截；可导入本地威胁域名库，或使用 `deploy/feeds/update_feeds.py` 拉取纯文本在线情报。威胁库支持 IDN、hosts 文本、精确/后缀匹配、客户端 CIDR、优先级、预览、同名替换、启停、审计和配置备份恢复。单来源最多 20000 个域名、全部来源合计最多 50000 个。威胁条目同步进入 dnsdist 规则预览。轮询策略可选 TCP 或 HTTP GET 健康检查（5–300 秒），故障地址会从答复中摘除，全部故障时回退到下一条匹配策略或默认上游。启动或变更后首次探测完成前，未知目标暂按可用处理。TCP 检查连接端口；HTTP 检查只接受 2xx 状态，不验证 HTTPS、响应内容或业务语义；dnsdist 预览片段不执行此健康检查。威胁库变更后最多约 0.5 秒同步到查询运行时；在线情报由运维方显式执行拉取命令或配置外部定时器，应用内置定时调度尚未实现。
 - 管理单机权威区域和 A、AAAA、CAA、CNAME、DNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；DNAME 为子域查询返回标准 DNAME 与合成 CNAME；支持 DNS 通配符合成和空非终端 NODATA；子域 NS 委派返回非权威 referral，并附带区内名称服务器的 A/AAAA glue；控制台支持编辑区域记录和 SOA 的 MNAME、RNAME、默认/负缓存 TTL、refresh、retry、expire；支持 BIND 区域文件导入/导出、TCP AXFR 和基于最近 16 个 serial 快照的 IXFR 增量；区域传送默认拒绝，可按区域同时校验来源 CIDR 与 TSIG HMAC-SHA256。请求 serial 超出保留历史时回退为完整 AXFR。自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录或 SOA 设置变更时递增 SOA serial。
-- 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。
+- 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。上游组在没有有效延迟样本时轮询探测；有样本后按短时延迟优先，SERVFAIL 节点排在正常节点之后。60 秒未更新的样本会重新参与探测，其他端点仍作为故障回退。
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。DoT/DoH 组可选择信任加密上游的 DNSSEC AD 验证标记：本机发送 AD 请求信号，并且只在客户端请求 AD/DO、未设置 CD 时回传上游 AD；明文上游的 AD 始终清除。该选项信任上游验证，不代表本机执行完整 DNSSEC 验签，遵循 [RFC 3655](https://www.rfc-editor.org/rfc/rfc3655.html) 和 [RFC 6840](https://www.rfc-editor.org/rfc/rfc6840.html) 的 AD 位信任与请求语义。
 - 保存上游组前可从控制台并行测试每个端点，以 `example.com. A` 检查 DNS 响应、RCODE 与延迟；测试不会保存配置。DoH/DoT 测试沿用实际转发时的证书校验，查询结果只反映该测试时刻和探测域名。
 - 客户端可通过 `/dns-query` 使用 DNS-over-HTTPS，支持 RFC 8484 GET/POST；HTTPS 由同机反向代理终止，转发客户端地址后仍按递归 CIDR 策略检查。
@@ -49,7 +49,7 @@ cp .env.example .env
 编辑 `.env`，至少设置发布版本。要作为局域网 DNS 使用时，再设置 DNS 监听地址和宿主机端口：
 
 ```dotenv
-DNS_ALT_VERSION=v1.0.17
+DNS_ALT_VERSION=v1.0.18
 DNS_ALT_API_PORT=8765
 DNS_ALT_DNS_HOST=0.0.0.0
 DNS_ALT_BIND_ADDRESS=0.0.0.0
@@ -122,7 +122,7 @@ SQLite 位于持久卷 `dns-data`。`docker compose down` 不会删除数据；�
 升级时先在控制台导出配置备份，再指定新版本并拉取：
 
 ```sh
-# 修改 .env 中 DNS_ALT_VERSION，例如改为 v1.0.17
+# 修改 .env 中 DNS_ALT_VERSION，例如改为 v1.0.18
 docker compose --env-file .env -f compose.release.yml pull
 docker compose --env-file .env -f compose.release.yml up -d
 ```
@@ -158,7 +158,7 @@ dig @127.0.0.1 -p 15300 example.com
 升级前先导出配置备份，再把 Quadlet 文件中的 `Image=` 改为目标版本，拉取镜像并重启服务。回退时改回旧版本 tag 并重启；数据目录保持不变：
 
 ```sh
-sudo podman pull ghcr.io/thinkhao/dns-alternative-prototype:v1.0.17
+sudo podman pull ghcr.io/thinkhao/dns-alternative-prototype:v1.0.18
 sudo systemctl daemon-reload
 sudo systemctl restart dns-alternative.service
 ```
@@ -401,7 +401,7 @@ python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol both --queries 1
 
 脚本逐协议输出 JSON，包括成功数、RCODE、QPS、P50/P95/P99 和最大延迟。TCP 的 `--tcp-connection new` 会将每次建连时间计入查询延迟，`reuse` 则预先建立连接并由每个 worker 连续发送查询；可用两种模式观察连接建立与往返时延的影响。服务的 `/metrics` 还提供 DNS 处理、上游等待、worker 调度和响应写出耗时直方图；对比压测前后的计数差值，可判断延迟主要来自上游、请求处理还是 worker 排队。上游耗时按传输类型聚合，不带域名、客户端或上游地址标签。`--unique-names` 为每个请求生成不同的随机子域名，减少缓存命中，用于近似观察上游未命中路径。示例中的 `example.com` 应替换为你控制的测试域名；请求会进入真实 DNS 链路并写入查询日志，确认测试范围后再限制请求量，只在测试实例运行。
 
-当前正式版为 [v1.0.17](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.17)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.17` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 离线镜像包及 SHA256 文件，供无法直连 GHCR 的主机经可信通道导入。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
+当前正式版为 [v1.0.18](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.18)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.18` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像。`release.yml` 检查 tag 与 `VERSION` 一致，随后创建 GitHub Release。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 离线镜像包及 SHA256 文件，供无法直连 GHCR 的主机经可信通道导入。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
 ## 产品参考
 

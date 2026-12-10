@@ -50,6 +50,8 @@ DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
 UPSTREAM_FAILURE_COOLDOWN_BASE_SECONDS = 15.0
 UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS = 120.0
+UPSTREAM_LATENCY_EWMA_WEIGHT = 0.5
+UPSTREAM_LATENCY_STALE_SECONDS = 60.0
 UPSTREAM_SERVER_STATS_MAX_ENTRIES = 2048
 DNS_QUERY_DURATION_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 DNS_QUERY_DURATION_TRANSPORTS = ("udp", "tcp", "dot", "doh")
@@ -1166,6 +1168,23 @@ class DnsRuntime:
                     available.append(server)
                     if failure:
                         self._upstream_server_failures.pop(key, None)
+                        stats = self._upstream_server_stats.get(key)
+                        if stats is not None:
+                            stats["recent_latency_ms"] = None
+
+            def latency_order(server: dict) -> tuple[int, float]:
+                stats = self._upstream_server_stats.get(self._upstream_server_key(group, server))
+                if not stats:
+                    return (0, 0.0)
+                latency = stats.get("recent_latency_ms")
+                observed_at = stats.get("last_latency_at")
+                if latency is None or observed_at is None or now - observed_at >= UPSTREAM_LATENCY_STALE_SECONDS:
+                    return (0, 0.0)
+                if stats.get("last_rcode") == dns.rcode.to_text(dns.rcode.SERVFAIL):
+                    return (2, float(latency))
+                return (1, float(latency))
+
+            available.sort(key=latency_order)
             return available + cooling_down if available else ordered
 
     @staticmethod
@@ -1212,6 +1231,8 @@ class DnsRuntime:
                         "last_error": "",
                         "last_latency_ms": None,
                         "average_latency_ms": None,
+                        "recent_latency_ms": None,
+                        "last_latency_at": None,
                     }
                     self._upstream_server_stats[key] = stats
                 else:
@@ -1228,6 +1249,16 @@ class DnsRuntime:
                     previous_average = stats["average_latency_ms"] or 0.0
                     stats["average_latency_ms"] = round(previous_average + (latency_ms - previous_average) / count, 2)
                     stats["last_latency_ms"] = round(latency_ms, 2)
+                    previous_recent = stats["recent_latency_ms"]
+                    if previous_recent is None:
+                        stats["recent_latency_ms"] = round(latency_ms, 2)
+                    else:
+                        stats["recent_latency_ms"] = round(
+                            previous_recent * (1 - UPSTREAM_LATENCY_EWMA_WEIGHT)
+                            + latency_ms * UPSTREAM_LATENCY_EWMA_WEIGHT,
+                            2,
+                        )
+                    stats["last_latency_at"] = now
                 if len(self._upstream_server_stats) > UPSTREAM_SERVER_STATS_MAX_ENTRIES:
                     self._upstream_server_stats.popitem(last=False)
             if success:
