@@ -1404,12 +1404,23 @@ class DnsRuntime:
 
     @staticmethod
     def _cache_key(group: dict, query: dns.message.Message) -> tuple | None:
-        if DnsRuntime._has_message_signature(query) or query.options:
+        if (
+            DnsRuntime._has_message_signature(query)
+            or query.options
+            or len(query.question) != 1
+            or query.answer
+            or query.authority
+            or any(rrset.rdtype != dns.rdatatype.OPT for rrset in query.additional)
+        ):
             return None
-        query_wire = bytearray(query.to_wire())
-        query_wire[:2] = b"\x00\x00"
+        question = query.question[0]
         servers = tuple((server["address"], server["port"], server.get("bootstrap_address", "")) for server in group["servers"])
-        return group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""), group.get("source_address", ""), bool(group.get("trust_dnssec_ad", False)), servers, bytes(query_wire)
+        return (
+            group["name"], group.get("transport", "udp"), group.get("tls_server_name", ""),
+            group.get("source_address", ""), bool(group.get("trust_dnssec_ad", False)), servers,
+            query.opcode(), query.flags, question.name.to_text(), question.rdtype, question.rdclass,
+            query.edns, query.payload, query.ednsflags,
+        )
 
     @staticmethod
     def _echo_dnssec_ok(query: dns.message.Message, response: dns.message.Message) -> None:

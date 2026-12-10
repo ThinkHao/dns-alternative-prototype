@@ -720,6 +720,30 @@ def _verify_upstream_source_parameters(runtime: DnsRuntime) -> None:
     cache_group = {"name": "cache-source", "servers": [{"address": "127.0.0.1", "port": 53}]}
     assert DnsRuntime._cache_key({**cache_group, "source_address": "127.0.0.1"}, query) != DnsRuntime._cache_key({**cache_group, "source_address": "127.0.0.2"}, query)
 
+    cache_query = dns.message.make_query("MiXeD.cache.example.test", "A")
+    cache_key = DnsRuntime._cache_key(cache_group, cache_query)
+    same_query_new_id = dns.message.make_query("MiXeD.cache.example.test", "A")
+    same_query_new_id.id = (cache_query.id + 1) % 65536
+    assert DnsRuntime._cache_key(cache_group, same_query_new_id) == cache_key
+    assert DnsRuntime._cache_key(cache_group, dns.message.make_query("mixed.cache.example.test", "A")) != cache_key
+    no_recursion_query = dns.message.make_query("MiXeD.cache.example.test", "A")
+    no_recursion_query.flags &= ~dns.flags.RD
+    assert DnsRuntime._cache_key(cache_group, no_recursion_query) != cache_key
+    checking_disabled_query = dns.message.make_query("MiXeD.cache.example.test", "A")
+    checking_disabled_query.flags |= dns.flags.CD
+    assert DnsRuntime._cache_key(cache_group, checking_disabled_query) != cache_key
+    authenticated_data_query = dns.message.make_query("MiXeD.cache.example.test", "A")
+    authenticated_data_query.flags |= dns.flags.AD
+    assert DnsRuntime._cache_key(cache_group, authenticated_data_query) != cache_key
+    plain_edns_query = dns.message.make_query("MiXeD.cache.example.test", "A")
+    plain_edns_query.use_edns(edns=0)
+    dnssec_edns_query = dns.message.make_query("MiXeD.cache.example.test", "A")
+    dnssec_edns_query.use_edns(edns=0, ednsflags=dns.flags.DO)
+    assert DnsRuntime._cache_key(cache_group, plain_edns_query) != DnsRuntime._cache_key(cache_group, dnssec_edns_query)
+    additional_query = dns.message.make_query("MiXeD.cache.example.test", "A")
+    additional_query.additional.append(dns.rrset.from_text("glue.cache.example.test", 30, "IN", "A", "192.0.2.1"))
+    assert DnsRuntime._cache_key(cache_group, additional_query) is None
+
 
 def _verify_log_batch_deadline_race() -> None:
     runtime = object.__new__(DnsRuntime)
@@ -2041,6 +2065,7 @@ def main() -> None:
             "upstream_positive_cache_serves_hits": True,
             "upstream_cache_ttl_decrements": True,
             "upstream_cache_expiration_and_query_id_isolation": True,
+            "upstream_cache_key_semantics_and_dnssec_isolation": True,
             "upstream_nxdomain_negative_cache_uses_soa_ttl": True,
             "upstream_nodata_negative_cache_uses_soa_ttl": True,
             "upstream_negative_without_soa_is_not_cached": True,
