@@ -72,6 +72,25 @@ def main() -> None:
                 text=True,
                 timeout=20,
             )
+            reused_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("benchmark_dns.py")),
+                    "--server", "127.0.0.1",
+                    "--port", str(runtime.port),
+                    "--protocol", "tcp",
+                    "--tcp-connection", "reuse",
+                    "--queries", "32",
+                    "--concurrency", "4",
+                    "--warmup", "2",
+                    "--name", "bench.example.test",
+                    "--unique-names",
+                    "--type", "A",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
         finally:
             runtime.stop()
             server.DB_PATH = original_db_path
@@ -80,10 +99,23 @@ def main() -> None:
         reports = [json.loads(line) for line in result.stdout.splitlines()]
         assert len(reports) == 2
         assert {report["protocol"] for report in reports} == {"UDP", "TCP"}
+        tcp_report = next(report for report in reports if report["protocol"] == "TCP")
+        udp_report = next(report for report in reports if report["protocol"] == "UDP")
+        assert tcp_report["tcp_connection_mode"] == "new"
+        assert tcp_report["tcp_connection_setup_included"]
+        assert udp_report["tcp_connection_mode"] == "not-applicable"
+        assert not udp_report["tcp_connection_setup_included"]
+        assert reused_result.returncode == 0, reused_result.stderr or reused_result.stdout
+        reused_reports = [json.loads(line) for line in reused_result.stdout.splitlines()]
+        assert len(reused_reports) == 1 and reused_reports[0]["protocol"] == "TCP"
+        assert reused_reports[0]["tcp_connection_mode"] == "reuse"
+        assert not reused_reports[0]["tcp_connection_setup_included"]
+        assert reused_reports[0]["success"] == 32 and not reused_reports[0]["errors"]
+        assert reused_reports[0]["rcode_counts"] == {"NOERROR": 32}
         assert all(report["unique_names"] for report in reports)
         assert all(report["success"] == 32 and not report["errors"] for report in reports)
         assert all(report["rcode_counts"] == {"NOERROR": 32} for report in reports)
-        assert len(observed_names) == 68
+        assert len(observed_names) == 102
         assert len(set(observed_names)) == len(observed_names)
         print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True}, ensure_ascii=False))
 

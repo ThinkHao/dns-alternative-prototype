@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import secrets
+import socket
 import time
 
 import dns.message
@@ -27,17 +28,53 @@ def _positive_int(value: str) -> int:
     return number
 
 
-def _request(server: str, port: int, name: str, rdtype: int, protocol: str, timeout: float) -> tuple[float, str | None, str | None]:
+def _request(server: str, port: int, name: str, rdtype: int, protocol: str, timeout: float, sock: socket.socket | None = None) -> tuple[float, str | None, str | None]:
     started = time.perf_counter()
     try:
         query = dns.message.make_query(name, rdtype)
         if protocol == "udp":
             response = dns.query.udp(query, server, port=port, timeout=timeout)
         else:
-            response = dns.query.tcp(query, server, port=port, timeout=timeout)
+            response = dns.query.tcp(query, server, port=port, timeout=timeout, sock=sock)
         return (time.perf_counter() - started) * 1000, dns.rcode.to_text(response.rcode()), None
     except Exception as exc:
         return (time.perf_counter() - started) * 1000, None, type(exc).__name__
+
+
+def _run_reused_tcp(args: argparse.Namespace, query_name, query_type: int) -> tuple[list[tuple[float, str | None, str | None]], int, float]:
+    worker_count = min(args.concurrency, args.queries)
+    sockets: list[socket.socket] = []
+    try:
+        for _ in range(worker_count):
+            sock = socket.create_connection((args.server, args.port), timeout=args.timeout)
+            sock.setblocking(False)
+            sockets.append(sock)
+
+        warmup_failures = 0
+        for index in range(args.warmup):
+            sample = _request(args.server, args.port, query_name(index, warmup=True), query_type, "tcp", args.timeout, sockets[index % worker_count])
+            warmup_failures += sample[2] is not None
+
+        started = time.perf_counter()
+
+        def run_worker(worker_index: int) -> list[tuple[float, str | None, str | None]]:
+            sock = sockets[worker_index]
+            return [
+                _request(args.server, args.port, query_name(index), query_type, "tcp", args.timeout, sock)
+                for index in range(worker_index, args.queries, worker_count)
+            ]
+
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            worker_samples = list(pool.map(run_worker, range(worker_count)))
+        duration = time.perf_counter() - started
+        samples = [sample for group in worker_samples for sample in group]
+        return samples, warmup_failures, duration
+    except OSError as exc:
+        failed = (0.0, None, type(exc).__name__)
+        return [failed] * args.queries, args.warmup, 0.0
+    finally:
+        for sock in sockets:
+            sock.close()
 
 
 def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
@@ -51,17 +88,20 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         label = f"bench-{run_id}-{'w' if warmup else 'q'}{index}"
         return f"{label}.{suffix}"
 
-    warmup_failures = sum(
-        _request(args.server, args.port, query_name(index, warmup=True), query_type, protocol, args.timeout)[2] is not None
-        for index in range(args.warmup)
-    )
-    started = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        samples = list(pool.map(
-            lambda index: _request(args.server, args.port, query_name(index), query_type, protocol, args.timeout),
-            range(args.queries),
-        ))
-    duration = time.perf_counter() - started
+    if protocol == "tcp" and args.tcp_connection == "reuse":
+        samples, warmup_failures, duration = _run_reused_tcp(args, query_name, query_type)
+    else:
+        warmup_failures = sum(
+            _request(args.server, args.port, query_name(index, warmup=True), query_type, protocol, args.timeout)[2] is not None
+            for index in range(args.warmup)
+        )
+        started = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+            samples = list(pool.map(
+                lambda index: _request(args.server, args.port, query_name(index), query_type, protocol, args.timeout),
+                range(args.queries),
+            ))
+        duration = time.perf_counter() - started
     latencies = sorted(sample[0] for sample in samples)
     rcodes = Counter(sample[1] for sample in samples if sample[1] is not None)
     errors = Counter(sample[2] for sample in samples if sample[2] is not None)
@@ -74,6 +114,8 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         "server": args.server,
         "port": args.port,
         "protocol": protocol.upper(),
+        "tcp_connection_mode": args.tcp_connection if protocol == "tcp" else "not-applicable",
+        "tcp_connection_setup_included": protocol == "tcp" and args.tcp_connection == "new",
         "query": f"{args.name} {args.type.upper()}",
         "queries": args.queries,
         "concurrency": args.concurrency,
@@ -96,6 +138,7 @@ def main() -> int:
     parser.add_argument("--server", default="127.0.0.1", help="DNS server address")
     parser.add_argument("--port", type=int, default=53, help="DNS UDP/TCP port")
     parser.add_argument("--protocol", choices=("udp", "tcp", "both"), default="both")
+    parser.add_argument("--tcp-connection", choices=("new", "reuse"), default="new", help="open one connection per query or reuse one per worker")
     parser.add_argument("--queries", type=_positive_int, default=1000)
     parser.add_argument("--concurrency", type=_positive_int, default=16)
     parser.add_argument("--warmup", type=int, default=12)
