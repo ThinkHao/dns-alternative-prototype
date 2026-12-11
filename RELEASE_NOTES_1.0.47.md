@@ -10,4 +10,4 @@
 
 - Windows Python 3.13：`python verify_mvp.py` 全量通过。
 - Node.js：控制台内联 JavaScript 语法检查通过。
-- 发布候选和多平台 Actions 验证结果将在发布前补入。
+- GitHub Actions [跨平台候选构建与验证](https://github.com/ThinkHao/dns-alternative-prototype/actions/runs/48718418859) 通过，包含运行时回归、dnsdist 检查、amd64/arm64 构建，以及候选镜像 UDP/TCP 53 冒烟。
