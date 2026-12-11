@@ -778,7 +778,7 @@ class DnsRuntime:
         self._query_config_lock = threading.Lock()
         self._query_config_snapshot: tuple[float, dict | None] = (0.0, None)
         self._blocklist_cache_lock = threading.Lock()
-        self._blocklist_cache_snapshot: tuple[float, list[dict]] = (0.0, [])
+        self._blocklist_cache_snapshot: tuple[bool, list[dict]] = (False, [])
         self._query_count = 0
         self._query_duration_lock = threading.Lock()
         self._upstream_query_duration_lock = threading.Lock()
@@ -1024,7 +1024,7 @@ class DnsRuntime:
             with runtime._query_config_lock:
                 runtime._query_config_snapshot = (0.0, None)
             with runtime._blocklist_cache_lock:
-                runtime._blocklist_cache_snapshot = (0.0, [])
+                runtime._blocklist_cache_snapshot = (False, [])
             with runtime._authoritative_cache_lock:
                 runtime._authoritative_response_cache = {}
 
@@ -1235,14 +1235,12 @@ class DnsRuntime:
         return candidates
 
     def _active_blocklists(self) -> list[dict]:
-        now = time.monotonic()
-        loaded_at, cached = self._blocklist_cache_snapshot
-        if now - loaded_at < 0.5:
+        loaded, cached = self._blocklist_cache_snapshot
+        if loaded:
             return cached
         with self._blocklist_cache_lock:
-            loaded_at, cached = self._blocklist_cache_snapshot
-            now = time.monotonic()
-            if now - loaded_at < 0.5:
+            loaded, cached = self._blocklist_cache_snapshot
+            if loaded:
                 return cached
             with self._connect() as db:
                 rows = db.execute("SELECT id,name,match_mode,client_networks_json,priority,domains_json FROM domain_blocklists WHERE status='启用'").fetchall()
@@ -1254,7 +1252,7 @@ class DnsRuntime:
                 except (ValueError, TypeError, json.JSONDecodeError):
                     continue
                 cache.append({"id": row["id"], "name": row["name"], "match_mode": row["match_mode"], "client_networks": [str(value) for value in networks], "networks": networks, "priority": row["priority"], "domains": domains})
-            self._blocklist_cache_snapshot = (time.monotonic(), cache)
+            self._blocklist_cache_snapshot = (True, cache)
             return cache
 
     def _recursion_allowed(self, client_ip: str) -> bool:

@@ -2657,7 +2657,6 @@ def main() -> None:
         assert status == 200
         status, replaced_feed = _api(base, "/api/blocklists", {"name": "local-test-feed", "match_mode": "exact", "client_networks": ["127.0.0.0/8"], "priority": 500, "domains": "malware.example.test"})
         assert status == 200 and replaced_feed["domain_count"] == 1
-        time.sleep(0.55)
         runtime._active_blocklists()
         exact_root = dns.query.udp(dns.message.make_query("malware.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         exact_child = dns.query.udp(dns.message.make_query("child.malware.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
@@ -2724,7 +2723,6 @@ def main() -> None:
         assert imported_udp_group["source_address"] == "127.0.0.1"
         status, _ = _api(base, f"/api/blocklists/{blocklist_id}/disable", {})
         assert status == 200
-        time.sleep(0.55)
         runtime._active_blocklists()
         disabled_feed_answer = dns.query.udp(dns.message.make_query("malware.example.test", "A"), "127.0.0.1", port=listen_port, timeout=2)
         assert disabled_feed_answer.answer[0][0].address == "203.0.113.8"
