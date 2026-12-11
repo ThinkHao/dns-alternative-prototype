@@ -464,7 +464,7 @@ class DnsRuntime:
         self._log_accepting = False
         self._log_thread: threading.Thread | None = None
         self._query_log_write_errors = 0
-        self._response_cache: OrderedDict[tuple, tuple[bytes, tuple[int, ...], float, float, bool]] = OrderedDict()
+        self._response_cache: OrderedDict[tuple, tuple[bytes, tuple[int, ...], float, float]] = OrderedDict()
         self._inflight_queries_lock = threading.Lock()
         self._inflight_queries: dict[tuple, _InFlightDNSQuery] = {}
         self._cache_hits = 0
@@ -1912,7 +1912,18 @@ class DnsRuntime:
             for rrset in message.additional
         )
 
-    def _cache_get(self, key: tuple, query_id: int, *, fast_wire: bool = False, clear_ad: bool = False, count_miss: bool = True) -> dns.message.Message | bytes | None:
+    def _cache_get(
+        self,
+        key: tuple,
+        query_id: int,
+        *,
+        fast_wire: bool = False,
+        edns: int = -1,
+        payload: int = 1232,
+        ednsflags: int = 0,
+        clear_ad: bool = False,
+        count_miss: bool = True,
+    ) -> dns.message.Message | bytes | None:
         now = time.monotonic()
         with self._lock:
             cached = self._response_cache.get(key)
@@ -1920,7 +1931,7 @@ class DnsRuntime:
                 if count_miss:
                     self._cache_misses += 1
                 return None
-            wire, ttl_offsets, stored_at, expires_at, response_has_no_edns = cached
+            wire, ttl_offsets, stored_at, expires_at = cached
             if expires_at <= now:
                 self._response_cache.pop(key, None)
                 if count_miss:
@@ -1929,7 +1940,7 @@ class DnsRuntime:
             self._response_cache.move_to_end(key)
             self._cache_hits += 1
         elapsed = int(now - stored_at)
-        if fast_wire and response_has_no_edns:
+        if fast_wire:
             response_wire = bytearray(wire)
             struct.pack_into("!H", response_wire, 0, query_id)
             for ttl_offset in ttl_offsets:
@@ -1938,6 +1949,11 @@ class DnsRuntime:
             if clear_ad:
                 flags = struct.unpack_from("!H", response_wire, 2)[0] & ~DNS_FLAG_AD
                 struct.pack_into("!H", response_wire, 2, flags)
+            if edns >= 0:
+                additional_count = struct.unpack_from("!H", response_wire, 10)[0]
+                struct.pack_into("!H", response_wire, 10, additional_count + 1)
+                opt_ttl = (edns << 16) | (ednsflags & dns.flags.DO)
+                response_wire.extend(b"\x00" + struct.pack("!HHIH", dns.rdatatype.OPT, payload, opt_ttl, 0))
             return bytes(response_wire)
         response = dns.message.from_wire(wire)
         response.id = query_id
@@ -1945,6 +1961,8 @@ class DnsRuntime:
             for rrset in section:
                 if rrset.rdtype != dns.rdatatype.OPT:
                     rrset.ttl = max(0, rrset.ttl - elapsed)
+        if edns >= 0:
+            response.use_edns(edns=edns, payload=payload, ednsflags=ednsflags & dns.flags.DO)
         return response
 
     def _cache_store(self, key: tuple, response: dns.message.Message) -> None:
@@ -1963,7 +1981,8 @@ class DnsRuntime:
         if not rrsets:
             return
         ttl = min(rrset.ttl for rrset in rrsets)
-        cached_response = response
+        cached_response = dns.message.from_wire(response.to_wire())
+        cached_response.use_edns(edns=-1)
         if is_negative:
             soa_rrsets = [rrset for rrset in response.authority if rrset.rdtype == dns.rdatatype.SOA]
             if not soa_rrsets:
@@ -1973,7 +1992,6 @@ class DnsRuntime:
                 for rrset in soa_rrsets
             )
             ttl = min(ttl, soa_ttl)
-            cached_response = dns.message.from_wire(response.to_wire())
             for rrset in cached_response.authority:
                 if rrset.rdtype == dns.rdatatype.SOA:
                     rrset.ttl = min(rrset.ttl, ttl)
@@ -1988,7 +2006,7 @@ class DnsRuntime:
             return
         stored_at = time.monotonic()
         with self._lock:
-            self._response_cache[key] = (wire, ttl_offsets, stored_at, stored_at + ttl, cached_response.edns < 0)
+            self._response_cache[key] = (wire, ttl_offsets, stored_at, stored_at + ttl)
             self._response_cache.move_to_end(key)
             while len(self._response_cache) > DNS_CACHE_MAX_ENTRIES:
                 self._response_cache.popitem(last=False)
@@ -2057,7 +2075,10 @@ class DnsRuntime:
         cached = self._cache_get(
             key,
             query_id,
-            fast_wire=edns < 0,
+            fast_wire=True,
+            edns=edns,
+            payload=payload,
+            ednsflags=ednsflags,
             clear_ad=clear_cached_ad,
             count_miss=False,
         )
@@ -2274,7 +2295,10 @@ class DnsRuntime:
             cached = self._cache_get(
                 cache_key,
                 query.id,
-                fast_wire=query.edns < 0,
+                fast_wire=query.edns < 0 or (query.edns == 0 and query.ednsflags == 0),
+                edns=query.edns,
+                payload=query.payload,
+                ednsflags=query.ednsflags,
                 clear_ad=clear_cached_ad,
             ) if cache_key is not None else None
             if cached is not None:
@@ -2298,7 +2322,10 @@ class DnsRuntime:
                         cached = self._cache_get(
                             cache_key,
                             query.id,
-                            fast_wire=query.edns < 0,
+                            fast_wire=query.edns < 0 or (query.edns == 0 and query.ednsflags == 0),
+                            edns=query.edns,
+                            payload=query.payload,
+                            ednsflags=query.ednsflags,
                             clear_ad=clear_cached_ad,
                             count_miss=False,
                         )
@@ -2338,7 +2365,10 @@ class DnsRuntime:
                 cached = self._cache_get(
                     cache_key,
                     query.id,
-                    fast_wire=query.edns < 0,
+                    fast_wire=query.edns < 0 or (query.edns == 0 and query.ednsflags == 0),
+                    edns=query.edns,
+                    payload=query.payload,
+                    ednsflags=query.ednsflags,
                     clear_ad=False,
                     count_miss=False,
                 )

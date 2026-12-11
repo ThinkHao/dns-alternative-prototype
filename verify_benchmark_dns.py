@@ -43,12 +43,14 @@ def main() -> None:
         server.init_db()
         runtime = DnsRuntime(server.DB_PATH, host="127.0.0.1", port=available_dns_port())
         observed_names: list[str] = []
+        observed_edns: list[tuple[int, int, int]] = []
         observed_udp_ports: list[int] = []
         observed_udp_ports_lock = threading.Lock()
 
         def answer(wire: bytes, _client_ip: str, transport: str = "udp") -> bytes:
             query = dns.message.from_wire(wire)
             observed_names.append(query.question[0].name.to_text())
+            observed_edns.append((query.edns, query.payload, query.ednsflags))
             response = dns.message.make_response(query)
             if query.question[0].rdtype == dns.rdatatype.A:
                 response.answer.append(dns.rrset.from_text(query.question[0].name, 30, "IN", "A", "192.0.2.10"))
@@ -94,6 +96,26 @@ def main() -> None:
                 text=True,
                 timeout=20,
             )
+            edns_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("benchmark_dns.py")),
+                    "--server", "127.0.0.1",
+                    "--port", str(runtime.port),
+                    "--protocol", "both",
+                    "--queries", "16",
+                    "--concurrency", "4",
+                    "--warmup", "2",
+                    "--name", "edns-bench.example.test",
+                    "--unique-names",
+                    "--type", "A",
+                    "--edns",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            edns_observed = observed_edns[-36:]
             original_udp_finish_request = runtime.udp_server.finish_request
 
             def observe_udp_port(request, client_address) -> None:
@@ -144,6 +166,11 @@ def main() -> None:
         assert not reused_reports[0]["tcp_connection_setup_included"]
         assert reused_reports[0]["success"] == 32 and not reused_reports[0]["errors"]
         assert reused_reports[0]["rcode_counts"] == {"NOERROR": 32}
+        assert edns_result.returncode == 0, edns_result.stderr or edns_result.stdout
+        edns_reports = [json.loads(line) for line in edns_result.stdout.splitlines()]
+        assert len(edns_reports) == 2 and {report["protocol"] for report in edns_reports} == {"UDP", "TCP"}
+        assert all(report["edns"] and report["success"] == 16 and not report["errors"] for report in edns_reports)
+        assert len(edns_observed) == 36 and set(edns_observed) == {(0, 1232, 0)}
         assert reused_udp_result.returncode == 0, reused_udp_result.stderr or reused_udp_result.stdout
         reused_udp_reports = [json.loads(line) for line in reused_udp_result.stdout.splitlines()]
         assert len(reused_udp_reports) == 1 and reused_udp_reports[0]["protocol"] == "UDP"
@@ -156,7 +183,7 @@ def main() -> None:
         assert all(report["unique_names"] for report in reports)
         assert all(report["success"] == 32 and not report["errors"] for report in reports)
         assert all(report["rcode_counts"] == {"NOERROR": 32} for report in reports)
-        assert len(observed_names) == 136
+        assert len(observed_names) == 172
         assert len(set(observed_names)) == len(observed_names)
         print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True}, ensure_ascii=False))
 

@@ -29,10 +29,12 @@ def _positive_int(value: str) -> int:
     return number
 
 
-def _request(server: str, port: int, name: str, rdtype: int, protocol: str, timeout: float, sock: socket.socket | None = None) -> tuple[float, str | None, str | None]:
+def _request(server: str, port: int, name: str, rdtype: int, protocol: str, timeout: float, sock: socket.socket | None = None, *, edns: bool = False) -> tuple[float, str | None, str | None]:
     started = time.perf_counter()
     try:
         query = dns.message.make_query(name, rdtype)
+        if edns:
+            query.use_edns(edns=0, payload=1232)
         if protocol == "udp":
             response = dns.query.udp(query, server, port=port, timeout=timeout, sock=sock)
         else:
@@ -53,7 +55,7 @@ def _run_reused_tcp(args: argparse.Namespace, query_name, query_type: int) -> tu
 
         warmup_failures = 0
         for index in range(args.warmup):
-            sample = _request(args.server, args.port, query_name(index, warmup=True), query_type, "tcp", args.timeout, sockets[index % worker_count])
+            sample = _request(args.server, args.port, query_name(index, warmup=True), query_type, "tcp", args.timeout, sockets[index % worker_count], edns=args.edns)
             warmup_failures += sample[2] is not None
 
         started = time.perf_counter()
@@ -61,7 +63,7 @@ def _run_reused_tcp(args: argparse.Namespace, query_name, query_type: int) -> tu
         def run_worker(worker_index: int) -> list[tuple[float, str | None, str | None]]:
             sock = sockets[worker_index]
             return [
-                _request(args.server, args.port, query_name(index), query_type, "tcp", args.timeout, sock)
+                _request(args.server, args.port, query_name(index), query_type, "tcp", args.timeout, sock, edns=args.edns)
                 for index in range(worker_index, args.queries, worker_count)
             ]
 
@@ -90,7 +92,7 @@ def _run_reused_udp(args: argparse.Namespace, query_name, query_type: int) -> tu
 
         warmup_failures = 0
         for index in range(args.warmup):
-            sample = _request(args.server, args.port, query_name(index, warmup=True), query_type, "udp", args.timeout, sockets[index % worker_count])
+            sample = _request(args.server, args.port, query_name(index, warmup=True), query_type, "udp", args.timeout, sockets[index % worker_count], edns=args.edns)
             warmup_failures += sample[2] is not None
 
         started = time.perf_counter()
@@ -98,7 +100,7 @@ def _run_reused_udp(args: argparse.Namespace, query_name, query_type: int) -> tu
         def run_worker(worker_index: int) -> list[tuple[float, str | None, str | None]]:
             sock = sockets[worker_index]
             return [
-                _request(args.server, args.port, query_name(index), query_type, "udp", args.timeout, sock)
+                _request(args.server, args.port, query_name(index), query_type, "udp", args.timeout, sock, edns=args.edns)
                 for index in range(worker_index, args.queries, worker_count)
             ]
 
@@ -132,13 +134,13 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         samples, warmup_failures, duration = _run_reused_udp(args, query_name, query_type)
     else:
         warmup_failures = sum(
-            _request(args.server, args.port, query_name(index, warmup=True), query_type, protocol, args.timeout)[2] is not None
+            _request(args.server, args.port, query_name(index, warmup=True), query_type, protocol, args.timeout, edns=args.edns)[2] is not None
             for index in range(args.warmup)
         )
         started = time.perf_counter()
         with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
             samples = list(pool.map(
-                lambda index: _request(args.server, args.port, query_name(index), query_type, protocol, args.timeout),
+                lambda index: _request(args.server, args.port, query_name(index), query_type, protocol, args.timeout, edns=args.edns),
                 range(args.queries),
             ))
         duration = time.perf_counter() - started
@@ -159,6 +161,7 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         "udp_socket_mode": args.udp_socket if protocol == "udp" else "not-applicable",
         "udp_socket_setup_included": protocol == "udp" and args.udp_socket == "new",
         "query": f"{args.name} {args.type.upper()}",
+        "edns": args.edns,
         "queries": args.queries,
         "concurrency": args.concurrency,
         "unique_names": args.unique_names,
@@ -187,6 +190,7 @@ def main() -> int:
     parser.add_argument("--warmup", type=int, default=12)
     parser.add_argument("--name", default="example.com", help="DNS name to query")
     parser.add_argument("--unique-names", action="store_true", help="use a unique subdomain for every query to reduce cache hits")
+    parser.add_argument("--edns", action="store_true", help="include an empty EDNS0 OPT record with a 1232-byte payload")
     parser.add_argument("--type", default="A", help="DNS record type")
     parser.add_argument("--timeout", type=float, default=3.0)
     args = parser.parse_args()
