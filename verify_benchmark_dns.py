@@ -144,6 +144,25 @@ def main() -> None:
                 text=True,
                 timeout=20,
             )
+            parallel_reused_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("benchmark_dns.py")),
+                    "--server", "127.0.0.1",
+                    "--port", str(runtime.port),
+                    "--protocol", "tcp",
+                    "--tcp-connection", "reuse",
+                    "--queries", "128",
+                    "--concurrency", "128",
+                    "--warmup", "12",
+                    "--name", "parallel-bench.example.test",
+                    "--unique-names",
+                    "--type", "A",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
             edns_result = subprocess.run(
                 [
                     sys.executable,
@@ -217,6 +236,12 @@ def main() -> None:
         assert not reused_reports[0]["tcp_connection_setup_included"]
         assert reused_reports[0]["success"] == 32 and not reused_reports[0]["errors"]
         assert reused_reports[0]["rcode_counts"] == {"NOERROR": 32}
+        assert parallel_reused_result.returncode == 0, parallel_reused_result.stderr or parallel_reused_result.stdout
+        parallel_reused_reports = [json.loads(line) for line in parallel_reused_result.stdout.splitlines()]
+        assert len(parallel_reused_reports) == 1
+        assert parallel_reused_reports[0]["success"] == 128 and not parallel_reused_reports[0]["errors"]
+        assert parallel_reused_reports[0]["warmup_failures"] == 0
+        assert parallel_reused_reports[0]["rcode_counts"] == {"NOERROR": 128}
         server_metrics = reused_reports[0]["server_metrics"]
         assert server_metrics["histograms"]["dns_query"] == {"count": 34, "p95_bucket_seconds": 0.005}
         assert server_metrics["histograms"]["worker_dispatch"]["count"] == 4
@@ -239,9 +264,9 @@ def main() -> None:
         assert all(report["unique_names"] for report in reports)
         assert all(report["success"] == 32 and not report["errors"] for report in reports)
         assert all(report["rcode_counts"] == {"NOERROR": 32} for report in reports)
-        assert len(observed_names) == 172
+        assert len(observed_names) == 312
         assert len(set(observed_names)) == len(observed_names)
-        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True}, ensure_ascii=False))
+        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "parallel_tcp_connection_reuse": True}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

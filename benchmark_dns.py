@@ -11,6 +11,7 @@ import math
 import re
 import secrets
 import socket
+import threading
 import time
 from urllib.error import URLError
 from urllib.parse import urlsplit
@@ -152,41 +153,59 @@ def _request(server: str, port: int, name: str, rdtype: int, protocol: str, time
 
 def _run_reused_tcp(args: argparse.Namespace, query_name, query_type: int) -> tuple[list[tuple[float, str | None, str | None]], int, float]:
     worker_count = min(args.concurrency, args.queries)
-    sockets: list[socket.socket] = []
-    try:
-        for _ in range(worker_count):
+    start_time = [0.0]
+    ready_barrier = threading.Barrier(
+        worker_count + 1,
+        action=lambda: start_time.__setitem__(0, time.perf_counter()),
+    )
+
+    def run_worker(worker_index: int) -> tuple[list[tuple[float, str | None, str | None]], int]:
+        worker_samples: list[tuple[float, str | None, str | None]] = []
+        worker_warmup_failures = 0
+        sock: socket.socket | None = None
+        connection_error: OSError | None = None
+        try:
             sock = socket.create_connection((args.server, args.port), timeout=args.timeout)
             sock.setblocking(False)
-            sockets.append(sock)
+        except OSError as exc:
+            connection_error = exc
 
-        warmup_failures = 0
-        for index in range(args.warmup):
-            sample = _request(args.server, args.port, query_name(index, warmup=True), query_type, "tcp", args.timeout, sockets[index % worker_count], edns=args.edns)
-            warmup_failures += sample[2] is not None
+        try:
+            for index in range(worker_index, args.warmup, worker_count):
+                if sock is None:
+                    worker_warmup_failures += 1
+                    continue
+                sample = _request(args.server, args.port, query_name(index, warmup=True), query_type, "tcp", args.timeout, sock, edns=args.edns)
+                worker_warmup_failures += sample[2] is not None
 
-        started = time.perf_counter()
-
-        def run_worker(worker_index: int) -> list[tuple[float, str | None, str | None]]:
-            sock = sockets[worker_index]
-            try:
-                return [
+            ready_barrier.wait(timeout=args.timeout + 5)
+            request_indexes = range(worker_index, args.queries, worker_count)
+            if sock is None:
+                error = type(connection_error).__name__ if connection_error else "ConnectionError"
+                worker_samples = [(0.0, None, error) for _ in request_indexes]
+            else:
+                worker_samples = [
                     _request(args.server, args.port, query_name(index), query_type, "tcp", args.timeout, sock, edns=args.edns)
-                    for index in range(worker_index, args.queries, worker_count)
+                    for index in request_indexes
                 ]
-            finally:
+        finally:
+            if sock is not None:
                 sock.close()
+        return worker_samples, worker_warmup_failures
 
-        with ThreadPoolExecutor(max_workers=worker_count) as pool:
-            worker_samples = list(pool.map(run_worker, range(worker_count)))
-        duration = time.perf_counter() - started
-        samples = [sample for group in worker_samples for sample in group]
-        return samples, warmup_failures, duration
-    except OSError as exc:
-        failed = (0.0, None, type(exc).__name__)
-        return [failed] * args.queries, args.warmup, 0.0
-    finally:
-        for sock in sockets:
-            sock.close()
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = [pool.submit(run_worker, worker_index) for worker_index in range(worker_count)]
+        try:
+            ready_barrier.wait(timeout=args.timeout + 5)
+        except threading.BrokenBarrierError as exc:
+            ready_barrier.abort()
+            raise RuntimeError("TCP benchmark workers did not become ready before the timeout") from exc
+        worker_results = [future.result() for future in futures]
+
+    duration = time.perf_counter() - start_time[0]
+    samples = [sample for group, _ in worker_results for sample in group]
+    warmup_failures = sum(failures for _, failures in worker_results)
+    return samples, warmup_failures, duration
 
 
 def _run_reused_udp(args: argparse.Namespace, query_name, query_type: int) -> tuple[list[tuple[float, str | None, str | None]], int, float]:
