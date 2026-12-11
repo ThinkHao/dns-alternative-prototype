@@ -180,7 +180,7 @@
     <main>
       <header class="topbar">
         <div class="crumb"><span>控制台</span><span>›</span><strong id="crumbTitle">运行总览</strong></div>
-        <div class="top-actions"><span class="runtime">本地原型 · <span id="clock"></span></span><button id="authButton" class="btn" style="display:none" onclick="handleAuthButton()">管理员登录</button><div class="user" title="演示操作员">运</div></div>
+        <div class="top-actions"><span class="runtime"><span id="apiVersion" title="版本来自管理 API">读取服务端版本…</span> · <span id="clock"></span></span><button id="authButton" class="btn" style="display:none" onclick="handleAuthButton()">管理员登录</button><div class="user" title="演示操作员">运</div></div>
       </header>
 
       <section class="page" data-view="overview">
@@ -950,6 +950,21 @@
       try { return await fetch(url, {...options, signal:controller.signal}); }
       finally { window.clearTimeout(timeout); }
     }
+    let lastApiVersionRefreshAt = 0;
+    async function refreshApiVersion() {
+      lastApiVersionRefreshAt = performance.now();
+      const label = document.getElementById('apiVersion');
+      try {
+        const response = await fetchWithTimeout('/api/health', {cache:'no-store'});
+        const health = await response.json();
+        if (!health.version) throw new Error('API 未返回版本');
+        label.textContent = `服务端 v${health.version}`;
+        label.title = health.ok ? '版本来自管理 API /api/health' : '已读取版本；DNS 运行时未就绪';
+      } catch (error) {
+        label.textContent = '服务端版本未知';
+        label.title = error.name === 'AbortError' ? '读取服务端版本超时' : '无法读取管理 API 版本';
+      }
+    }
     async function loadLiveState() {
       if (serverStateRequestInFlight || runtimeStateRequestInFlight) return;
       if (!window.apiConnected || (window.authRequired && !window.adminAuthenticated)) return loadServerState();
@@ -1512,9 +1527,11 @@
     document.getElementById('clock').textContent = new Date().toLocaleString('zh-CN', {hour12:false});
     window.apiConnected = false;
     render();
+    void refreshApiVersion();
     loadServerState().then(() => { window.apiConnected = document.getElementById('runtimeStatus').textContent.includes('API 在线'); });
     window.setInterval(() => {
       if (document.hidden) return;
+      if (performance.now() - lastApiVersionRefreshAt >= 60000) void refreshApiVersion();
       if (!window.apiConnected || performance.now() - lastFullStateRefreshAt >= 60000) loadServerState();
       else loadLiveState();
     }, 5000);
