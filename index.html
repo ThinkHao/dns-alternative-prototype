@@ -210,7 +210,7 @@
           </section>
           <section class="section">
             <div class="section-head"><h2>最近 DNS 查询</h2><span class="section-meta">最近 5 条</span></div>
-            <div class="section-body table-wrap"><table><thead><tr><th>时间</th><th>客户端 / 查询名称</th><th>类型 / 响应</th><th>耗时</th></tr></thead><tbody id="overviewLogs"></tbody></table></div>
+            <div class="section-body table-wrap"><table><thead><tr><th title="按当前浏览器系统时区显示">时间（本地）</th><th>客户端 / 查询名称</th><th>类型 / 响应</th><th>耗时</th></tr></thead><tbody id="overviewLogs"></tbody></table></div>
           </section>
         </div>
         <div class="bottom-grid">
@@ -258,7 +258,7 @@
           <div class="overview-grid"><section class="section"><div class="section-head"><h2>热门域名</h2></div><div class="section-body table-wrap"><table><thead><tr><th>查询名称</th><th>次数</th></tr></thead><tbody id="analyticsDomains"></tbody></table></div></section><section class="section"><div class="section-head"><h2>活跃客户端</h2></div><div class="section-body table-wrap"><table><thead><tr><th>客户端 IP</th><th>次数</th></tr></thead><tbody id="analyticsClients"></tbody></table></div></section></div>
           <div class="preview-line"><span>响应码分布</span><strong id="analyticsResponseCodes">—</strong></div><div class="section-meta" id="analyticsRetentionNote" style="display:block;padding-top:8px">连接本机 API 后查看留存日志统计。</div>
         </div></div>
-        <div class="section"><div class="section-head"><h2>查询记录 <span class="section-meta" id="queryLogSummary">—</span></h2><div class="toolbar"><input class="filter" id="logFilter" maxlength="200" placeholder="搜索客户端、域名、线路或响应" aria-label="搜索查询日志"></div></div><div class="section-body table-wrap content-table"><table><thead><tr><th>时间</th><th>客户端</th><th>查询名称</th><th>类型</th><th>响应</th><th>命中线路</th><th>耗时</th><th>处理动作</th></tr></thead><tbody id="logTable"></tbody></table></div><div class="pagination"><button class="btn" id="queryLogPrev" type="button" onclick="changeQueryLogPage(-1)">上一页</button><span class="section-meta" id="queryLogPageLabel">第 1 页</span><button class="btn" id="queryLogNext" type="button" onclick="changeQueryLogPage(1)">下一页</button></div></div>
+        <div class="section"><div class="section-head"><h2>查询记录 <span class="section-meta" id="queryLogSummary">—</span></h2><div class="toolbar"><input class="filter" id="logFilter" maxlength="200" placeholder="搜索客户端、域名、线路或响应" aria-label="搜索查询日志"></div></div><div class="section-body table-wrap content-table"><table><thead><tr><th title="按当前浏览器系统时区显示">时间（本地）</th><th>客户端</th><th>查询名称</th><th>类型</th><th>响应</th><th>命中线路</th><th>耗时</th><th>处理动作</th></tr></thead><tbody id="logTable"></tbody></table></div><div class="pagination"><button class="btn" id="queryLogPrev" type="button" onclick="changeQueryLogPage(-1)">上一页</button><span class="section-meta" id="queryLogPageLabel">第 1 页</span><button class="btn" id="queryLogNext" type="button" onclick="changeQueryLogPage(1)">下一页</button></div></div>
         <div class="demo-strip"><strong>日志说明</strong><span>查询日志留存上限由部署配置决定；上限为 0 时不自动删除。日志表支持检索和分页，导出按钮会导出所有符合当前搜索条件的留存记录。</span></div>
       </section>
 
