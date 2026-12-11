@@ -100,8 +100,10 @@ jobs:
             archive_image_id="$(python verify_container_archive.py "$archive" "linux/${arch}")"
             docker image rm "$image"
             docker image load --input "$archive"
-            loaded_image_id="$(docker image inspect "$image" --format '{{.Id}}')"
-            printf 'Reloaded image ID: %s (archive %s)\n' "$loaded_image_id" "$archive_image_id"
+            loaded_arch="$(docker image inspect --platform "linux/${arch}" "$image" --format '{{.Os}}/{{.Architecture}}')"
+            loaded_image_id="$(docker image inspect --platform "linux/${arch}" "$image" --format '{{.Id}}')"
+            printf 'Reloaded image: %s %s (archive %s)\n' "$loaded_arch" "$loaded_image_id" "$archive_image_id"
+            test "$loaded_arch" = "linux/${arch}"
             test "$loaded_image_id" = "$archive_image_id"
 
             (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
