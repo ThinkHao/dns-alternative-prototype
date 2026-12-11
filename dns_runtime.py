@@ -741,12 +741,16 @@ class DnsRuntime:
                 for zone in zones:
                     records = records_by_zone.get(zone["id"], [])
                     records_by_owner: dict[str, list[dict]] = {}
+                    rrset_values_by_owner: dict[str, dict[tuple[str, int], list[str]]] = {}
                     existing_names = {zone["name"].lower() + "."}
                     delegations_by_owner: dict[str, list[dict]] = {}
                     zone_name = zone["name"].lower()
                     for record in records:
                         record_owner = record["owner"].lower()
                         records_by_owner.setdefault(record_owner, []).append(record)
+                        rrset_values_by_owner.setdefault(record_owner, {}).setdefault(
+                            (record["type"], record["ttl"]), [],
+                        ).append(record["value"])
                         current = record_owner.rstrip(".")
                         while current == zone_name or current.endswith("." + zone_name):
                             existing_names.add(current + ".")
@@ -756,8 +760,20 @@ class DnsRuntime:
                         delegated_owner = record_owner.rstrip(".")
                         if record["type"] == "NS" and delegated_owner != zone_name:
                             delegations_by_owner.setdefault(delegated_owner, []).append(record)
+                    rrsets_by_owner = {}
+                    for record_owner, grouped in rrset_values_by_owner.items():
+                        by_type: dict[str, list[dns.rrset.RRset]] = {}
+                        for (record_type, ttl), values in grouped.items():
+                            by_type.setdefault(record_type, []).append(
+                                dns.rrset.from_text(record_owner, ttl, "IN", record_type, *values)
+                            )
+                        rrsets_by_owner[record_owner] = {
+                            "all": tuple(rrset for rrsets in by_type.values() for rrset in rrsets),
+                            "by_type": {record_type: tuple(rrsets) for record_type, rrsets in by_type.items()},
+                        }
                     zone["records"] = records
                     zone["records_by_owner"] = records_by_owner
+                    zone["rrsets_by_owner"] = rrsets_by_owner
                     zone["existing_names"] = existing_names
                     zone["delegations_by_owner"] = delegations_by_owner
                 groups: dict[str, dict] = {}
@@ -1134,6 +1150,7 @@ class DnsRuntime:
             bare_owner = owner.rstrip(".")
             labels = bare_owner.split(".")
             records_by_owner = zone["records_by_owner"]
+            rrsets_by_owner = zone["rrsets_by_owner"]
             delegated_owner = None
             for index in range(len(labels)):
                 candidate = ".".join(labels[index:])
@@ -1165,7 +1182,7 @@ class DnsRuntime:
                     soa = f"{zone['mname']} {zone['rname']} {zone['serial']} {zone['soa_refresh']} {zone['soa_retry']} {zone['soa_expire']} {zone['default_ttl']}"
                     response.answer.append(dns.rrset.from_text(origin, zone["default_ttl"], "IN", "SOA", soa))
                 else:
-                    owner_records = records_by_owner.get(owner, [])
+                    selected_rrsets = self._select_zone_rrsets(rrsets_by_owner.get(owner), qtype)
                     existing_names = zone["existing_names"]
                     owner_exists = owner in existing_names
                     dname_match = None
@@ -1195,24 +1212,23 @@ class DnsRuntime:
                             ))
                         action = "权威 DNAME 重定向"
                     else:
-                        selected = self._select_zone_records(owner_records, qtype)
-                        if not selected and not owner_exists:
+                        if not selected_rrsets and not owner_exists:
                             for index in range(1, len(labels)):
                                 ancestor = ".".join(labels[index:]) + "."
                                 if ancestor not in existing_names:
                                     continue
                                 if index == 1:
-                                    wildcard_records = records_by_owner.get("*." + ancestor, [])
-                                    if wildcard_records:
+                                    wildcard_rrsets = rrsets_by_owner.get("*." + ancestor)
+                                    if wildcard_rrsets:
                                         owner_exists = True
-                                        selected = self._select_zone_records(wildcard_records, qtype)
+                                        selected_rrsets = self._select_zone_rrsets(wildcard_rrsets, qtype)
                                 break
-                    if not dname_match and selected:
-                        grouped: dict[tuple[str, int], list[str]] = {}
-                        for record in selected:
-                            grouped.setdefault((record["type"], record["ttl"]), []).append(record["value"])
-                        for (record_type, ttl), values in grouped.items():
-                            response.answer.append(dns.rrset.from_text(owner, ttl, "IN", record_type, *values))
+                    if not dname_match and selected_rrsets:
+                        for rrset in selected_rrsets:
+                            answer_rrset = rrset.copy()
+                            if answer_rrset.name.to_text().lower() != owner:
+                                answer_rrset.name = dns.name.from_text(owner)
+                            response.answer.append(answer_rrset)
                     elif not dname_match:
                         if not owner_exists:
                             response.set_rcode(dns.rcode.NXDOMAIN)
@@ -1230,12 +1246,14 @@ class DnsRuntime:
         return grouped
 
     @staticmethod
-    def _select_zone_records(records: list[dict], qtype: str) -> list[dict]:
+    def _select_zone_rrsets(rrsets: dict | None, qtype: str) -> tuple[dns.rrset.RRset, ...]:
+        if rrsets is None:
+            return ()
         if qtype == "ANY":
-            return records
-        selected = [record for record in records if record["type"] == qtype]
+            return rrsets["all"]
+        selected = rrsets["by_type"].get(qtype, ())
         if not selected and qtype != "CNAME":
-            return [record for record in records if record["type"] == "CNAME"]
+            return rrsets["by_type"].get("CNAME", ())
         return selected
 
     def _get_group(self, name: str | None = None) -> dict | None:
