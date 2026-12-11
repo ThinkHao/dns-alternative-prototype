@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import csv
@@ -761,6 +762,22 @@ def _verify_idle_tcp_and_dot_connections_do_not_block_queries() -> None:
         server.DB_PATH = original_db_path
 
 
+def _verify_dns_stream_query_slot_fast_path() -> None:
+    stream_server = dns_runtime._AsyncDNSStreamServer(("127.0.0.1", 0), worker_count=1, queue_size=0)
+
+    async def acquire_free_slot() -> bool:
+        stream_server._query_slots = asyncio.Semaphore(1)
+        with patch.object(dns_runtime.asyncio, "wait_for", side_effect=AssertionError("空闲槽位不应创建超时任务。")):
+            return await stream_server._acquire_query_slot(time.monotonic())
+
+    try:
+        assert asyncio.run(acquire_free_slot())
+        assert stream_server._query_slots.locked()
+        stream_server._query_slots.release()
+    finally:
+        stream_server.server_close()
+
+
 def _proxy_v2_header(source_ip: str, destination_ip: str, protocol: int) -> bytes:
     source = ipaddress.ip_address(source_ip)
     destination = ipaddress.ip_address(destination_ip)
@@ -1431,6 +1448,7 @@ def main() -> None:
     _verify_tcp_worker_pool()
     _verify_tcp_shutdown_closes_idle_connections()
     _verify_dns_stream_worker_count_configuration()
+    _verify_dns_stream_query_slot_fast_path()
     _verify_idle_tcp_and_dot_connections_do_not_block_queries()
     _verify_tcp_listener_backlog()
     _verify_proxy_protocol_v2()

@@ -403,8 +403,17 @@ class _AsyncDNSStreamServer:
     async def _acquire_query_slot(self, queued_at: float) -> bool:
         waited = False
         while not self._stopping.is_set():
+            query_slots = self._query_slots
+            if query_slots is None:
+                return False
+            if not query_slots.locked():
+                await query_slots.acquire()
+                if waited:
+                    with self._stats_lock:
+                        self._backpressure_wait_seconds += time.monotonic() - queued_at
+                return True
             try:
-                await asyncio.wait_for(self._query_slots.acquire(), timeout=0.2)
+                await asyncio.wait_for(query_slots.acquire(), timeout=0.2)
             except asyncio.TimeoutError:
                 if not waited:
                     with self._stats_lock:
