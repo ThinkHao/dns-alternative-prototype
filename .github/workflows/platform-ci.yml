@@ -104,9 +104,22 @@ jobs:
           docker compose -f docker-compose.yml -f compose.ipv6.yml config --quiet
           docker compose -f compose.release.yml -f compose.ipv6.yml config --quiet
 
+      - name: Pull Prometheus image for alert-rule validation
+        run: |
+          for attempt in 1 2 3; do
+            if docker pull prom/prometheus:v3.16.0; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$((attempt * 10))"
+            fi
+          done
+          exit 1
+
       - name: Validate Prometheus alert rules
         run: |
           docker run --rm \
+            --pull=never \
             -v "$GITHUB_WORKSPACE/deploy/prometheus:/etc/prometheus/rules:ro" \
             --entrypoint /bin/promtool \
             prom/prometheus:v3.16.0 \
