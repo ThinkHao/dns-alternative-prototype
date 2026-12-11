@@ -1271,12 +1271,13 @@ class DnsRuntime:
             return []
         now = time.monotonic()
         with self._lock:
-            offset = self._server_offsets.get(group["name"], 0) % len(servers)
-            self._server_offsets[group["name"]] = (offset + 1) % len(servers)
-            ordered = servers[offset:] + servers[:offset]
+            offset = self._server_offsets.get(group["name"], 0)
+            self._server_offsets[group["name"]] = offset + 1
+            server_offset = offset % len(servers)
+            ordered = servers[server_offset:] + servers[:server_offset]
             available = []
             cooling_down = []
-            for server in ordered:
+            for server in servers:
                 key = self._upstream_server_key(group, server)
                 failure = self._upstream_server_failures.get(key)
                 if failure and failure[1] > now:
@@ -1302,7 +1303,11 @@ class DnsRuntime:
                 return (1, float(latency))
 
             available.sort(key=latency_order)
-            return available + cooling_down if available else ordered
+            if available:
+                available_offset = offset % len(available)
+                available = available[available_offset:] + available[:available_offset]
+                return available + cooling_down
+            return ordered
 
     @staticmethod
     def _upstream_server_key(group: dict, server: dict) -> tuple:

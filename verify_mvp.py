@@ -288,13 +288,22 @@ def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
     runtime._record_upstream_result(group, fast, success=True, latency_ms=20, rcode=dns.rcode.NOERROR)
     runtime._record_upstream_result(group, slow, success=True, latency_ms=100, rcode=dns.rcode.NOERROR)
     with runtime._lock:
-        runtime._server_offsets[group["name"]] = 1
+        runtime._server_offsets[group["name"]] = 0
     assert runtime._ordered_servers(group) == [unobserved, fast, slow]
+    with runtime._lock:
+        runtime._server_offsets[group["name"]] = 1
+    assert runtime._ordered_servers(group) == [fast, slow, unobserved]
 
     runtime._record_upstream_result(group, unobserved, success=True, latency_ms=30, rcode=dns.rcode.NOERROR)
     with runtime._lock:
-        runtime._server_offsets[group["name"]] = 1
+        runtime._server_offsets[group["name"]] = 0
     assert runtime._ordered_servers(group) == [fast, unobserved, slow]
+    with runtime._lock:
+        runtime._server_offsets[group["name"]] = 1
+    assert runtime._ordered_servers(group) == [unobserved, slow, fast]
+    with runtime._lock:
+        runtime._server_offsets[group["name"]] = 2
+    assert runtime._ordered_servers(group) == [slow, fast, unobserved]
 
     runtime._record_upstream_result(group, fast, success=True, latency_ms=5, rcode=dns.rcode.SERVFAIL)
     with runtime._lock:
@@ -315,7 +324,7 @@ def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
         failures, _retry_at = runtime._upstream_server_failures[keys[1]]
         runtime._upstream_server_failures[keys[1]] = (failures, time.monotonic() - 1)
         runtime._server_offsets[group["name"]] = 1
-    assert runtime._ordered_servers(group) == [slow, fast, unobserved]
+    assert runtime._ordered_servers(group) == [fast, unobserved, slow]
 
     with runtime._lock:
         runtime._server_offsets.pop(group["name"], None)
@@ -367,6 +376,75 @@ def _verify_upstream_servfail_fallback(runtime: DnsRuntime) -> None:
     finally:
         runtime._ordered_servers = original_ordered_servers
         runtime._query_upstream = original_query_upstream
+
+
+def _verify_upstream_latency_balancing(runtime: DnsRuntime) -> None:
+    fast = {"address": "198.51.100.15", "port": 53}
+    steady = {"address": "198.51.100.16", "port": 53}
+    group = {"name": "latency-burst-verify", "transport": "udp", "servers": [fast, steady]}
+    keys = [runtime._upstream_server_key(group, endpoint) for endpoint in group["servers"]]
+    with runtime._lock:
+        for key in keys:
+            runtime._upstream_server_stats.pop(key, None)
+            runtime._upstream_server_failures.pop(key, None)
+        runtime._server_offsets[group["name"]] = 0
+    runtime._record_upstream_result(group, fast, success=True, latency_ms=10, rcode=dns.rcode.NOERROR)
+    runtime._record_upstream_result(group, steady, success=True, latency_ms=60, rcode=dns.rcode.NOERROR)
+
+    counters_lock = threading.Lock()
+    active_fast = 0
+    overloaded_fast = 0
+    calls_by_query: dict[str, list[str]] = {}
+    original_query_upstream = runtime._query_upstream
+
+    def mock_query_upstream(query: dns.message.Message, _group: dict, endpoint: dict) -> dns.message.Message:
+        nonlocal active_fast, overloaded_fast
+        qname = query.question[0].name.to_text()
+        with counters_lock:
+            calls_by_query.setdefault(qname, []).append(endpoint["address"])
+        if endpoint is fast:
+            with counters_lock:
+                if active_fast >= 8:
+                    overloaded_fast += 1
+                    overloaded = True
+                else:
+                    active_fast += 1
+                    overloaded = False
+            if overloaded:
+                time.sleep(0.15)
+                raise dns.exception.Timeout()
+            try:
+                time.sleep(0.01)
+            finally:
+                with counters_lock:
+                    active_fast -= 1
+        else:
+            time.sleep(0.06)
+        return dns.message.make_response(query)
+
+    runtime._query_upstream = mock_query_upstream
+    barrier = threading.Barrier(16)
+
+    def issue_query(index: int) -> dns.message.Message | None:
+        query = dns.message.make_query(f"burst-{index}.example.test", "A")
+        barrier.wait(timeout=3)
+        return runtime._query_upstream_group(query, group)
+
+    try:
+        with ThreadPoolExecutor(max_workers=16) as executor:
+            responses = list(executor.map(issue_query, range(16)))
+        assert all(response is not None and response.rcode() == dns.rcode.NOERROR for response in responses)
+        first_attempts = [attempts[0] for attempts in calls_by_query.values()]
+        assert first_attempts.count(fast["address"]) == 8
+        assert first_attempts.count(steady["address"]) == 8
+        assert overloaded_fast == 0, "round-robin should keep a fast but capacity-limited server below its burst limit"
+    finally:
+        runtime._query_upstream = original_query_upstream
+        with runtime._lock:
+            runtime._server_offsets.pop(group["name"], None)
+            for key in keys:
+                runtime._upstream_server_stats.pop(key, None)
+                runtime._upstream_server_failures.pop(key, None)
 
 
 def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
@@ -1259,6 +1337,7 @@ def main() -> None:
     _verify_upstream_source_parameters(runtime)
     _verify_upstream_server_cooldown(runtime)
     _verify_upstream_latency_order(runtime)
+    _verify_upstream_latency_balancing(runtime)
     _verify_upstream_servfail_fallback(runtime)
     _verify_upstream_runtime_stats(runtime)
     assert runtime.info()["transports"] == ["udp", "tcp"]
@@ -2692,7 +2771,7 @@ def main() -> None:
             "live_dashboard_and_paginated_logs_do_not_wait_for_log_writer": True,
             "query_log_batch_deadline_race_uses_nonnegative_timeout": True,
             "upstream_server_failures_use_cooldown_and_recover": True,
-            "upstream_servers_prioritize_recent_latency": True,
+            "upstream_servers_balance_recent_latency_under_burst": True,
             "upstream_servfail_tries_alternate_servers": True,
             "upstream_observability_tracks_real_forwarding_and_is_bounded": True,
             "pending_apply_and_rollback": True,
