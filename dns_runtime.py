@@ -780,6 +780,9 @@ class DnsRuntime:
         self._blocklist_cache_snapshot: tuple[float, list[dict]] = (0.0, [])
         self._query_count = 0
         self._query_duration_lock = threading.Lock()
+        self._upstream_query_duration_lock = threading.Lock()
+        self._worker_dispatch_wait_lock = threading.Lock()
+        self._handler_duration_lock = threading.Lock()
         self._query_duration_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_QUERY_DURATION_TRANSPORTS}
         self._query_duration_sums = {transport: 0.0 for transport in DNS_QUERY_DURATION_TRANSPORTS}
         self._upstream_query_duration_bins = {transport: [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1) for transport in DNS_UPSTREAM_QUERY_TRANSPORTS}
@@ -909,25 +912,25 @@ class DnsRuntime:
             return False
 
     def _record_query_duration(self, transport: str, duration: float) -> None:
-        self._record_duration(self._query_duration_bins, self._query_duration_sums, transport, duration)
+        self._record_duration(self._query_duration_lock, self._query_duration_bins, self._query_duration_sums, transport, duration)
 
     def _record_worker_dispatch_wait(self, transport: str, duration: float) -> None:
-        self._record_duration(self._worker_dispatch_wait_bins, self._worker_dispatch_wait_sums, transport, duration)
+        self._record_duration(self._worker_dispatch_wait_lock, self._worker_dispatch_wait_bins, self._worker_dispatch_wait_sums, transport, duration)
 
     def _record_handler_duration(self, transport: str, duration: float) -> None:
-        self._record_duration(self._handler_duration_bins, self._handler_duration_sums, transport, duration)
+        self._record_duration(self._handler_duration_lock, self._handler_duration_bins, self._handler_duration_sums, transport, duration)
 
-    def _record_duration(self, bins_by_transport: dict[str, list[int]], sums_by_transport: dict[str, float], transport: str, duration: float) -> None:
+    def _record_duration(self, lock: threading.Lock, bins_by_transport: dict[str, list[int]], sums_by_transport: dict[str, float], transport: str, duration: float) -> None:
         if transport not in bins_by_transport:
             return
         value = max(0.0, duration)
         bucket = bisect.bisect_left(DNS_QUERY_DURATION_BUCKETS, value)
-        with self._query_duration_lock:
+        with lock:
             bins_by_transport[transport][bucket] += 1
             sums_by_transport[transport] += value
 
-    def _duration_stats(self, bins_by_transport: dict[str, list[int]], sums_by_transport: dict[str, float]) -> dict[str, dict]:
-        with self._query_duration_lock:
+    def _duration_stats(self, lock: threading.Lock, bins_by_transport: dict[str, list[int]], sums_by_transport: dict[str, float]) -> dict[str, dict]:
+        with lock:
             stats = {}
             for transport, bins in bins_by_transport.items():
                 cumulative = []
@@ -944,16 +947,16 @@ class DnsRuntime:
             return stats
 
     def query_duration_stats(self) -> dict[str, dict]:
-        return self._duration_stats(self._query_duration_bins, self._query_duration_sums)
+        return self._duration_stats(self._query_duration_lock, self._query_duration_bins, self._query_duration_sums)
 
     def upstream_query_duration_stats(self) -> dict[str, dict]:
-        return self._duration_stats(self._upstream_query_duration_bins, self._upstream_query_duration_sums)
+        return self._duration_stats(self._upstream_query_duration_lock, self._upstream_query_duration_bins, self._upstream_query_duration_sums)
 
     def worker_dispatch_wait_stats(self) -> dict[str, dict]:
-        return self._duration_stats(self._worker_dispatch_wait_bins, self._worker_dispatch_wait_sums)
+        return self._duration_stats(self._worker_dispatch_wait_lock, self._worker_dispatch_wait_bins, self._worker_dispatch_wait_sums)
 
     def handler_duration_stats(self) -> dict[str, dict]:
-        return self._duration_stats(self._handler_duration_bins, self._handler_duration_sums)
+        return self._duration_stats(self._handler_duration_lock, self._handler_duration_bins, self._handler_duration_sums)
 
     def _health_loop(self) -> None:
         while not self._health_stop.is_set():
@@ -1632,6 +1635,7 @@ class DnsRuntime:
     ) -> None:
         if latency_ms is not None:
             self._record_duration(
+                self._upstream_query_duration_lock,
                 self._upstream_query_duration_bins,
                 self._upstream_query_duration_sums,
                 group.get("transport", "udp"),
