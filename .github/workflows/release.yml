@@ -82,3 +82,30 @@ jobs:
           else
             gh release create "$RELEASE_TAG" --verify-tag --generate-notes --title "DNS Alternative $RELEASE_TAG"
           fi
+
+      - name: Export and attach offline images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/thinkhao/dns-alternative-prototype:${RELEASE_TAG}"
+          mkdir -p dist
+
+          for arch in amd64 arm64; do
+            archive="dist/dns-alternative-${RELEASE_TAG}-linux-${arch}.tar.gz"
+            docker pull --platform "linux/${arch}" "$image"
+            pulled_arch="$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
+            test "$pulled_arch" = "linux/${arch}"
+
+            docker image save "$image" | gzip -n > "$archive"
+            gzip -t "$archive"
+            docker image rm "$image"
+            docker image load --input "$archive"
+            loaded_arch="$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
+            test "$loaded_arch" = "linux/${arch}"
+
+            (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
+          done
+
+          gh release upload "$RELEASE_TAG" dist/* --clobber
