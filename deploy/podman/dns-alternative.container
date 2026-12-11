@@ -4,7 +4,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Container]
-Image=ghcr.io/thinkhao/dns-alternative-prototype:v1.0.55
+Image=ghcr.io/thinkhao/dns-alternative-prototype:v1.0.56
 ContainerName=dns-alternative
 Pull=missing
 Environment=DNS_ALT_API_HOST=0.0.0.0
@@ -12,6 +12,7 @@ Environment=DNS_ALT_API_PORT=8765
 Environment=DNS_ALT_DNS_HOST=0.0.0.0
 Environment=DNS_ALT_DNS_PORT=15300
 Environment=DNS_ALT_QUERY_LOG_LIMIT=2000
+Environment=DNS_ALT_STREAM_WORKERS=128
 # Before exposing DNS beyond loopback, restrict recursion to the actual client CIDRs.
 # Example: Environment=DNS_ALT_RECURSION_ALLOW_CIDRS=192.0.2.10/32
 # Enable DoT by setting both certificate paths after mounting readable files in /certs.

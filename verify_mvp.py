@@ -632,6 +632,42 @@ def _verify_tcp_shutdown_closes_idle_connections() -> None:
             serve_thread.join(timeout=3)
 
 
+def _verify_dns_stream_worker_count_configuration() -> None:
+    assert server._configured_dns_stream_workers(None) == dns_runtime.TCP_WORKER_COUNT
+    assert server._configured_dns_stream_workers("") == dns_runtime.TCP_WORKER_COUNT
+    assert server._configured_dns_stream_workers("16") == 16
+    for invalid in ("0", "513", "many"):
+        try:
+            server._configured_dns_stream_workers(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid DNS_ALT_STREAM_WORKERS value accepted: {invalid}")
+
+    original_db_path = server.DB_PATH
+    server.DB_PATH = Path(TEMP.name) / "stream-worker-override.sqlite3"
+    runtime = None
+    try:
+        server.init_db()
+        runtime = DnsRuntime(
+            server.DB_PATH,
+            host="127.0.0.1",
+            port=0,
+            dot_host="127.0.0.1",
+            dot_port=0,
+            dot_cert_file=str(APP_DIR / "testdata" / "dot-test-cert.pem"),
+            dot_key_file=str(APP_DIR / "testdata" / "dot-test-key.pem"),
+            stream_worker_count=3,
+        )
+        runtime.start()
+        assert runtime.tcp_server.stats()["workers"] == 3
+        assert runtime.dot_server.stats()["workers"] == 3
+    finally:
+        if runtime:
+            runtime.stop()
+        server.DB_PATH = original_db_path
+
+
 def _verify_idle_tcp_and_dot_connections_do_not_block_queries() -> None:
     original_db_path = server.DB_PATH
     server.DB_PATH = Path(TEMP.name) / "idle-stream-connections.sqlite3"
@@ -1394,6 +1430,7 @@ def main() -> None:
     _verify_udp_worker_pool()
     _verify_tcp_worker_pool()
     _verify_tcp_shutdown_closes_idle_connections()
+    _verify_dns_stream_worker_count_configuration()
     _verify_idle_tcp_and_dot_connections_do_not_block_queries()
     _verify_tcp_listener_backlog()
     _verify_proxy_protocol_v2()
@@ -2894,6 +2931,7 @@ def main() -> None:
             "udp_bounded_worker_pool_and_saturation_backpressure": True,
             "bounded_tcp_server_helper_worker_pool_and_backpressure": True,
             "bounded_tcp_server_helper_stops_idle_sessions_cleanly": True,
+            "dns_tcp_dot_worker_count_override_and_validation": True,
             "tcp_and_dot_idle_connections_do_not_reserve_query_workers": True,
             "dns_worker_backpressure_metrics": True,
             "management_api_optional_password_auth": True,

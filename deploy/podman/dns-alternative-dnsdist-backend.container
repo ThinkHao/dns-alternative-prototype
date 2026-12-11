@@ -4,7 +4,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Container]
-Image=ghcr.io/thinkhao/dns-alternative-prototype:v1.0.55
+Image=ghcr.io/thinkhao/dns-alternative-prototype:v1.0.56
 ContainerName=dns-alternative
 Pull=missing
 Network=host
@@ -14,6 +14,7 @@ Environment=DNS_ALT_DNS_HOST=127.0.0.1
 Environment=DNS_ALT_DNS_PORT=15300
 Environment=DNS_ALT_DNS_PROXY_PROTOCOL=true
 Environment=DNS_ALT_QUERY_LOG_LIMIT=2000
+Environment=DNS_ALT_STREAM_WORKERS=128
 # Replace with the exact client CIDRs allowed by dnsdist's generated ACL.
 Environment=DNS_ALT_RECURSION_ALLOW_CIDRS=127.0.0.0/8,::1/128,192.0.2.10/32
 Environment=DNS_ALT_DB_PATH=/data/dns-alternative-prototype.sqlite3

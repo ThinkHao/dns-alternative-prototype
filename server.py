@@ -36,7 +36,7 @@ import dns.rdatatype
 import dns.zone
 
 from dnsdist_compiler import compile_fragment, compile_lab_config
-from dns_runtime import DNS_QUERY_DURATION_BUCKETS, DNS_QUERY_DURATION_TRANSPORTS, DNS_UPSTREAM_QUERY_TRANSPORTS
+from dns_runtime import DNS_QUERY_DURATION_BUCKETS, DNS_QUERY_DURATION_TRANSPORTS, DNS_UPSTREAM_QUERY_TRANSPORTS, TCP_WORKER_COUNT
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -53,6 +53,19 @@ DOT_PORT = int(os.environ.get("DNS_ALT_DOT_PORT", "8853"))
 DOT_CERT_FILE = os.environ.get("DNS_ALT_DOT_CERT_FILE", "")
 DOT_KEY_FILE = os.environ.get("DNS_ALT_DOT_KEY_FILE", "")
 DNS_MAX_MESSAGE_BYTES = 65_535
+
+
+def _configured_dns_stream_workers(value: str | None) -> int:
+    try:
+        workers = int(value) if value and value.strip() else TCP_WORKER_COUNT
+    except ValueError as exc:
+        raise ValueError("DNS_ALT_STREAM_WORKERS 必须为 1 至 512 的整数。") from exc
+    if not 1 <= workers <= 512:
+        raise ValueError("DNS_ALT_STREAM_WORKERS 必须为 1 至 512 的整数。")
+    return workers
+
+
+DNS_STREAM_WORKERS = _configured_dns_stream_workers(os.environ.get("DNS_ALT_STREAM_WORKERS"))
 try:
     QUERY_LOG_RETENTION_LIMIT = int(os.environ.get("DNS_ALT_QUERY_LOG_LIMIT", "2000"))
 except ValueError as exc:
@@ -2446,6 +2459,7 @@ def main() -> None:
             dot_key_file=DOT_KEY_FILE,
             proxy_protocol=DNS_PROXY_PROTOCOL,
             query_log_retention_limit=QUERY_LOG_RETENTION_LIMIT,
+            stream_worker_count=DNS_STREAM_WORKERS,
         )
         RUNTIME.start()
     except Exception:

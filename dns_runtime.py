@@ -664,7 +664,7 @@ class _TCPHandler(socketserver.StreamRequestHandler):
 
 
 class DnsRuntime:
-    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5, recursion_allow_cidrs: tuple[str, ...] = DEFAULT_RECURSION_ALLOW_CIDRS, dot_host: str | None = None, dot_port: int = 8853, dot_cert_file: str = "", dot_key_file: str = "", proxy_protocol: bool = False, query_log_retention_limit: int = 2000):
+    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5, recursion_allow_cidrs: tuple[str, ...] = DEFAULT_RECURSION_ALLOW_CIDRS, dot_host: str | None = None, dot_port: int = 8853, dot_cert_file: str = "", dot_key_file: str = "", proxy_protocol: bool = False, query_log_retention_limit: int = 2000, stream_worker_count: int = TCP_WORKER_COUNT):
         self.db_path = Path(db_path)
         self.host = host
         self.port = port
@@ -680,7 +680,10 @@ class DnsRuntime:
         self.proxy_protocol = proxy_protocol
         if query_log_retention_limit < 0:
             raise ValueError("查询日志留存上限必须为非负整数。")
+        if not 1 <= stream_worker_count <= 512:
+            raise ValueError("TCP/DoT 查询工作线程数必须为 1 至 512。")
         self.query_log_retention_limit = query_log_retention_limit
+        self.stream_worker_count = stream_worker_count
         if proxy_protocol:
             try:
                 proxy_backend_address = ipaddress.ip_address(host)
@@ -712,7 +715,7 @@ class DnsRuntime:
                 raise ValueError(f"DNS-over-TLS 证书或私钥无法加载：{exc}") from exc
         last_error = None
         for _ in range(128 if port == 0 else 1):
-            tcp_server = _AsyncDNSStreamServer((host, port))
+            tcp_server = _AsyncDNSStreamServer((host, port), worker_count=stream_worker_count)
             chosen_port = int(tcp_server.server_address[1])
             try:
                 udp_server = _UDPServer((host, chosen_port), _UDPHandler)
@@ -734,7 +737,9 @@ class DnsRuntime:
         self.tcp_server.proxy_protocol = proxy_protocol
         if tls_context:
             try:
-                self.dot_server = _AsyncDNSStreamServer((self.dot_host, dot_port), tls_context=tls_context)
+                self.dot_server = _AsyncDNSStreamServer(
+                    (self.dot_host, dot_port), tls_context=tls_context, worker_count=stream_worker_count
+                )
                 self.dot_server.runtime = self
                 self.dot_server.transport = "dot"
                 self.dot_port = int(self.dot_server.server_address[1])

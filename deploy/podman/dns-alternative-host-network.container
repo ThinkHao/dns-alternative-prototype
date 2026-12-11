@@ -4,7 +4,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Container]
-Image=ghcr.io/thinkhao/dns-alternative-prototype:v1.0.55
+Image=ghcr.io/thinkhao/dns-alternative-prototype:v1.0.56
 ContainerName=dns-alternative
 Pull=missing
 Network=host
@@ -15,6 +15,7 @@ Environment=DNS_ALT_API_PORT=8765
 Environment=DNS_ALT_DNS_HOST=0.0.0.0
 Environment=DNS_ALT_DNS_PORT=53
 Environment=DNS_ALT_QUERY_LOG_LIMIT=2000
+Environment=DNS_ALT_STREAM_WORKERS=128
 # Add only the client CIDRs actually allowed to use recursive DNS.
 Environment=DNS_ALT_RECURSION_ALLOW_CIDRS=127.0.0.0/8,::1/128
 # Enable DoT by setting both certificate paths after mounting readable files in /certs.
