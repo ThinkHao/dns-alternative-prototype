@@ -577,6 +577,7 @@ def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
     with runtime._lock:
         runtime._upstream_server_stats.pop(key, None)
         runtime._upstream_server_failures.pop(key, None)
+    counters_before = runtime.upstream_result_counters()["udp"]
     try:
         dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS = 360000
         runtime._record_upstream_result(group, server, success=True, latency_ms=10, rcode=dns.rcode.NOERROR)
@@ -585,6 +586,11 @@ def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
         stats = runtime.upstream_stats([group])[0]
         assert stats["attempts"] == 3 and stats["responses"] == 2
         assert stats["transport_errors"] == 1 and stats["servfails"] == 1
+        counters_after = runtime.upstream_result_counters()["udp"]
+        assert counters_after["attempts"] - counters_before["attempts"] == 3
+        assert counters_after["responses"] - counters_before["responses"] == 2
+        assert counters_after["transport_errors"] - counters_before["transport_errors"] == 1
+        assert counters_after["servfails"] - counters_before["servfails"] == 1
         assert stats["last_rcode"] == "" and stats["last_error"] == "Timeout"
         assert stats["last_latency_ms"] == 50 and stats["average_latency_ms"] == 30
         assert stats["consecutive_failures"] == 1 and stats["cooldown_remaining_seconds"] > 0
@@ -2923,6 +2929,17 @@ def main() -> None:
         assert f"dns_alternative_dns_queries_total {runtime.info()['query_count']}" in metrics
         assert "# TYPE dns_alternative_dns_query_duration_seconds histogram" in metrics
         assert "# TYPE dns_alternative_upstream_query_duration_seconds histogram" in metrics
+        upstream_result_counters = runtime.upstream_result_counters()
+        for metric, counter_name in (
+            ("dns_alternative_upstream_attempts_total", "attempts"),
+            ("dns_alternative_upstream_responses_total", "responses"),
+            ("dns_alternative_upstream_transport_errors_total", "transport_errors"),
+            ("dns_alternative_upstream_servfails_total", "servfails"),
+        ):
+            assert f"# TYPE {metric} counter" in metrics
+            for transport in dns_runtime.DNS_UPSTREAM_QUERY_TRANSPORTS:
+                line = next(item for item in metrics.splitlines() if item.startswith(f'{metric}{{transport="{transport}"}} '))
+                assert int(line.rsplit(" ", 1)[1]) == upstream_result_counters[transport][counter_name]
         for transport in ("udp", "tcp", "dot", "doh"):
             assert f'dns_alternative_dns_query_duration_seconds_bucket{{transport="{transport}",le="+Inf"}}' in metrics
             assert f'dns_alternative_dns_query_duration_seconds_count{{transport="{transport}"}}' in metrics

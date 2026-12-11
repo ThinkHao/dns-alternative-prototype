@@ -810,6 +810,7 @@ def prometheus_metrics() -> str:
         zone_counts = {row["status"]: row["count"] for row in db.execute("SELECT status,COUNT(*) AS count FROM zones GROUP BY status")}
         upstream_count = db.execute("SELECT COUNT(*) FROM upstream_groups").fetchone()[0]
     runtime = RUNTIME.info() if RUNTIME else {"running": False, "query_count": 0, "target_health": {}, "transports": []}
+    upstream_result_counters = RUNTIME.upstream_result_counters() if RUNTIME else {}
     duration_stats = RUNTIME.query_duration_stats() if RUNTIME else {}
     upstream_duration_stats = RUNTIME.upstream_query_duration_stats() if RUNTIME else {}
     handler_duration_stats = RUNTIME.handler_duration_stats() if RUNTIME else {}
@@ -825,6 +826,12 @@ def prometheus_metrics() -> str:
             result.append(f'{metric_name}_sum{{transport="{transport}"}} {stats["sum"]:.9g}')
             result.append(f'{metric_name}_count{{transport="{transport}"}} {stats["count"]}')
         return result
+
+    def upstream_result_lines(counter_name: str) -> list[str]:
+        return [
+            f'dns_alternative_upstream_{counter_name}_total{{transport="{transport}"}} {int(upstream_result_counters.get(transport, {}).get(counter_name, 0))}'
+            for transport in DNS_UPSTREAM_QUERY_TRANSPORTS
+        ]
 
     duration_lines = histogram_lines("dns_alternative_dns_query_duration_seconds", duration_stats)
     upstream_duration_lines = histogram_lines("dns_alternative_upstream_query_duration_seconds", upstream_duration_stats, DNS_UPSTREAM_QUERY_TRANSPORTS)
@@ -847,6 +854,18 @@ def prometheus_metrics() -> str:
         "# HELP dns_alternative_upstream_query_duration_seconds Time spent waiting for each upstream DNS attempt, including failed attempts.",
         "# TYPE dns_alternative_upstream_query_duration_seconds histogram",
         *upstream_duration_lines,
+        "# HELP dns_alternative_upstream_attempts_total Upstream DNS attempts since process start, grouped by transport.",
+        "# TYPE dns_alternative_upstream_attempts_total counter",
+        *upstream_result_lines("attempts"),
+        "# HELP dns_alternative_upstream_responses_total Upstream DNS responses since process start, grouped by transport.",
+        "# TYPE dns_alternative_upstream_responses_total counter",
+        *upstream_result_lines("responses"),
+        "# HELP dns_alternative_upstream_transport_errors_total Upstream transport failures since process start, grouped by transport.",
+        "# TYPE dns_alternative_upstream_transport_errors_total counter",
+        *upstream_result_lines("transport_errors"),
+        "# HELP dns_alternative_upstream_servfails_total Upstream SERVFAIL responses since process start, grouped by transport.",
+        "# TYPE dns_alternative_upstream_servfails_total counter",
+        *upstream_result_lines("servfails"),
         "# HELP dns_alternative_dns_handler_duration_seconds DNS handler time from message receipt to response write.",
         "# TYPE dns_alternative_dns_handler_duration_seconds histogram",
         *handler_duration_lines,

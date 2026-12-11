@@ -776,6 +776,10 @@ class DnsRuntime:
         self._server_offsets: dict[str, int] = {}
         self._upstream_server_failures: dict[tuple, tuple[int, float]] = {}
         self._upstream_server_stats: OrderedDict[tuple, dict] = OrderedDict()
+        self._upstream_result_counters = {
+            transport: {"attempts": 0, "responses": 0, "transport_errors": 0, "servfails": 0}
+            for transport in DNS_UPSTREAM_QUERY_TRANSPORTS
+        }
         self._policy_offsets: dict[int, int] = {}
         self._query_config_lock = threading.Lock()
         self._query_config_snapshot: tuple[float, dict | None] = (0.0, None)
@@ -1646,6 +1650,13 @@ class DnsRuntime:
         now = time.monotonic()
         with self._lock:
             if latency_ms is not None or rcode is not None or error:
+                transport = group.get("transport", "udp")
+                counters = self._upstream_result_counters.get(transport)
+                if counters is not None:
+                    counters["attempts"] += 1
+                    counters["responses"] += int(rcode is not None)
+                    counters["transport_errors"] += int(not success)
+                    counters["servfails"] += int(rcode == dns.rcode.SERVFAIL)
                 stats = self._upstream_server_stats.get(key)
                 if stats is None:
                     stats = {
@@ -1710,6 +1721,10 @@ class DnsRuntime:
                     UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS,
                 )
                 self._upstream_server_failures[key] = (failures, now + cooldown)
+
+    def upstream_result_counters(self) -> dict[str, dict[str, int]]:
+        with self._lock:
+            return {transport: dict(counters) for transport, counters in self._upstream_result_counters.items()}
 
     def upstream_stats(self, groups: list[dict] | None = None) -> list[dict]:
         if groups is None:
