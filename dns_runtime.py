@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import bisect
 import ipaddress
 import http.client
 import json
+import logging
 import queue
 import re
 import socket
@@ -76,12 +78,14 @@ UDP_WORKER_COUNT = 32
 UDP_QUEUE_SIZE = 256
 TCP_WORKER_COUNT = 128
 TCP_QUEUE_SIZE = 128
+TCP_CONNECTION_LIMIT = 1024
 DNS_SIMPLE_QUERY_FLAGS = int(dns.flags.RD | dns.flags.AD | dns.flags.CD)
 DNS_FLAG_AD = int(dns.flags.AD)
 DNS_FLAG_CD = int(dns.flags.CD)
 DNS_SIMPLE_QUERY_LABEL_RE = re.compile(rb"[A-Za-z0-9_-]+\Z")
 UPSTREAM_QUERY_ERRORS = (dns.exception.DNSException, OSError, EOFError, ValueError)
 PROXY_V2_SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"
+LOGGER = logging.getLogger(__name__)
 _HTTPX2 = getattr(dns.query, "httpx2", None)
 if _HTTPX2:
     UPSTREAM_QUERY_ERRORS += (_HTTPX2.RequestError,)
@@ -264,6 +268,284 @@ class _BoundedRequestMixIn:
         self._executor.shutdown(wait=True)
 
 
+class _AsyncDNSStreamServer:
+    """Serve persistent DNS streams without reserving a worker while a client is idle."""
+
+    request_queue_size = 128
+    connection_idle_timeout = 30.0
+    worker_thread_prefix = "dns-runtime-tcp-query"
+
+    def __init__(
+        self,
+        server_address,
+        tls_context: ssl.SSLContext | None = None,
+        worker_count: int = TCP_WORKER_COUNT,
+        queue_size: int = TCP_QUEUE_SIZE,
+        connection_limit: int = TCP_CONNECTION_LIMIT,
+    ):
+        if worker_count < 1 or queue_size < 0 or connection_limit < 1:
+            raise ValueError("DNS 工作线程数、连接上限和队列容量无效。")
+        self.worker_count = worker_count
+        self.queue_size = queue_size
+        self.connection_limit = connection_limit
+        self.tls_context = tls_context
+        self.socket = None
+        self._stats_lock = threading.Lock()
+        self._active_requests = 0
+        self._in_flight_requests = 0
+        self._backpressure_events = 0
+        self._backpressure_wait_seconds = 0.0
+        self._active_connections = 0
+        self._rejected_connections = 0
+        self._stopping = threading.Event()
+        self._ready = threading.Event()
+        self._finished = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._shutdown_event: asyncio.Event | None = None
+        self._server: asyncio.Server | None = None
+        self._query_slots: asyncio.Semaphore | None = None
+        self._writers: set[asyncio.StreamWriter] = set()
+        self._handlers: set[asyncio.Task] = set()
+        self._executor = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix=self.worker_thread_prefix)
+        self.runtime = None
+        self.transport = "tcp"
+        self.proxy_protocol = False
+
+        family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
+        listener = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            if family == socket.AF_INET6 and server_address[0] == "::":
+                listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            listener.bind(server_address)
+            listener.listen(self.request_queue_size)
+            listener.setblocking(False)
+        except Exception:
+            listener.close()
+            self._executor.shutdown(wait=True)
+            raise
+        self.socket = listener
+        self.server_address = listener.getsockname()
+
+    def serve_forever(self) -> None:
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._serve())
+        except Exception:
+            if not self._stopping.is_set():
+                LOGGER.exception("DNS %s listener stopped unexpectedly", self.transport)
+        finally:
+            try:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:
+                LOGGER.exception("DNS %s event-loop cleanup failed", self.transport)
+            loop.close()
+            self._loop = None
+            self._finished.set()
+
+    async def _serve(self) -> None:
+        self._query_slots = asyncio.Semaphore(self.worker_count + self.queue_size)
+        self._shutdown_event = asyncio.Event()
+        try:
+            self._server = await asyncio.start_server(
+                self._handle_connection,
+                sock=self.socket,
+                ssl=self.tls_context,
+                ssl_handshake_timeout=10.0 if self.tls_context else None,
+                backlog=self.request_queue_size,
+            )
+            self._ready.set()
+            if self._stopping.is_set():
+                self._shutdown_event.set()
+            await self._shutdown_event.wait()
+        finally:
+            if self._server is not None:
+                self._server.close()
+                await self._server.wait_closed()
+            for writer in tuple(self._writers):
+                writer.close()
+            handlers = tuple(self._handlers)
+            if handlers:
+                _done, pending = await asyncio.wait(handlers, timeout=2.0)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            if self.socket:
+                self.socket.close()
+
+    def shutdown(self) -> None:
+        self._stopping.set()
+        loop = self._loop
+        if loop and loop.is_running():
+            loop.call_soon_threadsafe(self._signal_shutdown)
+            self._finished.wait(timeout=5.0)
+
+    def _signal_shutdown(self) -> None:
+        if self._shutdown_event is not None:
+            self._shutdown_event.set()
+
+    def server_close(self) -> None:
+        self._stopping.set()
+        if self._loop and self._loop.is_running():
+            self.shutdown()
+        if self.socket:
+            self.socket.close()
+        self._executor.shutdown(wait=True)
+
+    async def _read_exactly(self, reader: asyncio.StreamReader, length: int) -> bytes | None:
+        try:
+            return await asyncio.wait_for(reader.readexactly(length), timeout=self.connection_idle_timeout)
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+            return None
+
+    async def _acquire_query_slot(self, queued_at: float) -> bool:
+        waited = False
+        while not self._stopping.is_set():
+            try:
+                await asyncio.wait_for(self._query_slots.acquire(), timeout=0.2)
+            except asyncio.TimeoutError:
+                if not waited:
+                    with self._stats_lock:
+                        self._backpressure_events += 1
+                    waited = True
+                continue
+            if waited:
+                with self._stats_lock:
+                    self._backpressure_wait_seconds += time.monotonic() - queued_at
+            return True
+        if waited:
+            with self._stats_lock:
+                self._backpressure_wait_seconds += time.monotonic() - queued_at
+        return False
+
+    def _process_dns_query(self, wire: bytes, client_ip: str, queued_at: float) -> tuple[list[bytes], float]:
+        with self._stats_lock:
+            self._active_requests += 1
+        try:
+            self.runtime._record_worker_dispatch_wait(self.transport, time.monotonic() - queued_at)
+            handler_started = time.monotonic()
+            transfer_started = handler_started
+            responses = self.runtime.authoritative_transfer(wire, client_ip)
+            if responses is None:
+                response = self.runtime.answer(wire, client_ip, transport=self.transport)
+                responses = [response] if response else []
+            else:
+                self.runtime._record_query_duration(self.transport, time.monotonic() - transfer_started)
+            return responses, handler_started
+        finally:
+            with self._stats_lock:
+                self._active_requests -= 1
+
+    async def _handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        with self._stats_lock:
+            if self._stopping.is_set():
+                accepted = False
+            elif self._active_connections >= self.connection_limit:
+                self._rejected_connections += 1
+                accepted = False
+            else:
+                self._active_connections += 1
+                accepted = True
+        if not accepted:
+            writer.close()
+            return
+        self._writers.add(writer)
+        if task:
+            self._handlers.add(task)
+        try:
+            client_ip = writer.get_extra_info("peername")[0]
+            client_socket = writer.get_extra_info("socket")
+            if client_socket:
+                try:
+                    client_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            if self.proxy_protocol:
+                fixed_header = await self._read_exactly(reader, 16)
+                if fixed_header is None:
+                    return
+                header_length = struct.unpack("!H", fixed_header[14:16])[0]
+                if header_length > 4096:
+                    return
+                address_and_tlvs = await self._read_exactly(reader, header_length)
+                if address_and_tlvs is None:
+                    return
+                try:
+                    client_ip, payload = parse_proxy_v2_header(fixed_header + address_and_tlvs, 0x1, client_ip)
+                except ValueError:
+                    return
+                if payload:
+                    return
+            while not self._stopping.is_set():
+                prefix = await self._read_exactly(reader, 2)
+                if prefix is None:
+                    return
+                length = struct.unpack("!H", prefix)[0]
+                if length < 12:
+                    return
+                wire = await self._read_exactly(reader, length)
+                if wire is None:
+                    return
+                queued_at = time.monotonic()
+                if not await self._acquire_query_slot(queued_at):
+                    return
+                with self._stats_lock:
+                    self._in_flight_requests += 1
+                try:
+                    future = asyncio.get_running_loop().run_in_executor(
+                        self._executor, self._process_dns_query, wire, client_ip, queued_at
+                    )
+                    responses, handler_started = await future
+                    for response in responses:
+                        writer.write(struct.pack("!H", len(response)) + response)
+                        await writer.drain()
+                    self.runtime._record_handler_duration(self.transport, time.monotonic() - handler_started)
+                finally:
+                    with self._stats_lock:
+                        self._in_flight_requests -= 1
+                    self._query_slots.release()
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, OSError, ssl.SSLError):
+            return
+        except Exception:
+            LOGGER.exception("DNS %s connection handler failed", self.transport)
+        finally:
+            self._writers.discard(writer)
+            if task:
+                self._handlers.discard(task)
+            with self._stats_lock:
+                self._active_connections = max(0, self._active_connections - 1)
+            writer.close()
+            try:
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+            except (asyncio.TimeoutError, ConnectionError, OSError, ssl.SSLError):
+                pass
+
+    def stats(self) -> dict[str, int | float]:
+        with self._stats_lock:
+            active = self._active_requests
+            in_flight = self._in_flight_requests
+            connections = self._active_connections
+            rejected_connections = self._rejected_connections
+            backpressure_events = self._backpressure_events
+            backpressure_wait_seconds = self._backpressure_wait_seconds
+        return {
+            "workers": self.worker_count,
+            "active": active,
+            "queued": max(0, in_flight - active),
+            "in_flight": in_flight,
+            "queue_capacity": self.queue_size,
+            "capacity": self.worker_count + self.queue_size,
+            "connections": connections,
+            "connection_capacity": self.connection_limit,
+            "connections_rejected_total": rejected_connections,
+            "backpressure_events_total": backpressure_events,
+            "backpressure_wait_seconds_total": backpressure_wait_seconds,
+        }
+
+
 class _UDPServer(_BoundedRequestMixIn, _AddressFamilyMixin, socketserver.UDPServer):
     worker_thread_prefix = "dns-runtime-udp"
     allow_reuse_address = False
@@ -430,7 +712,7 @@ class DnsRuntime:
                 raise ValueError(f"DNS-over-TLS 证书或私钥无法加载：{exc}") from exc
         last_error = None
         for _ in range(128 if port == 0 else 1):
-            tcp_server = _TCPServer((host, port), _TCPHandler)
+            tcp_server = _AsyncDNSStreamServer((host, port))
             chosen_port = int(tcp_server.server_address[1])
             try:
                 udp_server = _UDPServer((host, chosen_port), _UDPHandler)
@@ -452,7 +734,7 @@ class DnsRuntime:
         self.tcp_server.proxy_protocol = proxy_protocol
         if tls_context:
             try:
-                self.dot_server = _TLSServer((self.dot_host, dot_port), _TCPHandler, tls_context)
+                self.dot_server = _AsyncDNSStreamServer((self.dot_host, dot_port), tls_context=tls_context)
                 self.dot_server.runtime = self
                 self.dot_server.transport = "dot"
                 self.dot_port = int(self.dot_server.server_address[1])

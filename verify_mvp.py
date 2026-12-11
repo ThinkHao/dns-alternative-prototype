@@ -632,6 +632,99 @@ def _verify_tcp_shutdown_closes_idle_connections() -> None:
             serve_thread.join(timeout=3)
 
 
+def _verify_idle_tcp_and_dot_connections_do_not_block_queries() -> None:
+    original_db_path = server.DB_PATH
+    server.DB_PATH = Path(TEMP.name) / "idle-stream-connections.sqlite3"
+    runtime = None
+    idle_tcp_connections = []
+    idle_dot_connections = []
+    cert_file = APP_DIR / "testdata" / "dot-test-cert.pem"
+    key_file = APP_DIR / "testdata" / "dot-test-key.pem"
+    tls_client = ssl._create_unverified_context()
+    idle_count = dns_runtime.TCP_WORKER_COUNT + 1
+
+    try:
+        server.init_db()
+        runtime = DnsRuntime(
+            server.DB_PATH,
+            host="127.0.0.1",
+            port=0,
+            dot_host="127.0.0.1",
+            dot_port=0,
+            dot_cert_file=str(cert_file),
+            dot_key_file=str(key_file),
+        )
+
+        def answer(wire: bytes, _client_ip: str, transport: str = "udp") -> bytes:
+            request = dns.message.from_wire(wire)
+            response = dns.message.make_response(request)
+            if request.question[0].rdtype == dns.rdatatype.A:
+                response.answer.append(dns.rrset.from_text(request.question[0].name, 30, "IN", "A", "192.0.2.44"))
+            return response.to_wire()
+
+        runtime.answer = answer
+        runtime.start()
+        for _ in range(idle_count):
+            idle_tcp_connections.append(socket.create_connection(("127.0.0.1", runtime.port), timeout=5))
+
+        deadline = time.monotonic() + 5
+        while runtime.tcp_server.stats()["connections"] < idle_count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert runtime.tcp_server.stats()["connections"] == idle_count
+
+        query = dns.message.make_query("tcp-idle-concurrency.example.test", "A")
+        started = time.monotonic()
+        response = dns.query.tcp(query, "127.0.0.1", port=runtime.port, timeout=3)
+        assert response.answer[0][0].address == "192.0.2.44"
+        assert time.monotonic() - started < 2
+        assert runtime.tcp_server.stats()["active"] == 0
+        assert runtime.tcp_server.stats()["queued"] == 0
+
+        with socket.create_connection(("127.0.0.1", runtime.port), timeout=3) as connection:
+            connection.settimeout(3)
+            for name in ("tcp-persistent-one.example.test", "tcp-persistent-two.example.test"):
+                wire = dns.message.make_query(name, "A").to_wire()
+                connection.sendall(struct.pack("!H", len(wire)) + wire)
+                persistent_response = _socket_read_dns_message(connection)
+                assert persistent_response.answer[0][0].address == "192.0.2.44"
+
+        for _ in range(idle_count):
+            raw = socket.create_connection(("127.0.0.1", runtime.dot_port), timeout=5)
+            raw.settimeout(5)
+            idle_dot_connections.append(tls_client.wrap_socket(raw, server_hostname="localhost"))
+        deadline = time.monotonic() + 5
+        while runtime.dot_server.stats()["connections"] < idle_count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert runtime.dot_server.stats()["connections"] == idle_count
+
+        dot_wire = dns.message.make_query("dot-idle-concurrency.example.test", "A").to_wire()
+        started = time.monotonic()
+        with socket.create_connection(("127.0.0.1", runtime.dot_port), timeout=3) as raw:
+            raw.settimeout(3)
+            with tls_client.wrap_socket(raw, server_hostname="localhost") as connection:
+                connection.sendall(struct.pack("!H", len(dot_wire)) + dot_wire)
+                dot_response = _socket_read_dns_message(connection)
+        assert dot_response.answer[0][0].address == "192.0.2.44"
+        assert time.monotonic() - started < 2
+        assert runtime.dot_server.stats()["active"] == 0
+        assert runtime.dot_server.stats()["queued"] == 0
+
+        with socket.create_connection(("127.0.0.1", runtime.dot_port), timeout=3) as raw:
+            raw.settimeout(3)
+            with tls_client.wrap_socket(raw, server_hostname="localhost") as connection:
+                for name in ("dot-persistent-one.example.test", "dot-persistent-two.example.test"):
+                    wire = dns.message.make_query(name, "A").to_wire()
+                    connection.sendall(struct.pack("!H", len(wire)) + wire)
+                    persistent_response = _socket_read_dns_message(connection)
+                    assert persistent_response.answer[0][0].address == "192.0.2.44"
+    finally:
+        for connection in idle_tcp_connections + idle_dot_connections:
+            connection.close()
+        if runtime:
+            runtime.stop()
+        server.DB_PATH = original_db_path
+
+
 def _proxy_v2_header(source_ip: str, destination_ip: str, protocol: int) -> bytes:
     source = ipaddress.ip_address(source_ip)
     destination = ipaddress.ip_address(destination_ip)
@@ -1301,6 +1394,7 @@ def main() -> None:
     _verify_udp_worker_pool()
     _verify_tcp_worker_pool()
     _verify_tcp_shutdown_closes_idle_connections()
+    _verify_idle_tcp_and_dot_connections_do_not_block_queries()
     _verify_tcp_listener_backlog()
     _verify_proxy_protocol_v2()
     try:
@@ -2692,6 +2786,8 @@ def main() -> None:
         assert f'dns_alternative_dns_worker_threads{{transport="udp"}} {dns_runtime.UDP_WORKER_COUNT}' in metrics
         assert f'dns_alternative_dns_worker_threads{{transport="tcp"}} {dns_runtime.TCP_WORKER_COUNT}' in metrics
         assert 'dns_alternative_dns_worker_threads{transport="dot"} 0' in metrics
+        assert f'dns_alternative_dns_connection_capacity{{transport="tcp"}} {dns_runtime.TCP_CONNECTION_LIMIT}' in metrics
+        assert 'dns_alternative_dns_connections{transport="tcp"} 0' in metrics
         assert 'dns_alternative_dns_worker_active{transport="udp"} 0' in metrics
         assert 'dns_alternative_dns_worker_queue_depth{transport="udp"} 0' in metrics
         assert f'dns_alternative_dns_worker_queue_capacity{{transport="udp"}} {dns_runtime.UDP_QUEUE_SIZE}' in metrics
@@ -2753,6 +2849,7 @@ def main() -> None:
         assert concurrent_state["dns_runtime"]["tcp_in_flight"] == 0
         assert concurrent_state["dns_runtime"]["tcp_workers"] == dns_runtime.TCP_WORKER_COUNT
         assert concurrent_state["dns_runtime"]["tcp_capacity"] == dns_runtime.TCP_WORKER_COUNT + dns_runtime.TCP_QUEUE_SIZE
+        assert concurrent_state["dns_runtime"]["tcp_connection_capacity"] == dns_runtime.TCP_CONNECTION_LIMIT
         print(json.dumps({
             "result": "PASS",
             "runtime": f"127.0.0.1:{listen_port} UDP/TCP",
@@ -2795,8 +2892,9 @@ def main() -> None:
             "prometheus_metrics_endpoint": True,
             "prometheus_query_latency_histogram_by_transport": True,
             "udp_bounded_worker_pool_and_saturation_backpressure": True,
-            "tcp_bounded_worker_pool_and_connection_backpressure": True,
-            "tcp_bounded_worker_pool_stops_idle_sessions_cleanly": True,
+            "bounded_tcp_server_helper_worker_pool_and_backpressure": True,
+            "bounded_tcp_server_helper_stops_idle_sessions_cleanly": True,
+            "tcp_and_dot_idle_connections_do_not_reserve_query_workers": True,
             "dns_worker_backpressure_metrics": True,
             "management_api_optional_password_auth": True,
             "management_api_session_logout_and_secure_cookie": True,
