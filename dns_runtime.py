@@ -10,6 +10,7 @@ import json
 import logging
 import queue
 import re
+import secrets
 import socket
 import socketserver
 import ssl
@@ -2112,7 +2113,8 @@ class DnsRuntime:
             rcode = ""
             answer_count = 0
             for _ in range(UPSTREAM_CONNECTIVITY_TEST_SAMPLES):
-                query = dns.message.make_query("example.com.", "A")
+                qname = f"probe-{secrets.token_hex(6)}.example.com."
+                query = dns.message.make_query(qname, "A")
                 sample_started = time.monotonic()
                 try:
                     response = self._query_upstream(query, group, server)
@@ -2150,7 +2152,7 @@ class DnsRuntime:
         with ThreadPoolExecutor(max_workers=min(len(group["servers"]), 8)) as pool:
             results = list(pool.map(check, group["servers"]))
         return {
-            "query": "example.com. A",
+            "query": "probe-*.example.com. A",
             "sample_count": UPSTREAM_CONNECTIVITY_TEST_SAMPLES,
             "transport": group["transport"],
             "ok": all(result["ok"] for result in results),

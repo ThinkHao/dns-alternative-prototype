@@ -868,7 +868,7 @@
       error.textContent = '';
       if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后测试上游。'; return; }
       button.disabled = true;
-      resultEl.textContent = '正在对每台上游连续测试 example.com. A（3 次）…';
+      resultEl.textContent = '正在对每台上游连续测试随机子域 probe-*.example.com. A（3 次）…';
       try {
         const response = await fetch('/api/upstreams/test', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(currentUpstreamPayload())});
         const result = await response.json();

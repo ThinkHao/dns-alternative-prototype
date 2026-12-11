@@ -1577,7 +1577,7 @@ def main() -> None:
     assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
     assert "renderUpstreamTrend" in console_html and "latency_history" in console_html and "最近 5 分钟趋势" in console_html
-    assert "连续测试 example.com. A（3 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
+    assert "连续测试随机子域 probe-*.example.com. A（3 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
     assert "冷却中" in console_html and "健康上游不可用时回退" in console_html and "下次查询将探测" not in console_html
     assert "if (!document.hidden) loadServerState();" in console_html and "visibilitychange" in console_html
     assert "loadLiveState" in console_html and "/api/live-state" in console_html
@@ -1822,7 +1822,7 @@ def main() -> None:
         assert uncached_followup_requests == 2, uncached_followup_requests
         coalescing_upstream_requests += 1
         status, upstream_test = _api(base, "/api/upstreams/test", {"name": "probe-only", "servers": [{"address": "127.0.0.1", "port": mock_port}]})
-        assert status == 200 and upstream_test["ok"] and upstream_test["query"] == "example.com. A"
+        assert status == 200 and upstream_test["ok"] and upstream_test["query"] == "probe-*.example.com. A"
         assert upstream_test["sample_count"] == 3
         probe_result = upstream_test["results"][0]
         assert probe_result["server"] == f"127.0.0.1:{mock_port}"
@@ -1830,13 +1830,23 @@ def main() -> None:
         assert probe_result["answer_count"] == 1 and probe_result["sample_count"] == 3 and probe_result["successful_samples"] == 3
         assert probe_result["latency_ms"] >= 0 and probe_result["median_latency_ms"] == probe_result["latency_ms"]
         assert probe_result["slowest_latency_ms"] >= probe_result["median_latency_ms"] and not probe_result["error"]
-        probe_response = dns.message.make_response(dns.message.make_query("example.com.", "A"))
-        probe_response.answer.append(dns.rrset.from_text("example.com.", 60, "IN", "A", "192.0.2.53"))
-        with patch.object(runtime, "_query_upstream", side_effect=[probe_response, TimeoutError("simulated timeout"), probe_response]):
+        probe_query_names = []
+
+        def partial_probe_response(query, _group, _server):
+            probe_query_names.append(query.question[0].name.to_text())
+            if len(probe_query_names) == 2:
+                raise TimeoutError("simulated timeout")
+            response = dns.message.make_response(query)
+            response.answer.append(dns.rrset.from_text(query.question[0].name, 60, "IN", "A", "192.0.2.53"))
+            return response
+
+        with patch.object(runtime, "_query_upstream", side_effect=partial_probe_response):
             partial_probe = runtime.test_upstream_group({"name": "partial-probe", "transport": "udp", "servers": [{"address": "127.0.0.1", "port": mock_port}]})
         partial_result = partial_probe["results"][0]
         assert not partial_probe["ok"] and not partial_result["ok"] and partial_result["reachable"]
         assert partial_result["successful_samples"] == 2 and "TimeoutError" in partial_result["error"]
+        assert len(probe_query_names) == 3 and len(set(probe_query_names)) == 3
+        assert all(name.startswith("probe-") and name.endswith(".example.com.") for name in probe_query_names)
         assert _api(base, "/api/upstreams/test", ["invalid"])[0] == 400
         status, upstream_state = _api(base, "/api/state")
         assert status == 200 and "probe-only" not in {group["name"] for group in upstream_state["upstreams"]}
