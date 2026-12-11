@@ -743,8 +743,14 @@ def _verify_idle_tcp_and_dot_connections_do_not_block_queries() -> None:
                 dot_response = _socket_read_dns_message(connection)
         assert dot_response.answer[0][0].address == "192.0.2.44"
         assert time.monotonic() - started < 2
-        assert runtime.dot_server.stats()["active"] == 0
-        assert runtime.dot_server.stats()["queued"] == 0
+        deadline = time.monotonic() + 2
+        dot_stats = runtime.dot_server.stats()
+        while dot_stats["in_flight"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+            dot_stats = runtime.dot_server.stats()
+        assert dot_stats["in_flight"] == 0
+        assert dot_stats["active"] == 0
+        assert dot_stats["queued"] == 0
 
         with socket.create_connection(("127.0.0.1", runtime.dot_port), timeout=3) as raw:
             raw.settimeout(3)
