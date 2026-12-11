@@ -96,6 +96,7 @@ jobs:
             archive="dist/dns-alternative-${RELEASE_TAG}-linux-${arch}.tar.gz"
             docker pull --platform "linux/${arch}" "$image"
             pulled_arch="$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
+            printf 'Pulled image architecture: %s (expected linux/%s)\n' "$pulled_arch" "$arch"
             test "$pulled_arch" = "linux/${arch}"
 
             docker image save "$image" | gzip -n > "$archive"
@@ -103,6 +104,7 @@ jobs:
             docker image rm "$image"
             docker image load --input "$archive"
             loaded_arch="$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
+            printf 'Reloaded image architecture: %s (expected linux/%s)\n' "$loaded_arch" "$arch"
             test "$loaded_arch" = "linux/${arch}"
 
             (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
