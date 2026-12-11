@@ -527,13 +527,17 @@ def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
         with runtime._lock:
             runtime._upstream_server_stats.pop(key, None)
             runtime._upstream_server_failures.pop(key, None)
-        for index in range(24):
-            runtime._record_upstream_result(group, server, success=True, latency_ms=index + 1, rcode=dns.rcode.NOERROR)
-            time.sleep(0.002)
+        runtime._record_upstream_result(group, server, success=True, latency_ms=1, rcode=dns.rcode.NOERROR)
+        with runtime._lock:
+            runtime._upstream_server_stats[key]["latency_history"] = [
+                [float(index - dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKETS), 1, index + 1, index + 1, index + 1]
+                for index in range(dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKETS)
+            ]
+        runtime._record_upstream_result(group, server, success=True, latency_ms=24, rcode=dns.rcode.NOERROR)
         with runtime._lock:
             bounded_history = [list(bucket) for bucket in runtime._upstream_server_stats[key]["latency_history"]]
         assert len(bounded_history) == dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKETS
-        assert sum(bucket[1] for bucket in bounded_history) >= len(bounded_history)
+        assert bounded_history[0][0] == -float(dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKETS) + 1
     finally:
         dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS = original_bucket_seconds
         dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKETS = original_bucket_count
