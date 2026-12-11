@@ -519,7 +519,7 @@
       const formatLatency = value => value === null || value === undefined ? '—' : `${Number(value).toFixed(1)} ms`;
       const consecutiveFailures = Number(stats.consecutive_failures || 0);
       const cooldownRemaining = Number(stats.cooldown_remaining_seconds || 0);
-      const recoveryStatus = consecutiveFailures ? cooldownRemaining > 0 ? `冷却中 · ${cooldownRemaining.toFixed(1)} 秒后重试` : '冷却结束 · 下次查询将探测' : '';
+      const recoveryStatus = consecutiveFailures ? cooldownRemaining > 0 ? `冷却中 · ${cooldownRemaining.toFixed(1)} 秒后恢复探测资格` : '冷却结束 · 健康上游不可用时回退' : '';
       return `<div class="upstream-observation"><span class="status ${warning || recoveryStatus ? 'warn' : ''}">${esc(label)}</span><span class="sub">最近 ${formatLatency(stats.last_latency_ms)} · 平均 ${formatLatency(stats.average_latency_ms)}</span><span class="sub">尝试 ${Number(stats.attempts).toLocaleString('zh-CN')} · 传输错误 ${Number(stats.transport_errors).toLocaleString('zh-CN')} · SERVFAIL ${Number(stats.servfails).toLocaleString('zh-CN')}</span>${recoveryStatus ? `<span class="sub">${esc(recoveryStatus)}</span>` : ''}</div>`;
     }
     function renderUpstreamRow(group) {

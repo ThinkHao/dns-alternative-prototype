@@ -1293,7 +1293,7 @@ def main() -> None:
     assert 'id="uSourceAddress"' in console_html and "source_address:String(form.get('source_address')" in console_html
     assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
-    assert "冷却中" in console_html and "下次查询将探测" in console_html
+    assert "冷却中" in console_html and "健康上游不可用时回退" in console_html and "下次查询将探测" not in console_html
     assert "if (!document.hidden) loadServerState();" in console_html and "visibilitychange" in console_html
     assert "loadLiveState" in console_html and "/api/live-state" in console_html
     assert "recursor-01" not in console_html and "nodeTable" not in console_html
