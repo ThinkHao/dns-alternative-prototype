@@ -43,15 +43,18 @@
     .nav button.active { background: var(--blue-soft); color: #1748b5; font-weight: 650; }
     .nav-icon { display: inline-grid; place-items: center; width: 17px; color: currentColor; font-size: 15px; }
     .sidebar-bottom { margin-top: auto; padding: 14px 10px 0; border-top: 1px solid var(--line); }
-    .demo-note { display: flex; gap: 8px; align-items: flex-start; color: #7b5a21; font-size: 11px; line-height: 1.55; background: #fff8e9; border: 1px solid #f2e6c8; border-radius: 8px; padding: 10px; }
-    .demo-dot { width: 7px; height: 7px; background: #d99a27; border-radius: 50%; margin-top: 4px; flex: 0 0 auto; }
+    .service-note { display: flex; gap: 8px; align-items: flex-start; color: #7b5a21; font-size: 11px; line-height: 1.55; background: #fff8e9; border: 1px solid #f2e6c8; border-radius: 8px; padding: 10px; }
+    .service-note[data-state="online"] { color: #176747; background: var(--green-soft); border-color: #d2eadc; }
+    .service-note[data-state="stopped"] { color: #9c3039; background: #fff0f1; border-color: #f0d5d8; }
+    .service-dot { width: 7px; height: 7px; background: #d99a27; border-radius: 50%; margin-top: 4px; flex: 0 0 auto; }
+    .service-note[data-state="online"] .service-dot { background: var(--green); }
+    .service-note[data-state="stopped"] .service-dot { background: var(--red); }
     main { min-width: 0; padding: 0 30px 34px; }
     .topbar { height: 62px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; margin: 0 -30px 27px; padding: 0 30px; background: rgba(255,255,255,.68); }
     .crumb { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 12px; }
     .crumb strong { color: var(--ink); font-weight: 620; }
     .top-actions { display: flex; align-items: center; gap: 12px; }
     .runtime { color: var(--muted); font-size: 11px; }
-    .user { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: #e9eef6; color: #45556e; font-weight: 650; font-size: 11px; }
     .page { animation: appear .22s ease-out; }
     @keyframes appear { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
     .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; margin-bottom: 22px; }
@@ -173,14 +176,14 @@
         <button data-page="audit"><span class="nav-icon">◷</span>变更记录</button>
       </nav>
       <div class="sidebar-bottom">
-        <div class="demo-note"><span class="demo-dot"></span><span><strong>本机 MVP</strong><br>DNS 只监听回环地址</span></div>
+        <div class="service-note" id="serviceStatusBadge" data-state="unknown" role="status" aria-live="polite"><span class="service-dot"></span><span><strong id="serviceStatusTitle">正在连接管理 API</strong><br><span id="serviceStatusDetail">读取 DNS 服务状态中</span></span></div>
       </div>
     </aside>
 
     <main>
       <header class="topbar">
         <div class="crumb"><span>控制台</span><span>›</span><strong id="crumbTitle">运行总览</strong></div>
-        <div class="top-actions"><span class="runtime"><span id="apiVersion" title="版本来自管理 API">读取服务端版本…</span> · <span id="clock"></span></span><button id="authButton" class="btn" style="display:none" onclick="handleAuthButton()">管理员登录</button><div class="user" title="演示操作员">运</div></div>
+        <div class="top-actions"><span class="runtime"><span id="apiVersion" title="版本来自管理 API">读取服务端版本…</span> · <span id="clock"></span></span><button id="authButton" class="btn" style="display:none" onclick="handleAuthButton()">管理员登录</button></div>
       </header>
 
       <section class="page" data-view="overview">
@@ -622,7 +625,31 @@
       render();
       if (page === 'logs' && window.apiConnected) { void loadQueryLogs(true); void loadQueryAnalytics(); }
     }
+    function renderServiceStatusBadge() {
+      const badge = document.getElementById('serviceStatusBadge');
+      const runtime = state.dns_runtime || {};
+      let status = 'offline';
+      let title = '管理 API 未连接';
+      let detail = '正在重试连接';
+      if (!window.apiConnected && window.authSessionKnown && window.authRequired && !window.adminAuthenticated) {
+        status = 'auth';
+        title = '需要管理员登录';
+        detail = '登录后查看 DNS 实时状态';
+      } else if (window.apiConnected && runtime.running) {
+        status = 'online';
+        title = 'DNS 服务运行中';
+        detail = runtime.endpoint ? `DNS 后端 ${runtime.endpoint}` : '管理 API 在线';
+      } else if (window.apiConnected) {
+        status = 'stopped';
+        title = 'DNS 服务已停止';
+        detail = '管理 API 在线';
+      }
+      badge.dataset.state = status;
+      document.getElementById('serviceStatusTitle').textContent = title;
+      document.getElementById('serviceStatusDetail').textContent = detail;
+    }
     function render() {
+      renderServiceStatusBadge();
       const runtime = state.dns_runtime || {};
       const running = Boolean(runtime.running);
       const authNeedsLogin = window.authRequired && !window.adminAuthenticated;
@@ -826,7 +853,7 @@
       const running = Boolean(runtime.running);
       const authNeedsLogin = window.authRequired && !window.adminAuthenticated;
       const apiUnavailable = authNeedsLogin ? '需要管理员登录' : 'API 未连接';
-      document.querySelector('.runtime').textContent = `DNS ${state.version || 'dev'} · ${new Date().toLocaleString('zh-CN', {hour12:false})}`;
+      document.getElementById('clock').textContent = new Date().toLocaleString('zh-CN', {hour12:false});
       if (document.querySelector('[data-view="overview"]:not(.hidden)')) {
         document.getElementById('overviewQps').textContent = state.recentQps === null ? '—' : state.recentQps.toFixed(2);
         document.getElementById('overviewQpsFoot').textContent = !window.apiConnected ? apiUnavailable : !running ? 'DNS 服务未运行' : state.recentQps === null ? '采样中，约 5 秒后显示' : '最近 5 秒平均';
@@ -849,6 +876,7 @@
       }
       const dns = state.dns_runtime;
       document.getElementById('runtimeStatus').textContent = !window.apiConnected ? apiUnavailable : dns?.running ? `本机 API 在线 · DNS ${dns.endpoint}` : '本机 API 在线 · DNS 未监听';
+      renderServiceStatusBadge();
     }
     function applyLiveState(liveState, renderImmediately = true) {
       state.version = liveState.version || state.version || 'dev';

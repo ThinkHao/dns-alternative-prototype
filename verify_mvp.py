@@ -1157,6 +1157,10 @@ def main() -> None:
         assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     console_html = (APP_DIR / "index.html").read_text(encoding="utf-8")
     assert "未实现节点注册、心跳监控、配置分发或集群状态同步" in console_html
+    assert 'id="serviceStatusBadge"' in console_html and "renderServiceStatusBadge" in console_html
+    assert "DNS 服务运行中" in console_html and "需要管理员登录" in console_html
+    assert "本机 MVP" not in console_html and "DNS 只监听回环地址" not in console_html and "演示操作员" not in console_html
+    assert "document.getElementById('clock').textContent = new Date().toLocaleString" in console_html
     assert 'id="uSourceAddress"' in console_html and "source_address:String(form.get('source_address')" in console_html
     assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
