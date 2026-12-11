@@ -8,15 +8,121 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import re
 import secrets
 import socket
 import time
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 import dns.inet
 import dns.message
 import dns.query
 import dns.rcode
 import dns.rdatatype
+
+
+def _parse_metrics_url(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("invalid metrics URL") from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or "@" in parsed.netloc or parsed.query or parsed.fragment:
+        raise argparse.ArgumentTypeError("must be an HTTP(S) metrics URL without credentials, query parameters, or a fragment")
+    return value
+
+
+def _read_metrics(url: str) -> dict[tuple[str, tuple[tuple[str, str], ...]], float]:
+    opener = build_opener(ProxyHandler({}))
+    request = Request(url, headers={"Accept": "text/plain; version=0.0.4", "User-Agent": "dns-alternative-benchmark/1"})
+    try:
+        with opener.open(request, timeout=5) as response:
+            body = response.read().decode("utf-8")
+    except (OSError, URLError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"unable to read server metrics from {url}: {exc}") from exc
+
+    samples: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
+    for line in body.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        sample, _, _timestamp = line.partition(" ")
+        name, labels = sample, ()
+        if "{" in sample and sample.endswith("}"):
+            name, raw_labels = sample.split("{", 1)
+            labels = tuple(sorted(
+                (match.group(1), match.group(2).replace('\\"', '"').replace("\\\\", "\\").replace("\\n", "\n"))
+                for match in re.finditer(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"', raw_labels[:-1])
+            ))
+        value_text = line[len(sample):].strip().split(None, 1)[0]
+        try:
+            value = float(value_text)
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            samples[(name, labels)] = value
+    if not any(name.startswith("dns_alternative_") for name, _labels in samples):
+        raise RuntimeError(f"{url} did not return DNS Alternative Prometheus metrics")
+    return samples
+
+
+def _sample(samples: dict, name: str, **labels: str) -> float | None:
+    return samples.get((name, tuple(sorted(labels.items()))))
+
+
+def _counter_delta(before: dict, after: dict, name: str, **labels: str) -> int | None:
+    first = _sample(before, name, **labels)
+    last = _sample(after, name, **labels)
+    if first is None or last is None or last < first:
+        return None
+    return int(last - first)
+
+
+def _histogram_delta(before: dict, after: dict, name: str, transport: str) -> dict:
+    count = _counter_delta(before, after, f"{name}_count", transport=transport)
+    if count is None:
+        return {"count": None, "p95_bucket_seconds": None}
+    if count == 0:
+        return {"count": 0, "p95_bucket_seconds": None}
+
+    bucket_deltas = []
+    for bound in ("0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "+Inf"):
+        first = _sample(before, f"{name}_bucket", transport=transport, le=bound)
+        last = _sample(after, f"{name}_bucket", transport=transport, le=bound)
+        if first is None or last is None or last < first:
+            return {"count": count, "p95_bucket_seconds": None}
+        bucket_deltas.append((bound, int(last - first)))
+    rank = math.ceil(count * 0.95)
+    for bound, cumulative_count in bucket_deltas:
+        if cumulative_count >= rank:
+            return {"count": count, "p95_bucket_seconds": float(bound) if bound != "+Inf" else None}
+    return {"count": count, "p95_bucket_seconds": None}
+
+
+def _server_metrics_delta(before: dict, after: dict, protocol: str) -> dict:
+    transport = protocol.lower()
+    return {
+        "measurement_scope": "includes_warmup; concurrent clients may affect deltas",
+        "histograms": {
+            "dns_query": _histogram_delta(before, after, "dns_alternative_dns_query_duration_seconds", transport),
+            "handler": _histogram_delta(before, after, "dns_alternative_dns_handler_duration_seconds", transport),
+            "worker_dispatch": _histogram_delta(before, after, "dns_alternative_dns_worker_dispatch_wait_seconds", transport),
+            "upstream": {
+                upstream_transport: _histogram_delta(before, after, "dns_alternative_upstream_query_duration_seconds", upstream_transport)
+                for upstream_transport in ("udp", "tls", "doh")
+            },
+        },
+        "counter_deltas": {
+            "cache_hits": _counter_delta(before, after, "dns_alternative_cache_hits_total"),
+            "cache_misses": _counter_delta(before, after, "dns_alternative_cache_misses_total"),
+            "query_log_write_errors": _counter_delta(before, after, "dns_alternative_query_log_write_errors_total"),
+        },
+        "gauges_after": {
+            "query_log_queue_depth": _sample(after, "dns_alternative_query_log_queue_depth"),
+            "worker_queue_depth": _sample(after, "dns_alternative_dns_worker_queue_depth", transport=transport),
+        },
+    }
 
 
 def _positive_int(value: str) -> int:
@@ -121,6 +227,7 @@ def _run_reused_udp(args: argparse.Namespace, query_name, query_type: int) -> tu
 
 
 def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
+    metrics_before = _read_metrics(args.metrics_url) if args.metrics_url else None
     query_type = dns.rdatatype.from_text(args.type)
     run_id = secrets.token_hex(4)
 
@@ -155,7 +262,7 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         index = max(0, math.ceil(fraction * len(latencies)) - 1)
         return round(latencies[index], 2)
 
-    return {
+    result = {
         "server": args.server,
         "port": args.port,
         "protocol": protocol.upper(),
@@ -179,6 +286,9 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         "p99_ms": percentile(0.99),
         "max_ms": round(latencies[-1], 2),
     }
+    if metrics_before is not None:
+        result["server_metrics"] = _server_metrics_delta(metrics_before, _read_metrics(args.metrics_url), protocol)
+    return result
 
 
 def main() -> int:
@@ -196,13 +306,17 @@ def main() -> int:
     parser.add_argument("--edns", action="store_true", help="include an empty EDNS0 OPT record with a 1232-byte payload")
     parser.add_argument("--type", default="A", help="DNS record type")
     parser.add_argument("--timeout", type=float, default=3.0)
+    parser.add_argument("--metrics-url", type=_parse_metrics_url, help="optionally capture server-side Prometheus metric deltas (fetched directly, without proxy settings)")
     args = parser.parse_args()
     if args.port < 1 or args.port > 65535:
         parser.error("--port must be between 1 and 65535")
     if args.warmup < 0 or args.timeout <= 0:
         parser.error("--warmup must be non-negative and --timeout must be positive")
     protocols = ("udp", "tcp") if args.protocol == "both" else (args.protocol,)
-    results = [_run_protocol(args, protocol) for protocol in protocols]
+    try:
+        results = [_run_protocol(args, protocol) for protocol in protocols]
+    except RuntimeError as exc:
+        parser.error(str(exc))
     for result in results:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return int(any(result["errors"] for result in results))

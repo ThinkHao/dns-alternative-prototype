@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
 import subprocess
 import sys
@@ -36,6 +37,33 @@ def available_dns_port() -> int:
     raise OSError("Unable to reserve a shared DNS UDP/TCP test port.")
 
 
+def metrics_payload(tcp_query_count: int, cache_hits: int) -> str:
+    lines = []
+    histogram_specs = (
+        ("dns_alternative_dns_query_duration_seconds", ("udp", "tcp", "dot"), "tcp", tcp_query_count, "0.005"),
+        ("dns_alternative_dns_handler_duration_seconds", ("udp", "tcp", "dot"), "tcp", tcp_query_count, "0.01"),
+        ("dns_alternative_dns_worker_dispatch_wait_seconds", ("udp", "tcp", "dot"), "tcp", 4 if tcp_query_count else 0, "0.005"),
+        ("dns_alternative_upstream_query_duration_seconds", ("udp", "tls", "doh"), "udp", 0, "0.005"),
+    )
+    bounds = ("0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "+Inf")
+    for metric, transports, active_transport, count, p95_bound in histogram_specs:
+        for transport in transports:
+            active_count = count if transport == active_transport else 0
+            lines.extend(
+                f'{metric}_bucket{{transport="{transport}",le="{bound}"}} {active_count if bound == "+Inf" or float(bound) >= float(p95_bound) else 0}'
+                for bound in bounds
+            )
+            lines.append(f'{metric}_count{{transport="{transport}"}} {active_count}')
+    lines.extend((
+        f"dns_alternative_cache_hits_total {cache_hits}",
+        "dns_alternative_cache_misses_total 5",
+        "dns_alternative_query_log_write_errors_total 0",
+        "dns_alternative_query_log_queue_depth 0",
+        'dns_alternative_dns_worker_queue_depth{transport="tcp"} 0',
+    ))
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     original_db_path = server.DB_PATH
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -58,6 +86,25 @@ def main() -> None:
 
         runtime.answer = answer
         runtime.start()
+
+        class MetricsHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                index = min(self.server.request_count, len(self.server.snapshots) - 1)
+                body = self.server.snapshots[index].encode()
+                self.server.request_count += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        metrics_server = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
+        metrics_server.snapshots = [metrics_payload(0, 100), metrics_payload(34, 133)]
+        metrics_server.request_count = 0
+        metrics_thread = threading.Thread(target=metrics_server.serve_forever, daemon=True)
+        metrics_thread.start()
         try:
             result = subprocess.run(
                 [
@@ -91,6 +138,7 @@ def main() -> None:
                     "--name", "bench.example.test",
                     "--unique-names",
                     "--type", "A",
+                    "--metrics-url", f"http://127.0.0.1:{metrics_server.server_port}/metrics",
                 ],
                 capture_output=True,
                 text=True,
@@ -144,6 +192,9 @@ def main() -> None:
                 timeout=20,
             )
         finally:
+            metrics_server.shutdown()
+            metrics_server.server_close()
+            metrics_thread.join(timeout=2)
             runtime.stop()
             server.DB_PATH = original_db_path
         if result.returncode:
@@ -166,6 +217,11 @@ def main() -> None:
         assert not reused_reports[0]["tcp_connection_setup_included"]
         assert reused_reports[0]["success"] == 32 and not reused_reports[0]["errors"]
         assert reused_reports[0]["rcode_counts"] == {"NOERROR": 32}
+        server_metrics = reused_reports[0]["server_metrics"]
+        assert server_metrics["histograms"]["dns_query"] == {"count": 34, "p95_bucket_seconds": 0.005}
+        assert server_metrics["histograms"]["worker_dispatch"]["count"] == 4
+        assert server_metrics["counter_deltas"]["cache_hits"] == 33
+        assert server_metrics["gauges_after"]["query_log_queue_depth"] == 0
         assert edns_result.returncode == 0, edns_result.stderr or edns_result.stdout
         edns_reports = [json.loads(line) for line in edns_result.stdout.splitlines()]
         assert len(edns_reports) == 2 and {report["protocol"] for report in edns_reports} == {"UDP", "TCP"}
