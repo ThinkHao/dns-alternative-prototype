@@ -1292,7 +1292,8 @@ class DnsRuntime:
                 key = self._upstream_server_key(group, server)
                 failure = self._upstream_server_failures.get(key)
                 if failure and failure[0] > 0 and failure[1] <= now:
-                    return (-1, 0.0)
+                    # Recovery probes must not delay a recently successful endpoint.
+                    return (3, 0.0)
                 stats = self._upstream_server_stats.get(key)
                 if not stats:
                     return (0, 0.0)

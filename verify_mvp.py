@@ -268,7 +268,7 @@ def _verify_upstream_server_cooldown(runtime: DnsRuntime) -> None:
         failures, _retry_at = runtime._upstream_server_failures[second_key]
         runtime._upstream_server_failures[second_key] = (failures, time.monotonic() - 1)
         runtime._server_offsets[group["name"]] = 0
-    assert runtime._ordered_servers(group) == [second, first]
+    assert runtime._ordered_servers(group) == [first, second]
     with runtime._lock:
         assert first_key not in runtime._upstream_server_failures
         assert runtime._upstream_server_failures[second_key] == (1, 0.0)
@@ -344,7 +344,29 @@ def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
         failures, _retry_at = runtime._upstream_server_failures[keys[1]]
         runtime._upstream_server_failures[keys[1]] = (failures, time.monotonic() - 1)
         runtime._server_offsets[group["name"]] = 1
-    assert runtime._ordered_servers(group) == [slow, fast, unobserved]
+    assert runtime._ordered_servers(group) == [fast, unobserved, slow]
+
+    query = dns.message.make_query("recovered-upstream-fallback.example.test", "A")
+    fallback_response = dns.message.make_response(query)
+    servfail_response = dns.message.make_response(query)
+    servfail_response.set_rcode(dns.rcode.SERVFAIL)
+    calls: list[str] = []
+    original_query_upstream = runtime._query_upstream
+
+    def mock_recovery_fallback(_query: dns.message.Message, _group: dict, server: dict, **_kwargs) -> dns.message.Message:
+        calls.append(server["address"])
+        if server is fast:
+            return servfail_response
+        if server is unobserved:
+            raise dns.exception.Timeout()
+        return fallback_response
+
+    runtime._query_upstream = mock_recovery_fallback
+    try:
+        assert runtime._query_upstream_group(query, group) is fallback_response
+        assert calls == [fast["address"], unobserved["address"], slow["address"]]
+    finally:
+        runtime._query_upstream = original_query_upstream
 
     with runtime._lock:
         runtime._server_offsets.pop(group["name"], None)
@@ -2802,7 +2824,7 @@ def main() -> None:
             "query_log_batch_deadline_race_uses_nonnegative_timeout": True,
             "upstream_server_failures_use_cooldown_and_recover": True,
             "failed_udp_upstream_recovery_probe_has_short_timeout": True,
-            "upstream_fastest_first_and_fallback_after_capacity_error": True,
+            "upstream_fastest_first_keeps_recovery_probes_as_fallback": True,
             "upstream_servfail_tries_alternate_servers": True,
             "upstream_observability_tracks_real_forwarding_and_is_bounded": True,
             "pending_apply_and_rollback": True,
