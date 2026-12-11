@@ -1706,6 +1706,12 @@ def main() -> None:
     base = f"http://127.0.0.1:{server.PORT}"
 
     try:
+        for document_path in ("/", "/index.html"):
+            with urllib.request.urlopen(base + document_path, timeout=5) as console_response:
+                assert console_response.status == 200
+                assert console_response.headers.get("Cache-Control") == "no-cache"
+        with urllib.request.urlopen(base + "/api/session", timeout=5) as session_response:
+            assert session_response.headers.get("Cache-Control") == "no-store"
         server.RUNTIME = None
         status, unhealthy = _api(base, "/api/health")
         assert status == 503 and not unhealthy["ok"]
