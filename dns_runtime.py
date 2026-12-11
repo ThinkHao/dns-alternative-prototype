@@ -63,6 +63,8 @@ DOH_UPSTREAM_CLIENT_IDLE_SECONDS = 30.0
 UPSTREAM_FAILURE_COOLDOWN_BASE_SECONDS = 15.0
 UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS = 120.0
 UPSTREAM_FAILURE_PROBE_TIMEOUT_SECONDS = 0.5
+UPSTREAM_ADAPTIVE_TIMEOUT_MIN_SECONDS = 0.5
+UPSTREAM_ADAPTIVE_TIMEOUT_MULTIPLIER = 4.0
 UPSTREAM_LATENCY_EWMA_WEIGHT = 0.5
 UPSTREAM_LATENCY_STALE_SECONDS = 60.0
 UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS = 10.0
@@ -2036,10 +2038,30 @@ class DnsRuntime:
             started = time.monotonic()
             try:
                 with self._lock:
-                    previous_failure = self._upstream_server_failures.get(self._upstream_server_key(group, server))
+                    server_key = self._upstream_server_key(group, server)
+                    previous_failure = self._upstream_server_failures.get(server_key)
+                    server_stats = self._upstream_server_stats.get(server_key, {})
+                    recent_latency_ms = server_stats.get("recent_latency_ms")
                 probe_timeout = min(self.timeout, UPSTREAM_FAILURE_PROBE_TIMEOUT_SECONDS)
+                query_timeout = None
                 if group.get("transport", "udp") == "udp" and previous_failure and probe_timeout < self.timeout:
-                    response = self._query_upstream(query, group, server, timeout=probe_timeout)
+                    query_timeout = probe_timeout
+                elif (
+                    group.get("transport", "udp") == "udp"
+                    and len(group["servers"]) > 1
+                    and recent_latency_ms is not None
+                ):
+                    adaptive_timeout = min(
+                        self.timeout,
+                        max(
+                            UPSTREAM_ADAPTIVE_TIMEOUT_MIN_SECONDS,
+                            float(recent_latency_ms) / 1000 * UPSTREAM_ADAPTIVE_TIMEOUT_MULTIPLIER,
+                        ),
+                    )
+                    if adaptive_timeout < self.timeout:
+                        query_timeout = adaptive_timeout
+                if query_timeout is not None:
+                    response = self._query_upstream(query, group, server, timeout=query_timeout)
                 else:
                     response = self._query_upstream(query, group, server)
             except UPSTREAM_QUERY_ERRORS as exc:

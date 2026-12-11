@@ -302,6 +302,80 @@ def _verify_upstream_server_cooldown(runtime: DnsRuntime) -> None:
         runtime._server_offsets.pop(group["name"], None)
 
 
+def _verify_adaptive_timeout_for_known_fast_upstream(runtime: DnsRuntime) -> None:
+    first = {"address": "198.51.100.20", "port": 53}
+    second = {"address": "198.51.100.21", "port": 53}
+    group = {"name": "adaptive-timeout-verify", "transport": "udp", "servers": [first, second]}
+    first_key = runtime._upstream_server_key(group, first)
+    second_key = runtime._upstream_server_key(group, second)
+    slow = {"address": "198.51.100.22", "port": 53}
+    slow_group = {"name": "adaptive-timeout-slow-verify", "transport": "udp", "servers": [slow, second]}
+    slow_key = runtime._upstream_server_key(slow_group, slow)
+    slow_second_key = runtime._upstream_server_key(slow_group, second)
+    with runtime._lock:
+        runtime._upstream_server_stats.pop(first_key, None)
+        runtime._upstream_server_stats.pop(second_key, None)
+        runtime._upstream_server_failures.pop(first_key, None)
+        runtime._upstream_server_failures.pop(second_key, None)
+        runtime._upstream_server_stats.pop(slow_key, None)
+        runtime._upstream_server_failures.pop(slow_key, None)
+        runtime._server_offsets[group["name"]] = 0
+    runtime._record_upstream_result(group, first, success=True, latency_ms=25, rcode=dns.rcode.NOERROR)
+    runtime._record_upstream_result(group, second, success=True, latency_ms=75, rcode=dns.rcode.NOERROR)
+
+    calls: list[tuple[str, float | None]] = []
+    calls_lock = threading.Lock()
+    first_selected = threading.Barrier(8)
+    adaptive_timeout = min(runtime.timeout, dns_runtime.UPSTREAM_ADAPTIVE_TIMEOUT_MIN_SECONDS)
+    original_query_upstream = runtime._query_upstream
+
+    def mock_query(query: dns.message.Message, _group: dict, server: dict, **kwargs) -> dns.message.Message:
+        timeout = kwargs.get("timeout")
+        with calls_lock:
+            calls.append((server["address"], timeout))
+        if server == first:
+            first_selected.wait(timeout=5)
+            time.sleep(timeout or runtime.timeout)
+            raise dns.exception.Timeout
+        return dns.message.make_response(query)
+
+    runtime._query_upstream = mock_query
+    try:
+        def run_query(index: int) -> dns.message.Message | None:
+            query = dns.message.make_query(f"adaptive-timeout-{index}.example.test", "A")
+            return runtime._query_upstream_group(query, group)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            responses = list(pool.map(run_query, range(8)))
+        assert all(response is not None and response.rcode() == dns.rcode.NOERROR for response in responses)
+        first_attempts = [call for call in calls if call[0] == first["address"]]
+        fallback_attempts = [call for call in calls if call[0] == second["address"]]
+        assert first_attempts == [(first["address"], adaptive_timeout)] * 8
+        assert fallback_attempts == [(second["address"], adaptive_timeout)] * 8
+
+        first_attempt_count = len(first_attempts)
+        recovered = runtime._query_upstream_group(
+            dns.message.make_query("after-cooldown.example.test", "A"), group
+        )
+        assert recovered is not None and recovered.rcode() == dns.rcode.NOERROR
+        assert len([call for call in calls if call[0] == first["address"]]) == first_attempt_count
+
+        runtime._record_upstream_result(slow_group, slow, success=True, latency_ms=600, rcode=dns.rcode.NOERROR)
+        runtime._record_upstream_result(slow_group, second, success=True, latency_ms=700, rcode=dns.rcode.NOERROR)
+        calls.clear()
+        response = runtime._query_upstream_group(dns.message.make_query("slow-upstream.example.test", "A"), slow_group)
+        assert response is not None and response.rcode() == dns.rcode.NOERROR
+        assert calls == [(slow["address"], None)]
+    finally:
+        runtime._query_upstream = original_query_upstream
+        with runtime._lock:
+            for key in (first_key, second_key, slow_key, slow_second_key):
+                runtime._upstream_server_stats.pop(key, None)
+                runtime._upstream_server_failures.pop(key, None)
+            runtime._server_offsets.pop(group["name"], None)
+            runtime._server_offsets.pop(slow_group["name"], None)
+
+
 def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
     fast = {"address": "198.51.100.12", "port": 53}
     slow = {"address": "198.51.100.13", "port": 53}
@@ -396,7 +470,7 @@ def _verify_upstream_servfail_fallback(runtime: DnsRuntime) -> None:
     responses = {first["address"]: first_servfail, second["address"]: second_success}
     runtime._ordered_servers = lambda current_group: list(current_group["servers"])
 
-    def mock_query_upstream(_query: dns.message.Message, _group: dict, server: dict) -> dns.message.Message:
+    def mock_query_upstream(_query: dns.message.Message, _group: dict, server: dict, **_kwargs) -> dns.message.Message:
         calls.append(server["address"])
         return responses[server["address"]]
 
@@ -440,7 +514,7 @@ def _verify_upstream_fastest_first_and_fallback(runtime: DnsRuntime) -> None:
     calls_by_query: dict[str, list[str]] = {}
     original_query_upstream = runtime._query_upstream
 
-    def mock_query_upstream(query: dns.message.Message, _group: dict, endpoint: dict) -> dns.message.Message:
+    def mock_query_upstream(query: dns.message.Message, _group: dict, endpoint: dict, **_kwargs) -> dns.message.Message:
         nonlocal active_fast, overloaded_fast
         qname = query.question[0].name.to_text()
         with counters_lock:
@@ -1592,6 +1666,7 @@ def main() -> None:
     runtime = DnsRuntime(server.DB_PATH, port=0, timeout=1)
     _verify_upstream_source_parameters(runtime)
     _verify_upstream_server_cooldown(runtime)
+    _verify_adaptive_timeout_for_known_fast_upstream(runtime)
     _verify_upstream_latency_order(runtime)
     _verify_upstream_fastest_first_and_fallback(runtime)
     _verify_upstream_servfail_fallback(runtime)
@@ -3031,6 +3106,7 @@ def main() -> None:
             "live_dashboard_and_paginated_logs_do_not_wait_for_log_writer": True,
             "query_log_batch_deadline_race_uses_nonnegative_timeout": True,
             "upstream_server_failures_use_cooldown_and_recover": True,
+            "known_fast_udp_upstream_uses_bounded_first_failure_timeout": True,
             "failed_udp_upstream_recovery_probe_has_short_timeout": True,
             "upstream_fastest_first_keeps_recovery_probes_as_fallback": True,
             "upstream_servfail_tries_alternate_servers": True,
