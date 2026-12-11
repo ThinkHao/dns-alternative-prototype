@@ -62,10 +62,13 @@ def _run_reused_tcp(args: argparse.Namespace, query_name, query_type: int) -> tu
 
         def run_worker(worker_index: int) -> list[tuple[float, str | None, str | None]]:
             sock = sockets[worker_index]
-            return [
-                _request(args.server, args.port, query_name(index), query_type, "tcp", args.timeout, sock, edns=args.edns)
-                for index in range(worker_index, args.queries, worker_count)
-            ]
+            try:
+                return [
+                    _request(args.server, args.port, query_name(index), query_type, "tcp", args.timeout, sock, edns=args.edns)
+                    for index in range(worker_index, args.queries, worker_count)
+                ]
+            finally:
+                sock.close()
 
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
             worker_samples = list(pool.map(run_worker, range(worker_count)))
