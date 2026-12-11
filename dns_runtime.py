@@ -465,6 +465,8 @@ class DnsRuntime:
         self._log_thread: threading.Thread | None = None
         self._query_log_write_errors = 0
         self._response_cache: OrderedDict[tuple, tuple[bytes, tuple[int, ...], float, float]] = OrderedDict()
+        self._authoritative_cache_lock = threading.Lock()
+        self._authoritative_response_cache: dict[tuple, tuple[bytes, tuple[int, ...], float, float]] = {}
         self._inflight_queries_lock = threading.Lock()
         self._inflight_queries: dict[tuple, _InFlightDNSQuery] = {}
         self._cache_hits = 0
@@ -719,6 +721,8 @@ class DnsRuntime:
                 runtime._query_config_snapshot = (0.0, None)
             with runtime._blocklist_cache_lock:
                 runtime._blocklist_cache_snapshot = (0.0, [])
+            with runtime._authoritative_cache_lock:
+                runtime._authoritative_response_cache = {}
 
     def _query_config(self) -> dict:
         now = time.monotonic()
@@ -1930,6 +1934,66 @@ class DnsRuntime:
             for rrset in message.additional
         )
 
+    @staticmethod
+    def _simple_authoritative_rrsets(zone: dict, qname: str, qtype: str) -> tuple[dns.rrset.RRset, ...]:
+        if qtype not in {"A", "AAAA"}:
+            return ()
+        owner = qname.rstrip(".").lower() + "."
+        labels = owner.rstrip(".").split(".")
+        records_by_owner = zone["records_by_owner"]
+        for index in range(len(labels)):
+            ancestor = ".".join(labels[index:])
+            if ancestor in zone["delegations_by_owner"]:
+                return ()
+            if index and any(record["type"] == "DNAME" for record in records_by_owner.get(ancestor + ".", [])):
+                return ()
+        selected = DnsRuntime._select_zone_rrsets(zone["rrsets_by_owner"].get(owner), qtype)
+        if len(selected) != 1 or len(selected[0]) != 1:
+            return ()
+        return selected
+
+    @staticmethod
+    def _authoritative_cache_key(zone: dict, fields: tuple) -> tuple:
+        _query_id, flags, name_labels, _qname, rdtype, rdclass, edns, payload, ednsflags = fields
+        return (zone["id"], zone["serial"], flags, name_labels, rdtype, rdclass, edns, payload, ednsflags)
+
+    def _authoritative_cache_get(self, key: tuple, query_id: int) -> bytes | None:
+        now = time.monotonic()
+        cached = self._authoritative_response_cache.get(key)
+        if cached is None:
+            return None
+        wire, ttl_offsets, stored_at, expires_at = cached
+        if expires_at <= now:
+            return None
+        response_wire = bytearray(wire)
+        struct.pack_into("!H", response_wire, 0, query_id)
+        elapsed = int(now - stored_at)
+        for ttl_offset in ttl_offsets:
+            ttl = struct.unpack_from("!I", response_wire, ttl_offset)[0]
+            struct.pack_into("!I", response_wire, ttl_offset, max(0, ttl - elapsed))
+        return bytes(response_wire)
+
+    def _authoritative_cache_store(self, key: tuple, wire: bytes, ttl: int) -> None:
+        if ttl <= 0 or len(wire) > DNS_CACHE_MAX_RESPONSE_BYTES:
+            return
+        try:
+            ttl_offsets = self._wire_ttl_offsets(wire)
+        except ValueError:
+            return
+        if not ttl_offsets:
+            return
+        stored_at = time.monotonic()
+        with self._authoritative_cache_lock:
+            updated = {
+                cache_key: cached
+                for cache_key, cached in self._authoritative_response_cache.items()
+                if cached[3] > stored_at and cache_key != key
+            }
+            updated[key] = (wire, ttl_offsets, stored_at, stored_at + ttl)
+            while len(updated) > DNS_CACHE_MAX_ENTRIES:
+                del updated[next(iter(updated))]
+            self._authoritative_response_cache = updated
+
     def _cache_get(
         self,
         key: tuple,
@@ -2069,7 +2133,13 @@ class DnsRuntime:
             matching_policies = self._matching_policies(client_ip, qname, qtype, config=config)
             if matching_policies:
                 return None, matching_policies
-        if config["zones_by_name"] and self._matching_zone(qname, config) is not None:
+        zone = self._matching_zone(qname, config)
+        if zone is not None:
+            key = self._authoritative_cache_key(zone, fields)
+            cached_wire = self._authoritative_cache_get(key, query_id)
+            if cached_wire is not None:
+                self._log(client_ip, qname, qtype, "权威响应", zone["name"], "NOERROR", (time.monotonic() - started) * 1000)
+                return cached_wire, matching_policies
             return None, matching_policies
         if not self._recursion_allowed(client_ip):
             return None, matching_policies
@@ -2240,6 +2310,14 @@ class DnsRuntime:
             if policy is None:
                 authoritative = self._authoritative_answer(query, qname, qtype, client_ip, started)
                 if authoritative is not None:
+                    if fields is not None and not matching_policies:
+                        zone = self._matching_zone(qname)
+                        if zone is not None:
+                            rrsets = self._simple_authoritative_rrsets(zone, qname, qtype)
+                            if rrsets:
+                                key = self._authoritative_cache_key(zone, fields)
+                                ttl = min(rrset.ttl for rrset in rrsets)
+                                self._authoritative_cache_store(key, authoritative, ttl)
                     return authoritative
             if policy and policy["action_type"] in {"block_nxdomain", "block_refused"}:
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))

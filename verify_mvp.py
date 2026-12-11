@@ -26,6 +26,7 @@ import http.cookiejar
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 APP_DIR = Path(__file__).resolve().parent
@@ -1867,6 +1868,7 @@ def main() -> None:
         assert status == 201
         zone = next(item for item in added_record["state"]["zones"] if item["id"] == zone_id)
         assert zone["serial"] == initial_serial + 1
+        assert not runtime._authoritative_response_cache
         www_a_record = next(record for record in zone["records"] if record["owner_label"] == "www" and record["type"] == "A")
         status, edited_record = _api(base, f"/api/zones/{zone_id}/records/{www_a_record['id']}", {"owner": "www", "type": "A", "value": "192.0.2.81", "ttl": 180}, method="PUT")
         assert status == 200
@@ -1934,6 +1936,14 @@ def main() -> None:
         public_zone_answer = dns.message.from_wire(public_zone_wire)
         assert public_zone_answer.rcode() == dns.rcode.NOERROR and public_zone_answer.flags & dns.flags.AA
         assert public_zone_answer.answer[0][0].address == "192.0.2.81"
+        cached_zone_query = dns.message.make_query("www.hosted.example.test", "A")
+        cached_zone_query.id = (public_zone_answer.id + 1) % 65536
+        with patch.object(runtime, "_authoritative_answer", side_effect=AssertionError("authoritative response cache missed")):
+            cached_zone_wire = runtime.answer(cached_zone_query.to_wire(), "203.0.113.25")
+        cached_zone_answer = dns.message.from_wire(cached_zone_wire)
+        assert cached_zone_answer.id == cached_zone_query.id and cached_zone_answer.flags & dns.flags.AA
+        assert cached_zone_answer.answer[0][0].address == "192.0.2.81"
+        assert runtime._authoritative_response_cache
         assert authority_a_v6.answer[0][0].address == "192.0.2.81" and authority_a_v6.flags & dns.flags.AA
         assert authority_aaaa.answer[0][0].address == "2001:db8::80" and authority_aaaa.flags & dns.flags.AA
         assert authority_cname.answer[0][0].rdtype == dns.rdatatype.CNAME and authority_cname.flags & dns.flags.AA
