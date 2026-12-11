@@ -1,6 +1,6 @@
 # 域衡 DNS 替代品
 
-当前正式版本：**v1.0.60**。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
+当前正式版本：**v1.0.62**。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
 
 ## 功能范围
 
@@ -305,18 +305,16 @@ docker compose up --build -d
 Windows PowerShell：
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\run.ps1
 ```
 
 macOS / Linux：
 
 ```sh
-python3 -m venv .venv
-./.venv/bin/python -m pip install -r requirements.txt
 sh ./run.sh
 ```
+
+首次运行会创建 `.venv` 并安装依赖；之后直接复用该环境，只有 `requirements.txt` 变化时才重新安装。
 
 控制台为 `http://127.0.0.1:8765`，DNS 默认监听 `127.0.0.1:15300` 的 UDP/TCP。原生运行的 SQLite 默认保存在仓库父目录下的 `work/dns-alternative-prototype.sqlite3`。可用 `DNS_ALT_API_PORT`、`DNS_ALT_DNS_HOST`、`DNS_ALT_DNS_PORT`、`DNS_ALT_DB_PATH`、`DNS_ALT_RECURSION_ALLOW_CIDRS`、`DNS_ALT_QUERY_LOG_LIMIT` 和 `DNS_ALT_STREAM_WORKERS` 配置。流式 DNS 查询线程默认 128 个，取值范围 1 至 512，TCP 与 DoT 共用此值；修改后需重启服务，建议结合目标机 CPU 和实测延迟调优。日志上限默认 2000；设为 `0` 表示不自动清理。`DNS_ALT_DNS_PROXY_PROTOCOL=true` 可启用 dnsdist 后端 PROXY v2 接收；启用时 DNS 运行时只允许绑定 `127.0.0.1` 或 `::1`。客户端查询必须携带有效 PROXY v2 PROXY 头；来自回环来源的 PROXY v2 LOCAL 头仅用于健康检查，源 IP 记为回环地址。原生运行可配置端口 53，但操作系统必须允许当前进程绑定低端口；默认仍使用高位端口。
 
@@ -435,7 +433,7 @@ python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol both --queries 1
 
 脚本逐协议输出 JSON，包括成功数、RCODE、QPS、P50/P95/P99 和最大延迟。`--metrics-url` 可在同一结果中附加 DNS 查询、handler、worker 调度、上游等待直方图增量、缓存计数及队列水位；采集请求直接访问该 URL，不使用系统代理设置。HTTPS 使用系统证书信任校验，不提供跳过校验选项。服务端指标窗口包含预热请求，也可能包含同时发生的其他客户端流量；P95 是 Prometheus 直方图桶上界，不是精确分位数，worker 调度计数在复用 TCP 时也不等于 DNS 查询数。`--edns` 会附加一个无选项的 EDNS0 OPT 记录和 1232 字节 payload，用于测量常见 EDNS 客户端路径。TCP 的 `--tcp-connection new` 会将每次建连时间计入查询延迟；`reuse` 会由每个 worker 并行建立并复用一条连接，准备阶段的建连与预热不计入查询耗时，避免串行预建连接造成空闲等待。UDP 的 `--udp-socket new` 每次查询创建 socket，`reuse` 则由每个 worker 复用一个 UDP socket。对照 `new` 与 `reuse` 可估计客户端连接或 socket 创建的影响，服务端仍按真实链路处理请求。上游耗时按传输类型聚合，不带域名、客户端或上游地址标签。`--unique-names` 为每个请求生成不同的随机子域名，减少缓存命中，用于近似观察上游未命中路径。示例中的 `example.com` 应替换为你控制的测试域名；请求会进入真实 DNS 链路并写入查询日志，确认测试范围后再限制请求量，只在测试实例运行。
 
-当前正式版为 [v1.0.61](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.61)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.61` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像；GitHub Release 同时附带两种架构的压缩离线镜像及 SHA256 校验文件，工作流会在上传前回载镜像并核对架构。`compose.offline.yml` 可让已导入的镜像在无网络时直接启动。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 候选离线镜像包及 SHA256 文件，供预发布验证。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
+当前正式版为 [v1.0.62](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.62)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.62` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像；GitHub Release 同时附带两种架构的压缩离线镜像及 SHA256 校验文件，工作流会在上传前回载镜像并核对架构。`compose.offline.yml` 可让已导入的镜像在无网络时直接启动。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 候选离线镜像包及 SHA256 文件，供预发布验证。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
 ## 产品参考
 
