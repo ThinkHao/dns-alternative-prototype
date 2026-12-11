@@ -1397,10 +1397,15 @@ class DnsRuntime:
             groups = list(self._query_config()["groups"].values())
         with self._lock:
             stats_by_server = {key: dict(value) for key, value in self._upstream_server_stats.items()}
+            failures_by_server = dict(self._upstream_server_failures)
+        now = time.monotonic()
         result = []
         for group in groups:
             for server in group["servers"]:
-                stats = stats_by_server.get(self._upstream_server_key(group, server), {})
+                key = self._upstream_server_key(group, server)
+                stats = stats_by_server.get(key, {})
+                failure = failures_by_server.get(key)
+                cooldown_remaining = max(0.0, failure[1] - now) if failure else 0.0
                 result.append({
                     "group_name": group["name"],
                     "transport": group.get("transport", "udp"),
@@ -1414,6 +1419,8 @@ class DnsRuntime:
                     "last_error": stats.get("last_error", ""),
                     "last_latency_ms": stats.get("last_latency_ms"),
                     "average_latency_ms": stats.get("average_latency_ms"),
+                    "consecutive_failures": failure[0] if failure else 0,
+                    "cooldown_remaining_seconds": round(cooldown_remaining, 2),
                 })
         return result
 

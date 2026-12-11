@@ -490,6 +490,11 @@ def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
     assert stats["transport_errors"] == 1 and stats["servfails"] == 1
     assert stats["last_rcode"] == "" and stats["last_error"] == "Timeout"
     assert stats["last_latency_ms"] == 50 and stats["average_latency_ms"] == 30
+    assert stats["consecutive_failures"] == 1 and stats["cooldown_remaining_seconds"] > 0
+    with runtime._lock:
+        runtime._upstream_server_failures[key] = (1, time.monotonic() - 1)
+    expired_stats = runtime.upstream_stats([group])[0]
+    assert expired_stats["consecutive_failures"] == 1 and expired_stats["cooldown_remaining_seconds"] == 0
     with runtime._lock:
         runtime._upstream_server_stats.pop(key, None)
         runtime._upstream_server_failures.pop(key, None)
@@ -1269,6 +1274,7 @@ def main() -> None:
     assert 'id="uSourceAddress"' in console_html and "source_address:String(form.get('source_address')" in console_html
     assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
+    assert "冷却中" in console_html and "下次查询将探测" in console_html
     assert "if (!document.hidden) loadServerState();" in console_html and "visibilitychange" in console_html
     assert "loadLiveState" in console_html and "/api/live-state" in console_html
     assert "recursor-01" not in console_html and "nodeTable" not in console_html
