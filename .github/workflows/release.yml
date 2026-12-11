@@ -95,17 +95,14 @@ jobs:
           for arch in amd64 arm64; do
             archive="dist/dns-alternative-${RELEASE_TAG}-linux-${arch}.tar.gz"
             docker pull --platform "linux/${arch}" "$image"
-            pulled_arch="$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
-            printf 'Pulled image architecture: %s (expected linux/%s)\n' "$pulled_arch" "$arch"
-            test "$pulled_arch" = "linux/${arch}"
-
-            docker image save "$image" | gzip -n > "$archive"
+            docker image save --platform "linux/${arch}" "$image" | gzip -n > "$archive"
             gzip -t "$archive"
+            archive_image_id="$(python verify_container_archive.py "$archive" "linux/${arch}")"
             docker image rm "$image"
             docker image load --input "$archive"
-            loaded_arch="$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
-            printf 'Reloaded image architecture: %s (expected linux/%s)\n' "$loaded_arch" "$arch"
-            test "$loaded_arch" = "linux/${arch}"
+            loaded_image_id="$(docker image inspect "$image" --format '{{.Id}}')"
+            printf 'Reloaded image ID: %s (archive %s)\n' "$loaded_image_id" "$archive_image_id"
+            test "$loaded_image_id" = "$archive_image_id"
 
             (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
             docker image rm "$image"
