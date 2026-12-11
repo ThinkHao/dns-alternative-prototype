@@ -778,6 +778,26 @@ def _verify_dns_stream_query_slot_fast_path() -> None:
         stream_server.server_close()
 
 
+def _verify_dns_stream_frame_timeout() -> None:
+    stream_server = object.__new__(dns_runtime._AsyncDNSStreamServer)
+    stream_server.connection_idle_timeout = 0.01
+
+    async def read_exact_data() -> bytes | None:
+        reader = asyncio.StreamReader()
+        query = dns.message.make_query("stream-frame.example.test", "A").to_wire()
+        reader.feed_data(query)
+        return await stream_server._read_exactly(reader, len(query))
+
+    async def read_incomplete_data() -> bytes | None:
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"\x00")
+        return await stream_server._read_exactly(reader, 2)
+
+    query = asyncio.run(read_exact_data())
+    assert query is not None and dns.message.from_wire(query).question[0].name.to_text() == "stream-frame.example.test."
+    assert asyncio.run(read_incomplete_data()) is None
+
+
 def _proxy_v2_header(source_ip: str, destination_ip: str, protocol: int) -> bytes:
     source = ipaddress.ip_address(source_ip)
     destination = ipaddress.ip_address(destination_ip)
@@ -1449,6 +1469,7 @@ def main() -> None:
     _verify_tcp_shutdown_closes_idle_connections()
     _verify_dns_stream_worker_count_configuration()
     _verify_dns_stream_query_slot_fast_path()
+    _verify_dns_stream_frame_timeout()
     _verify_idle_tcp_and_dot_connections_do_not_block_queries()
     _verify_tcp_listener_backlog()
     _verify_proxy_protocol_v2()
@@ -2950,6 +2971,7 @@ def main() -> None:
             "bounded_tcp_server_helper_worker_pool_and_backpressure": True,
             "bounded_tcp_server_helper_stops_idle_sessions_cleanly": True,
             "dns_tcp_dot_worker_count_override_and_validation": True,
+            "dns_tcp_dot_frame_read_timeout_and_persistent_query": True,
             "tcp_and_dot_idle_connections_do_not_reserve_query_workers": True,
             "dns_worker_backpressure_metrics": True,
             "management_api_optional_password_auth": True,

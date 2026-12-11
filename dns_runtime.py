@@ -396,7 +396,8 @@ class _AsyncDNSStreamServer:
 
     async def _read_exactly(self, reader: asyncio.StreamReader, length: int) -> bytes | None:
         try:
-            return await asyncio.wait_for(reader.readexactly(length), timeout=self.connection_idle_timeout)
+            async with asyncio.timeout(self.connection_idle_timeout):
+                return await reader.readexactly(length)
         except (asyncio.TimeoutError, asyncio.IncompleteReadError):
             return None
 
