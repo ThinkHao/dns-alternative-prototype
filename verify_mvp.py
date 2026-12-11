@@ -1270,6 +1270,12 @@ def main() -> None:
     assert not transfer_keyring_lookups
     runtime._transfer_tsig_keyring = original_transfer_keyring
     runtime.start()
+    startup_config = runtime._query_config_snapshot
+    assert startup_config[1] is not None
+    runtime._query_config_snapshot = (0.0, startup_config[1])
+    with patch.object(runtime, "_connect", side_effect=AssertionError("cached DNS configuration was unexpectedly reloaded")):
+        assert runtime._query_config() is startup_config[1]
+    runtime._query_config_snapshot = startup_config
     with runtime._connect() as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
@@ -1971,6 +1977,28 @@ def main() -> None:
             assert len(first_ttls) == len(values) and len(cached_ttls) == len(first_ttls)
             assert all(cached_ttl < first_ttl for first_ttl, cached_ttl in zip(first_ttls, cached_ttls))
         assert runtime._authoritative_response_cache
+        saved_authoritative_cache = runtime._authoritative_response_cache
+        bounded_authoritative_cache: dict[tuple, tuple[bytes, tuple[int, ...], float, float]] = {}
+        with runtime._authoritative_cache_lock:
+            runtime._authoritative_response_cache = bounded_authoritative_cache
+        try:
+            for cache_index in range(dns_runtime.DNS_CACHE_MAX_ENTRIES):
+                runtime._authoritative_cache_store(("bounded-cache", cache_index), cached_zone_wire, 60)
+            runtime._authoritative_cache_store(("bounded-cache", 0), cached_zone_wire, 60)
+            runtime._authoritative_cache_store(("bounded-cache", dns_runtime.DNS_CACHE_MAX_ENTRIES), cached_zone_wire, 60)
+            assert len(bounded_authoritative_cache) == dns_runtime.DNS_CACHE_MAX_ENTRIES
+            assert ("bounded-cache", 0) in bounded_authoritative_cache
+            assert ("bounded-cache", 1) not in bounded_authoritative_cache
+            assert ("bounded-cache", dns_runtime.DNS_CACHE_MAX_ENTRIES) in bounded_authoritative_cache
+            expired_key = ("bounded-cache", "expired")
+            now = time.monotonic()
+            ttl_offsets = runtime._wire_ttl_offsets(cached_zone_wire)
+            bounded_authoritative_cache[expired_key] = (cached_zone_wire, ttl_offsets, now - 2, now - 1)
+            assert runtime._authoritative_cache_get(expired_key, 1234) is None
+            assert expired_key not in bounded_authoritative_cache
+        finally:
+            with runtime._authoritative_cache_lock:
+                runtime._authoritative_response_cache = saved_authoritative_cache
         assert authority_a_v6.answer[0][0].address == "192.0.2.81" and authority_a_v6.flags & dns.flags.AA
         assert authority_aaaa.answer[0][0].address == "2001:db8::80" and authority_aaaa.flags & dns.flags.AA
         assert authority_cname.answer[0][0].rdtype == dns.rdatatype.CNAME and authority_cname.flags & dns.flags.AA
@@ -2574,6 +2602,8 @@ def main() -> None:
             "ipv6_upstream_forward": True,
             "authoritative_zone_a_aaaa_soa": True,
             "authoritative_multi_rdata_response_cache": True,
+            "authoritative_cache_bounded_fifo_eviction": True,
+            "query_config_warmed_and_retained_until_invalidated": True,
             "authoritative_zone_soa_settings_edit_and_timers": True,
             "authoritative_zone_record_edit_and_serial": True,
             "authoritative_dname_redirection_and_yxdomain": True,

@@ -499,6 +499,7 @@ class DnsRuntime:
             _RUNTIME_REGISTRY.setdefault(self._query_config_registry_key, weakref.WeakSet()).add(self)
 
     def start(self) -> None:
+        self._query_config()
         with self._log_lock:
             self._log_accepting = True
             self._log_thread = threading.Thread(target=self._log_loop, name="dns-runtime-log-writer", daemon=True)
@@ -725,14 +726,12 @@ class DnsRuntime:
                 runtime._authoritative_response_cache = {}
 
     def _query_config(self) -> dict:
-        now = time.monotonic()
-        loaded_at, cached = self._query_config_snapshot
-        if cached is not None and now - loaded_at < 1.0:
+        _loaded_at, cached = self._query_config_snapshot
+        if cached is not None:
             return cached
         with self._query_config_lock:
-            loaded_at, cached = self._query_config_snapshot
-            now = time.monotonic()
-            if cached is not None and now - loaded_at < 1.0:
+            _loaded_at, cached = self._query_config_snapshot
+            if cached is not None:
                 return cached
             with self._connect() as db:
                 policies = [dict(row) for row in db.execute("SELECT * FROM policies WHERE status=?", (ACTIVE_STATUS,))]
@@ -1959,11 +1958,15 @@ class DnsRuntime:
 
     def _authoritative_cache_get(self, key: tuple, query_id: int) -> bytes | None:
         now = time.monotonic()
-        cached = self._authoritative_response_cache.get(key)
+        cache = self._authoritative_response_cache
+        cached = cache.get(key)
         if cached is None:
             return None
         wire, ttl_offsets, stored_at, expires_at = cached
         if expires_at <= now:
+            with self._authoritative_cache_lock:
+                if cache is self._authoritative_response_cache and cache.get(key) is cached:
+                    cache.pop(key, None)
             return None
         response_wire = bytearray(wire)
         struct.pack_into("!H", response_wire, 0, query_id)
@@ -1984,15 +1987,11 @@ class DnsRuntime:
             return
         stored_at = time.monotonic()
         with self._authoritative_cache_lock:
-            updated = {
-                cache_key: cached
-                for cache_key, cached in self._authoritative_response_cache.items()
-                if cached[3] > stored_at and cache_key != key
-            }
-            updated[key] = (wire, ttl_offsets, stored_at, stored_at + ttl)
-            while len(updated) > DNS_CACHE_MAX_ENTRIES:
-                del updated[next(iter(updated))]
-            self._authoritative_response_cache = updated
+            cache = self._authoritative_response_cache
+            cache.pop(key, None)
+            cache[key] = (wire, ttl_offsets, stored_at, stored_at + ttl)
+            while len(cache) > DNS_CACHE_MAX_ENTRIES:
+                cache.pop(next(iter(cache)))
 
     def _cache_get(
         self,
