@@ -1,6 +1,6 @@
 # 域衡 DNS 替代品
 
-当前正式版本：**v1.0.76**。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
+当前正式版本：**v1.0.77**。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
 
 ## 功能范围
 
@@ -11,7 +11,7 @@
 - 管理单机权威区域和 A、AAAA、CAA、CNAME、DNAME、HTTPS、MX、NS、PTR、SRV、SVCB、TXT 记录；DNAME 为子域查询返回标准 DNAME 与合成 CNAME；支持 DNS 通配符合成和空非终端 NODATA；子域 NS 委派返回非权威 referral，并附带区内名称服务器的 A/AAAA glue；控制台支持编辑区域记录和 SOA 的 MNAME、RNAME、默认/负缓存 TTL、refresh、retry、expire；支持 BIND 区域文件导入/导出、TCP AXFR 和基于最近 16 个 serial 快照的 IXFR 增量；区域传送默认拒绝，可按区域同时校验来源 CIDR 与 TSIG HMAC-SHA256。请求 serial 超出保留历史时回退为完整 AXFR。自动生成 SOA、权威应答、NXDOMAIN/NODATA 负缓存 SOA，并在记录或 SOA 设置变更时递增 SOA serial。
 - 固定 A 应答，或转发到可配置的 IPv4/IPv6 DNS 上游组；支持默认回退组与多上游故障重试。上游组在没有有效延迟样本时优先探测未观测端点；获得样本后优先选择当前响应更快的健康节点，SERVFAIL 或传输故障节点用于回退。冷却结束的端点排在近期成功的健康节点之后参与恢复探测，60 秒未更新的端点重新参与选路。
 - 上游组页面展示每个端点最近 5 分钟的延迟趋势，按 10 秒桶汇总样本数、平均值及最小/最大延迟；图表仅包含真实转发数据，且每个端点的内存历史固定上限为 30 个桶。
-- 固定 A/AAAA 与多地址轮询目标在配置快照刷新时预解析，精确域名固定答复复用 RRset，简单查询复用已计算的策略匹配结果，降低高频应答中的重复解析和 CIDR 匹配成本。
+- 固定 A/AAAA 与多地址轮询目标在配置快照刷新时预解析，精确域名固定答复复用 RRset，简单查询复用已计算的策略匹配结果，降低高频应答中的重复解析和 CIDR 匹配成本。DNS/TCP 与 DoT 对可安全复用的简单 A/AAAA 缓存命中可直接应答，跳过工作线程调度。
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。DoT/DoH 组可选择信任加密上游的 DNSSEC AD 验证标记：本机发送 AD 请求信号，并且只在客户端请求 AD/DO、未设置 CD 时回传上游 AD；明文上游的 AD 始终清除。该选项信任上游验证，不代表本机执行完整 DNSSEC 验签，遵循 [RFC 3655](https://www.rfc-editor.org/rfc/rfc3655.html) 和 [RFC 6840](https://www.rfc-editor.org/rfc/rfc6840.html) 的 AD 位信任与请求语义。
 - DoT 上游转发会在 DNS 工作线程内复用经证书与主机名校验的 TLS 连接；每个线程最多缓存 4 条，空闲 30 秒后关闭，连接异常时自动重连并重试当前查询。
 - DoH 上游转发会在 DNS 工作线程内复用经证书校验的 HTTP/TLS client；每个线程最多缓存 4 个，空闲 30 秒后关闭，并保留源 IP 绑定和 bootstrap IP 设置。
@@ -439,7 +439,7 @@ python benchmark_dns.py --server 172.20.19.113 --port 53 --protocol udp --querie
 
 脚本逐协议输出 JSON，包括成功数、RCODE、QPS、P50/P95/P99 和最大延迟。`--metrics-url` 可在同一结果中附加 DNS 查询、handler、worker 调度、上游等待直方图增量、上游结果计数、缓存计数及队列水位；采集请求直接访问该 URL，不使用系统代理设置。HTTPS 默认使用系统证书信任校验；遇到自签证书时，`--metrics-ca` 可仅为本次采集追加指定 CA，系统信任库不变，主机名仍须与证书匹配。仅在临时测试且接受中间人风险时，`--metrics-insecure` 可只对指标请求跳过证书和主机名校验，不能与 `--metrics-ca` 同时使用。服务端指标窗口包含预热请求，也可能包含同时发生的其他客户端流量；均值由 Prometheus 直方图 sum/count 增量计算；P95 是桶上界，不是精确分位数，worker 调度计数在复用 TCP 时也不等于 DNS 查询数。`--edns` 会附加一个无选项的 EDNS0 OPT 记录和 1232 字节 payload，用于测量常见 EDNS 客户端路径。TCP 的 `--tcp-connection new` 会将每次建连时间计入查询延迟；`reuse` 会由每个 worker 并行建立并复用一条连接，准备阶段的建连与预热不计入查询耗时，避免串行预建连接造成空闲等待。UDP 的 `--udp-socket new` 每次查询创建 socket，`reuse` 则由每个 worker 复用一个 UDP socket。对照 `new` 与 `reuse` 可估计客户端连接或 socket 创建的影响，服务端仍按真实链路处理请求。上游耗时按传输类型聚合，不带域名、客户端或上游地址标签。`--unique-names` 为每个请求生成不同的随机子域名，减少缓存命中，用于近似观察上游未命中路径。示例中的 `example.com` 应替换为你控制的测试域名；请求会进入真实 DNS 链路并写入查询日志，确认测试范围后再限制请求量，只在测试实例运行。
 
-当前正式版为 [v1.0.76](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.76)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.76` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像；GitHub Release 同时附带两种架构的压缩离线镜像及 SHA256 校验文件，工作流会在上传前回载镜像并核对架构。`compose.offline.yml` 可让已导入的镜像在无网络时直接启动。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 候选离线镜像包及 SHA256 文件，供预发布验证。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
+当前正式版为 [v1.0.77](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.77)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.77` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像；GitHub Release 同时附带两种架构的压缩离线镜像及 SHA256 校验文件，工作流会在上传前回载镜像并核对架构。`compose.offline.yml` 可让已导入的镜像在无网络时直接启动。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 候选离线镜像包及 SHA256 文件，供预发布验证。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
 ## 产品参考
 

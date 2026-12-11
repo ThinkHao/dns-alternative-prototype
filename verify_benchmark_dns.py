@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import dns.message
@@ -154,26 +155,71 @@ def main() -> None:
                 text=True,
                 timeout=20,
             )
-            reused_result = subprocess.run(
-                [
-                    sys.executable,
-                    str(Path(__file__).with_name("benchmark_dns.py")),
-                    "--server", "127.0.0.1",
-                    "--port", str(runtime.port),
-                    "--protocol", "tcp",
-                    "--tcp-connection", "reuse",
-                    "--queries", "32",
-                    "--concurrency", "4",
-                    "--warmup", "2",
-                    "--name", "bench.example.test",
-                    "--unique-names",
-                    "--type", "A",
-                    "--metrics-url", f"http://127.0.0.1:{metrics_server.server_port}/metrics",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=20,
+            original_query_config = runtime._query_config_snapshot
+            original_blocklist_cache = runtime._blocklist_cache_snapshot
+            runtime._active_blocklists()
+            cached_group = {
+                "name": "benchmark-default",
+                "transport": "udp",
+                "tls_server_name": "",
+                "source_address": "",
+                "trust_dnssec_ad": False,
+                "_cache_server_key": (),
+            }
+            cache_config = {
+                "exact_policies": {},
+                "suffix_policies": {},
+                "zones_by_name": {},
+                "default_group": cached_group,
+            }
+            runtime._query_config_snapshot = (time.monotonic(), cache_config)
+            runtime._blocklist_cache_snapshot = (True, [])
+            cached_query = dns.message.make_query("bench.example.test", "A")
+            cached_fields = runtime._simple_query_fields(cached_query.to_wire())
+            assert cached_fields is not None
+            cached_key = runtime._cache_key_from_fields(
+                cached_group,
+                0,
+                cached_fields[1],
+                cached_fields[2],
+                cached_fields[4],
+                cached_fields[5],
+                cached_fields[6],
+                cached_fields[7],
+                cached_fields[8],
             )
+            cached_answer = dns.message.make_response(cached_query)
+            cached_answer.answer.append(dns.rrset.from_text("bench.example.test.", 30, "IN", "A", "192.0.2.10"))
+            runtime._cache_store(cached_key, cached_answer)
+            tcp_dispatches_before_cache_run = runtime.worker_dispatch_wait_stats()["tcp"]["count"]
+            with runtime._lock:
+                cache_hits_before_cache_run = runtime._cache_hits
+            try:
+                reused_result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(__file__).with_name("benchmark_dns.py")),
+                        "--server", "127.0.0.1",
+                        "--port", str(runtime.port),
+                        "--protocol", "tcp",
+                        "--tcp-connection", "reuse",
+                        "--queries", "32",
+                        "--concurrency", "4",
+                        "--warmup", "2",
+                        "--name", "bench.example.test",
+                        "--type", "A",
+                        "--metrics-url", f"http://127.0.0.1:{metrics_server.server_port}/metrics",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                tcp_dispatches_after_cache_run = runtime.worker_dispatch_wait_stats()["tcp"]["count"]
+                with runtime._lock:
+                    cache_hits_after_cache_run = runtime._cache_hits
+            finally:
+                runtime._query_config_snapshot = original_query_config
+                runtime._blocklist_cache_snapshot = original_blocklist_cache
             untrusted_tls_result = subprocess.run(
                 [
                     sys.executable,
@@ -319,6 +365,9 @@ def main() -> None:
         assert udp_report["udp_socket_mode"] == "new"
         assert udp_report["udp_socket_setup_included"]
         assert reused_result.returncode == 0, reused_result.stderr or reused_result.stdout
+        assert tcp_dispatches_before_cache_run > 0
+        assert tcp_dispatches_after_cache_run == tcp_dispatches_before_cache_run
+        assert cache_hits_after_cache_run - cache_hits_before_cache_run == 34
         reused_reports = [json.loads(line) for line in reused_result.stdout.splitlines()]
         assert len(reused_reports) == 1 and reused_reports[0]["protocol"] == "TCP"
         assert reused_reports[0]["tcp_connection_mode"] == "reuse"
@@ -374,9 +423,9 @@ def main() -> None:
         assert all(report["unique_names"] for report in reports)
         assert all(report["success"] == 32 and not report["errors"] for report in reports)
         assert all(report["rcode_counts"] == {"NOERROR": 32} for report in reports)
-        assert len(observed_names) == 317
+        assert len(observed_names) == 283
         assert len(set(observed_names)) == len(observed_names)
-        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "parallel_tcp_connection_reuse": True, "insecure_metrics_tls": True}, ensure_ascii=False))
+        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "parallel_tcp_connection_reuse": True, "cached_tcp_queries_bypass_worker_dispatch": True, "insecure_metrics_tls": True}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

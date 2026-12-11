@@ -509,10 +509,21 @@ class _AsyncDNSStreamServer:
                 with self._stats_lock:
                     self._in_flight_requests += 1
                 try:
-                    future = asyncio.get_running_loop().run_in_executor(
-                        self._executor, self._process_dns_query, wire, client_ip, queued_at
-                    )
-                    responses, handler_started = await future
+                    with self._stats_lock:
+                        self._active_requests += 1
+                    try:
+                        cached = self.runtime.answer_cache_hit(wire, client_ip, self.transport)
+                    finally:
+                        with self._stats_lock:
+                            self._active_requests -= 1
+                    if cached is None:
+                        future = asyncio.get_running_loop().run_in_executor(
+                            self._executor, self._process_dns_query, wire, client_ip, queued_at
+                        )
+                        responses, handler_started = await future
+                    else:
+                        response, handler_started = cached
+                        responses = [response]
                     for response in responses:
                         writer.write(struct.pack("!H", len(response)) + response)
                         await writer.drain()
@@ -1182,7 +1193,15 @@ class DnsRuntime:
         previous_weekday = ((weekday - 2) % 7) + 1
         return current < end and previous_weekday in weekdays
 
-    def _matching_policies(self, client_ip: str, qname: str, qtype: str, now: datetime | None = None, config: dict | None = None) -> list[dict]:
+    def _matching_policies(
+        self,
+        client_ip: str,
+        qname: str,
+        qtype: str,
+        now: datetime | None = None,
+        config: dict | None = None,
+        active_blocklists: list[dict] | None = None,
+    ) -> list[dict]:
         qname = qname.rstrip(".")
         if not qname.isascii():
             qname = qname.encode("idna").decode("ascii")
@@ -1197,7 +1216,7 @@ class DnsRuntime:
             labels = qname.split(".")
             for index in range(1, len(labels)):
                 matching_policies.extend(suffix_policies.get(".".join(labels[index:]), ()))
-        active_blocklists = self._active_blocklists()
+        active_blocklists = active_blocklists if active_blocklists is not None else self._active_blocklists()
         if not matching_policies and not active_blocklists:
             return []
         try:
@@ -2524,7 +2543,14 @@ class DnsRuntime:
         return response
 
     def _answer_simple_cache_hit(
-        self, wire: bytes, client_ip: str, started: float, fields: tuple | None = None,
+        self,
+        wire: bytes,
+        client_ip: str,
+        started: float,
+        fields: tuple | None = None,
+        *,
+        config: dict | None = None,
+        active_blocklists: list[dict] | None = None,
     ) -> tuple[bytes | None, list[dict] | None]:
         if fields is None:
             fields = self._simple_query_fields(wire)
@@ -2532,10 +2558,14 @@ class DnsRuntime:
             return None, None
         query_id, flags, name_labels, qname, rdtype, _rdclass, edns, payload, ednsflags = fields
         qtype = "A" if rdtype == dns.rdatatype.A else "AAAA"
-        config = self._query_config()
+        config = config if config is not None else self._query_config()
         matching_policies = []
-        if config["exact_policies"] or config["suffix_policies"] or self._active_blocklists():
-            matching_policies = self._matching_policies(client_ip, qname, qtype, config=config)
+        if config["exact_policies"] or config["suffix_policies"] or (
+            active_blocklists if active_blocklists is not None else self._active_blocklists()
+        ):
+            matching_policies = self._matching_policies(
+                client_ip, qname, qtype, config=config, active_blocklists=active_blocklists,
+            )
             if matching_policies:
                 return None, matching_policies
         zone = self._matching_zone(qname, config)
@@ -2668,6 +2698,29 @@ class DnsRuntime:
             return self._answer(wire, client_ip)
         finally:
             self._record_query_duration(transport, time.monotonic() - started)
+
+    def answer_cache_hit(self, wire: bytes, client_ip: str, transport: str) -> tuple[bytes, float] | None:
+        started = time.monotonic()
+        config = self._query_config_snapshot[1]
+        blocklists_loaded, active_blocklists = self._blocklist_cache_snapshot
+        if config is None or not blocklists_loaded:
+            return None
+        with self._log_lock:
+            if (
+                not self._log_accepting
+                or self._log_queue.qsize() >= self._log_queue.maxsize - self.stream_worker_count * 3
+            ):
+                return None
+        fields = self._simple_query_fields(wire)
+        if fields is None:
+            return None
+        cached, _matching_policies = self._answer_simple_cache_hit(
+            wire, client_ip, started, fields, config=config, active_blocklists=active_blocklists,
+        )
+        if cached is None:
+            return None
+        self._record_query_duration(transport, time.monotonic() - started)
+        return cached, started
 
     def _answer(self, wire: bytes, client_ip: str) -> bytes | None:
         started = time.monotonic()
