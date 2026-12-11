@@ -63,6 +63,8 @@ UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS = 120.0
 UPSTREAM_FAILURE_PROBE_TIMEOUT_SECONDS = 0.5
 UPSTREAM_LATENCY_EWMA_WEIGHT = 0.5
 UPSTREAM_LATENCY_STALE_SECONDS = 60.0
+UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS = 10.0
+UPSTREAM_LATENCY_HISTORY_BUCKETS = 30
 UPSTREAM_SERVER_STATS_MAX_ENTRIES = 2048
 DNS_QUERY_DURATION_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 DNS_QUERY_DURATION_TRANSPORTS = ("udp", "tcp", "dot", "doh")
@@ -1356,6 +1358,7 @@ class DnsRuntime:
                         "average_latency_ms": None,
                         "recent_latency_ms": None,
                         "last_latency_at": None,
+                        "latency_history": [],
                     }
                     self._upstream_server_stats[key] = stats
                 else:
@@ -1382,6 +1385,18 @@ class DnsRuntime:
                             2,
                         )
                     stats["last_latency_at"] = now
+                    history = stats["latency_history"]
+                    bucket_start = int(now / UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS) * UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS
+                    if history and history[-1][0] == bucket_start:
+                        bucket = history[-1]
+                        bucket[1] += 1
+                        bucket[2] += latency_ms
+                        bucket[3] = min(bucket[3], latency_ms)
+                        bucket[4] = max(bucket[4], latency_ms)
+                    else:
+                        history.append([bucket_start, 1, latency_ms, latency_ms, latency_ms])
+                        if len(history) > UPSTREAM_LATENCY_HISTORY_BUCKETS:
+                            del history[0]
                 if len(self._upstream_server_stats) > UPSTREAM_SERVER_STATS_MAX_ENTRIES:
                     self._upstream_server_stats.popitem(last=False)
             if success:
@@ -1399,7 +1414,10 @@ class DnsRuntime:
         if groups is None:
             groups = list(self._query_config()["groups"].values())
         with self._lock:
-            stats_by_server = {key: dict(value) for key, value in self._upstream_server_stats.items()}
+            stats_by_server = {
+                key: {**value, "latency_history": [list(bucket) for bucket in value.get("latency_history", [])]}
+                for key, value in self._upstream_server_stats.items()
+            }
             failures_by_server = dict(self._upstream_server_failures)
         now = time.monotonic()
         result = []
@@ -1409,6 +1427,17 @@ class DnsRuntime:
                 stats = stats_by_server.get(key, {})
                 failure = failures_by_server.get(key)
                 cooldown_remaining = max(0.0, failure[1] - now) if failure else 0.0
+                latency_history = [
+                    {
+                        "age_seconds": round(max(0.0, now - bucket[0]), 1),
+                        "samples": int(bucket[1]),
+                        "average_latency_ms": round(bucket[2] / bucket[1], 2),
+                        "min_latency_ms": round(bucket[3], 2),
+                        "max_latency_ms": round(bucket[4], 2),
+                    }
+                    for bucket in stats.get("latency_history", [])
+                    if now - bucket[0] <= UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS * UPSTREAM_LATENCY_HISTORY_BUCKETS
+                ]
                 result.append({
                     "group_name": group["name"],
                     "transport": group.get("transport", "udp"),
@@ -1422,6 +1451,7 @@ class DnsRuntime:
                     "last_error": stats.get("last_error", ""),
                     "last_latency_ms": stats.get("last_latency_ms"),
                     "average_latency_ms": stats.get("average_latency_ms"),
+                    "latency_history": latency_history,
                     "consecutive_failures": failure[0] if failure else 0,
                     "cooldown_remaining_seconds": round(cooldown_remaining, 2),
                 })

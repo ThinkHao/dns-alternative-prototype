@@ -97,6 +97,7 @@
     .status.warn::before { background: #db992a; }
     .status.off::before { background: #c8ced7; }
     .upstream-observation { min-width: 190px; line-height: 1.5; }
+    .upstream-trend { display: block; width: 156px; height: 34px; margin-top: 4px; overflow: visible; }
     .bottom-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(275px, .8fr); gap: 18px; }
     .policy-list { padding: 2px 17px 8px; }
     .policy-row { display: grid; grid-template-columns: minmax(130px, 1.1fr) minmax(110px, .9fr) minmax(80px, .6fr) auto; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid #f0f2f5; }
@@ -240,7 +241,7 @@
 
       <section class="page hidden" data-view="upstreams">
         <div class="page-head"><div><h1>上游组</h1><p class="lead">配置 DNS 转发目标，并选择未命中策略时的默认组</p></div><div class="head-right"><button class="btn btn-primary" onclick="openUpstreamModal()">＋ 新建上游组</button></div></div>
-        <div class="section"><div class="section-head"><h2>DNS 上游清单 <span class="section-meta" id="upstreamTotal"></span></h2><span class="section-meta">实际转发统计自进程启动以来累计；缓存命中不计入</span></div><div class="section-body table-wrap content-table"><table><thead><tr><th>组名</th><th>服务器地址与传输</th><th>真实转发状态</th><th>默认回退</th><th></th></tr></thead><tbody id="upstreamTable"></tbody></table></div></div>
+        <div class="section"><div class="section-head"><h2>DNS 上游清单 <span class="section-meta" id="upstreamTotal"></span></h2><span class="section-meta">累计统计不含缓存命中；延迟趋势展示最近 5 分钟</span></div><div class="section-body table-wrap content-table"><table><thead><tr><th>组名</th><th>服务器地址与传输</th><th>真实转发状态</th><th>默认回退</th><th></th></tr></thead><tbody id="upstreamTable"></tbody></table></div></div>
         <div class="demo-strip"><strong>当前运行时</strong><span id="dnsEndpointNote">只监听本机回环地址；没有预置公共上游，避免未经配置的外发查询。</span></div>
       </section>
 
@@ -520,7 +521,39 @@
       const consecutiveFailures = Number(stats.consecutive_failures || 0);
       const cooldownRemaining = Number(stats.cooldown_remaining_seconds || 0);
       const recoveryStatus = consecutiveFailures ? cooldownRemaining > 0 ? `冷却中 · ${cooldownRemaining.toFixed(1)} 秒后恢复探测资格` : '冷却结束 · 健康上游不可用时回退' : '';
-      return `<div class="upstream-observation"><span class="status ${warning || recoveryStatus ? 'warn' : ''}">${esc(label)}</span><span class="sub">最近 ${formatLatency(stats.last_latency_ms)} · 平均 ${formatLatency(stats.average_latency_ms)}</span><span class="sub">尝试 ${Number(stats.attempts).toLocaleString('zh-CN')} · 传输错误 ${Number(stats.transport_errors).toLocaleString('zh-CN')} · SERVFAIL ${Number(stats.servfails).toLocaleString('zh-CN')}</span>${recoveryStatus ? `<span class="sub">${esc(recoveryStatus)}</span>` : ''}</div>`;
+      return `<div class="upstream-observation"><span class="status ${warning || recoveryStatus ? 'warn' : ''}">${esc(label)}</span><span class="sub">最近 ${formatLatency(stats.last_latency_ms)} · 平均 ${formatLatency(stats.average_latency_ms)}</span><span class="sub">尝试 ${Number(stats.attempts).toLocaleString('zh-CN')} · 传输错误 ${Number(stats.transport_errors).toLocaleString('zh-CN')} · SERVFAIL ${Number(stats.servfails).toLocaleString('zh-CN')}</span>${renderUpstreamTrend(stats)}${recoveryStatus ? `<span class="sub">${esc(recoveryStatus)}</span>` : ''}</div>`;
+    }
+    function renderUpstreamTrend(stats) {
+      const buckets = (Array.isArray(stats.latency_history) ? stats.latency_history : []).filter(bucket =>
+        Number.isFinite(Number(bucket.age_seconds)) && Number.isFinite(Number(bucket.average_latency_ms)) &&
+        Number.isFinite(Number(bucket.min_latency_ms)) && Number.isFinite(Number(bucket.max_latency_ms)) && Number(bucket.samples) > 0
+      ).map(bucket => ({
+        age: Math.max(0, Math.min(300, Number(bucket.age_seconds))),
+        average: Number(bucket.average_latency_ms),
+        min: Number(bucket.min_latency_ms),
+        max: Number(bucket.max_latency_ms),
+        samples: Number(bucket.samples),
+      })).sort((a, b) => b.age - a.age);
+      if (!buckets.length) return '<span class="sub">最近 5 分钟暂无延迟样本</span>';
+      const scaleMax = Math.max(10, ...buckets.map(bucket => bucket.max));
+      const x = age => (120 - age * 0.4).toFixed(1);
+      const y = latency => (31 - Math.min(1, latency / scaleMax) * 26).toFixed(1);
+      const samples = buckets.reduce((total, bucket) => total + bucket.samples, 0);
+      const segments = [];
+      let segment = [];
+      for (const bucket of buckets) {
+        const point = `${x(bucket.age)},${y(bucket.average)}`;
+        if (segment.length && segment[segment.length - 1].age - bucket.age > 20) {
+          segments.push(segment.map(item => item.point).join(' '));
+          segment = [];
+        }
+        segment.push({age:bucket.age, point});
+      }
+      if (segment.length) segments.push(segment.map(item => item.point).join(' '));
+      const ranges = buckets.map(bucket => `<line x1="${x(bucket.age)}" y1="${y(bucket.min)}" x2="${x(bucket.age)}" y2="${y(bucket.max)}" stroke="#9aa8bb" stroke-width="2"><title>${bucket.min.toFixed(1)}–${bucket.max.toFixed(1)} ms</title></line>`).join('');
+      const points = buckets.map(bucket => `<circle cx="${x(bucket.age)}" cy="${y(bucket.average)}" r="2.2" fill="#2864c5"><title>平均 ${bucket.average.toFixed(1)} ms · ${bucket.samples} 次</title></circle>`).join('');
+      const lines = segments.filter(points => points.includes(' ')).map(points => `<polyline points="${points}" fill="none" stroke="#2864c5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></polyline>`).join('');
+      return `<span class="sub">最近 5 分钟趋势 · ${samples.toLocaleString('zh-CN')} 次</span><svg class="upstream-trend" viewBox="0 0 120 34" role="img" aria-label="最近 5 分钟上游延迟趋势，纵线为区间，蓝点为平均延迟"><line x1="0" y1="31" x2="120" y2="31" stroke="#e5eaf0" stroke-width="1"></line>${lines}${ranges}${points}</svg>`;
     }
     function renderUpstreamRow(group) {
       const addresses = group.servers.map(server => group.transport === 'doh'

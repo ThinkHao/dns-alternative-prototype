@@ -497,26 +497,49 @@ def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
     server = {"address": "198.51.100.30", "port": 53}
     group = {"name": "upstream-stats-verify", "transport": "udp", "servers": [server]}
     key = runtime._upstream_server_key(group, server)
+    original_bucket_seconds = dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS
+    original_bucket_count = dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKETS
     with runtime._lock:
         runtime._upstream_server_stats.pop(key, None)
         runtime._upstream_server_failures.pop(key, None)
+    try:
+        dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS = 360000
+        runtime._record_upstream_result(group, server, success=True, latency_ms=10, rcode=dns.rcode.NOERROR)
+        runtime._record_upstream_result(group, server, success=True, latency_ms=30, rcode=dns.rcode.SERVFAIL)
+        runtime._record_upstream_result(group, server, success=False, latency_ms=50, error="Timeout")
+        stats = runtime.upstream_stats([group])[0]
+        assert stats["attempts"] == 3 and stats["responses"] == 2
+        assert stats["transport_errors"] == 1 and stats["servfails"] == 1
+        assert stats["last_rcode"] == "" and stats["last_error"] == "Timeout"
+        assert stats["last_latency_ms"] == 50 and stats["average_latency_ms"] == 30
+        assert stats["consecutive_failures"] == 1 and stats["cooldown_remaining_seconds"] > 0
+        history = stats["latency_history"]
+        assert len(history) == 1 and history[0]["samples"] == 3
+        assert history[0]["average_latency_ms"] == 30
+        assert history[0]["min_latency_ms"] == 10 and history[0]["max_latency_ms"] == 50
+        with runtime._lock:
+            runtime._upstream_server_failures[key] = (1, time.monotonic() - 1)
+        expired_stats = runtime.upstream_stats([group])[0]
+        assert expired_stats["consecutive_failures"] == 1 and expired_stats["cooldown_remaining_seconds"] == 0
 
-    runtime._record_upstream_result(group, server, success=True, latency_ms=10, rcode=dns.rcode.NOERROR)
-    runtime._record_upstream_result(group, server, success=True, latency_ms=30, rcode=dns.rcode.SERVFAIL)
-    runtime._record_upstream_result(group, server, success=False, latency_ms=50, error="Timeout")
-    stats = runtime.upstream_stats([group])[0]
-    assert stats["attempts"] == 3 and stats["responses"] == 2
-    assert stats["transport_errors"] == 1 and stats["servfails"] == 1
-    assert stats["last_rcode"] == "" and stats["last_error"] == "Timeout"
-    assert stats["last_latency_ms"] == 50 and stats["average_latency_ms"] == 30
-    assert stats["consecutive_failures"] == 1 and stats["cooldown_remaining_seconds"] > 0
-    with runtime._lock:
-        runtime._upstream_server_failures[key] = (1, time.monotonic() - 1)
-    expired_stats = runtime.upstream_stats([group])[0]
-    assert expired_stats["consecutive_failures"] == 1 and expired_stats["cooldown_remaining_seconds"] == 0
-    with runtime._lock:
-        runtime._upstream_server_stats.pop(key, None)
-        runtime._upstream_server_failures.pop(key, None)
+        dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS = 0.001
+        dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKETS = 8
+        with runtime._lock:
+            runtime._upstream_server_stats.pop(key, None)
+            runtime._upstream_server_failures.pop(key, None)
+        for index in range(24):
+            runtime._record_upstream_result(group, server, success=True, latency_ms=index + 1, rcode=dns.rcode.NOERROR)
+            time.sleep(0.002)
+        with runtime._lock:
+            bounded_history = [list(bucket) for bucket in runtime._upstream_server_stats[key]["latency_history"]]
+        assert len(bounded_history) == dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKETS
+        assert sum(bucket[1] for bucket in bounded_history) >= len(bounded_history)
+    finally:
+        dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS = original_bucket_seconds
+        dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKETS = original_bucket_count
+        with runtime._lock:
+            runtime._upstream_server_stats.pop(key, None)
+            runtime._upstream_server_failures.pop(key, None)
 
 
 def _verify_udp_worker_pool() -> None:
@@ -1293,6 +1316,7 @@ def main() -> None:
     assert 'id="uSourceAddress"' in console_html and "source_address:String(form.get('source_address')" in console_html
     assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
+    assert "renderUpstreamTrend" in console_html and "latency_history" in console_html and "最近 5 分钟趋势" in console_html
     assert "冷却中" in console_html and "健康上游不可用时回退" in console_html and "下次查询将探测" not in console_html
     assert "if (!document.hidden) loadServerState();" in console_html and "visibilitychange" in console_html
     assert "loadLiveState" in console_html and "/api/live-state" in console_html
@@ -2827,6 +2851,7 @@ def main() -> None:
             "upstream_fastest_first_keeps_recovery_probes_as_fallback": True,
             "upstream_servfail_tries_alternate_servers": True,
             "upstream_observability_tracks_real_forwarding_and_is_bounded": True,
+            "upstream_latency_history_is_bounded_and_aggregated": True,
             "pending_apply_and_rollback": True,
             "config_backup_restore": True,
             "fresh_database_has_no_demo_policy": True,
