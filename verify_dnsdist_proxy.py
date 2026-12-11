@@ -16,6 +16,7 @@ import dns.rdatatype
 import dns.rrset
 
 from dns_runtime import DnsRuntime, PROXY_V2_SIGNATURE
+import server
 
 
 def _proxy_header(source_ip: str, destination_ip: str, destination_port: int, protocol: int) -> bytes:
@@ -73,7 +74,15 @@ def _query(port: int, protocol: int, name: str) -> tuple[str, str]:
 
 def _run(binary: str) -> None:
     clients: list[tuple[str, str]] = []
-    backend = DnsRuntime(Path(tempfile.gettempdir()) / "dnsdist-proxy-verify-unused.sqlite3", "127.0.0.1", 0, proxy_protocol=True)
+    with tempfile.NamedTemporaryFile(prefix="dnsdist-proxy-verify-", suffix=".sqlite3", delete=False) as db_file:
+        db_path = Path(db_file.name)
+    original_db_path = server.DB_PATH
+    try:
+        server.DB_PATH = db_path
+        server.init_db()
+    finally:
+        server.DB_PATH = original_db_path
+    backend = DnsRuntime(db_path, "127.0.0.1", 0, proxy_protocol=True)
 
     def answer(wire: bytes, client_ip: str, transport: str = "udp") -> bytes:
         request = dns.message.from_wire(wire)
@@ -145,6 +154,8 @@ def _run(binary: str) -> None:
                 dnsdist.kill()
                 dnsdist.wait(timeout=5)
         backend.stop()
+        for path in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            path.unlink(missing_ok=True)
     print("dnsdist PROXY v2 preserves client IP to Python DNS backend over UDP/TCP: PASS")
 
 
