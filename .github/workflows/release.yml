@@ -106,6 +106,7 @@ jobs:
             test "$loaded_arch" = "linux/${arch}"
 
             (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
+            docker image rm "$image"
           done
 
           gh release upload "$RELEASE_TAG" dist/* --clobber
