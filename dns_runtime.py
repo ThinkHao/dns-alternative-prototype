@@ -2122,9 +2122,7 @@ class DnsRuntime:
                     reachable_samples += 1
                     rcode = dns.rcode.to_text(response.rcode())
                     answer_count = sum(len(rrset) for rrset in response.answer)
-                    sample_ok = response.rcode() == dns.rcode.NXDOMAIN or (
-                        response.rcode() == dns.rcode.NOERROR and answer_count > 0
-                    )
+                    sample_ok = response.rcode() in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN)
                     successful_samples += int(sample_ok)
                     if not sample_ok:
                         errors.append(f"DNS 返回 {rcode}")

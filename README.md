@@ -343,7 +343,7 @@ sh ./run.sh
 - `POST /api/zones/{id}/records`：新增权威记录；`PUT /api/zones/{id}/records/{record_id}` 编辑记录；`POST /api/zones/{id}/records/{record_id}/delete` 删除记录。新增和编辑均校验区域内名称、记录值和类型冲突；内容变更会备份区域快照并递增 SOA serial，相同内容的重复保存不会递增 serial。
 - `POST /api/zones/{id}/enable|disable|delete`：启停或删除权威区域。
 - `POST /api/upstreams`、`POST /api/upstreams/{name}/delete`：维护上游组。
-- `POST /api/upstreams/test`：不保存配置，使用 `example.com. A` 并行验证上游组中的所有端点，返回可达状态、RCODE 和延迟。
+- `POST /api/upstreams/test`：不保存配置，为每个上游端点发送 3 个随机子域查询以避开缓存，返回有效 DNS 响应次数、RCODE 和中位/最慢延迟；NOERROR（含无 A 记录的 NODATA）和 NXDOMAIN 均视为有效响应。
 - `POST /api/preview`：结构校验、JSON 与 dnsdist 配置预览。
 - `POST /api/apply`：校验并把待发布策略应用到本机 DNS。
 - `POST /api/rollback`：恢复指定快照，提交 `{ "revision_id": 1 }`。

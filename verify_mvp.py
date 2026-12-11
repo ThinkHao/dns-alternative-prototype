@@ -1830,6 +1830,14 @@ def main() -> None:
         assert probe_result["answer_count"] == 1 and probe_result["sample_count"] == 3 and probe_result["successful_samples"] == 3
         assert probe_result["latency_ms"] >= 0 and probe_result["median_latency_ms"] == probe_result["latency_ms"]
         assert probe_result["slowest_latency_ms"] >= probe_result["median_latency_ms"] and not probe_result["error"]
+
+        with patch.object(runtime, "_query_upstream", side_effect=lambda query, _group, _server: dns.message.make_response(query)):
+            nodata_probe = runtime.test_upstream_group({"name": "nodata-probe", "transport": "udp", "servers": [{"address": "127.0.0.1", "port": mock_port}]})
+        nodata_result = nodata_probe["results"][0]
+        assert nodata_probe["ok"] and nodata_result["ok"] and nodata_result["reachable"]
+        assert nodata_result["rcode"] == "NOERROR" and nodata_result["answer_count"] == 0
+        assert nodata_result["successful_samples"] == 3 and not nodata_result["error"]
+
         probe_query_names = []
 
         def partial_probe_response(query, _group, _server):
