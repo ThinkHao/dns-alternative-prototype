@@ -1289,7 +1289,11 @@ class DnsRuntime:
                         self._upstream_server_failures[key] = (failure[0], 0.0)
 
             def latency_order(server: dict) -> tuple[int, float]:
-                stats = self._upstream_server_stats.get(self._upstream_server_key(group, server))
+                key = self._upstream_server_key(group, server)
+                failure = self._upstream_server_failures.get(key)
+                if failure and failure[0] > 0 and failure[1] <= now:
+                    return (-1, 0.0)
+                stats = self._upstream_server_stats.get(key)
                 if not stats:
                     return (0, 0.0)
                 latency = stats.get("recent_latency_ms")
@@ -1302,8 +1306,6 @@ class DnsRuntime:
 
             available.sort(key=latency_order)
             if available:
-                available_offset = offset % len(available)
-                available = available[available_offset:] + available[:available_offset]
                 return available + cooling_down
             return ordered
 

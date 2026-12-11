@@ -268,7 +268,7 @@ def _verify_upstream_server_cooldown(runtime: DnsRuntime) -> None:
         failures, _retry_at = runtime._upstream_server_failures[second_key]
         runtime._upstream_server_failures[second_key] = (failures, time.monotonic() - 1)
         runtime._server_offsets[group["name"]] = 0
-    assert runtime._ordered_servers(group) == [first, second]
+    assert runtime._ordered_servers(group) == [second, first]
     with runtime._lock:
         assert first_key not in runtime._upstream_server_failures
         assert runtime._upstream_server_failures[second_key] == (1, 0.0)
@@ -314,34 +314,27 @@ def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
 
     runtime._record_upstream_result(group, fast, success=True, latency_ms=20, rcode=dns.rcode.NOERROR)
     runtime._record_upstream_result(group, slow, success=True, latency_ms=100, rcode=dns.rcode.NOERROR)
-    with runtime._lock:
-        runtime._server_offsets[group["name"]] = 0
-    assert runtime._ordered_servers(group) == [unobserved, fast, slow]
-    with runtime._lock:
-        runtime._server_offsets[group["name"]] = 1
-    assert runtime._ordered_servers(group) == [fast, slow, unobserved]
+    for offset in range(3):
+        with runtime._lock:
+            runtime._server_offsets[group["name"]] = offset
+        assert runtime._ordered_servers(group) == [unobserved, fast, slow]
 
     runtime._record_upstream_result(group, unobserved, success=True, latency_ms=30, rcode=dns.rcode.NOERROR)
-    with runtime._lock:
-        runtime._server_offsets[group["name"]] = 0
-    assert runtime._ordered_servers(group) == [fast, unobserved, slow]
-    with runtime._lock:
-        runtime._server_offsets[group["name"]] = 1
-    assert runtime._ordered_servers(group) == [unobserved, slow, fast]
-    with runtime._lock:
-        runtime._server_offsets[group["name"]] = 2
-    assert runtime._ordered_servers(group) == [slow, fast, unobserved]
+    for offset in range(3):
+        with runtime._lock:
+            runtime._server_offsets[group["name"]] = offset
+        assert runtime._ordered_servers(group) == [fast, unobserved, slow]
 
     runtime._record_upstream_result(group, fast, success=True, latency_ms=5, rcode=dns.rcode.SERVFAIL)
-    with runtime._lock:
-        runtime._server_offsets[group["name"]] = 0
-    assert runtime._ordered_servers(group) == [unobserved, slow, fast]
+    for offset in range(3):
+        with runtime._lock:
+            runtime._server_offsets[group["name"]] = offset
+        assert runtime._ordered_servers(group) == [unobserved, slow, fast]
 
     with runtime._lock:
         for key in keys:
             runtime._upstream_server_stats[key]["last_latency_at"] = time.monotonic() - dns_runtime.UPSTREAM_LATENCY_STALE_SECONDS - 1
-        runtime._server_offsets[group["name"]] = 2
-    assert runtime._ordered_servers(group) == [unobserved, fast, slow]
+    assert runtime._ordered_servers(group) == [fast, slow, unobserved]
 
     runtime._record_upstream_result(group, fast, success=True, latency_ms=20, rcode=dns.rcode.NOERROR)
     runtime._record_upstream_result(group, slow, success=True, latency_ms=100, rcode=dns.rcode.NOERROR)
@@ -351,7 +344,7 @@ def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
         failures, _retry_at = runtime._upstream_server_failures[keys[1]]
         runtime._upstream_server_failures[keys[1]] = (failures, time.monotonic() - 1)
         runtime._server_offsets[group["name"]] = 1
-    assert runtime._ordered_servers(group) == [unobserved, slow, fast]
+    assert runtime._ordered_servers(group) == [slow, fast, unobserved]
 
     with runtime._lock:
         runtime._server_offsets.pop(group["name"], None)
@@ -405,7 +398,7 @@ def _verify_upstream_servfail_fallback(runtime: DnsRuntime) -> None:
         runtime._query_upstream = original_query_upstream
 
 
-def _verify_upstream_latency_balancing(runtime: DnsRuntime) -> None:
+def _verify_upstream_fastest_first_and_fallback(runtime: DnsRuntime) -> None:
     fast = {"address": "198.51.100.15", "port": 53}
     steady = {"address": "198.51.100.16", "port": 53}
     group = {"name": "latency-burst-verify", "transport": "udp", "servers": [fast, steady]}
@@ -452,6 +445,11 @@ def _verify_upstream_latency_balancing(runtime: DnsRuntime) -> None:
     runtime._query_upstream = mock_query_upstream
     barrier = threading.Barrier(16)
 
+    for offset in range(4):
+        with runtime._lock:
+            runtime._server_offsets[group["name"]] = offset
+        assert runtime._ordered_servers(group) == [fast, steady]
+
     def issue_query(index: int) -> dns.message.Message | None:
         query = dns.message.make_query(f"burst-{index}.example.test", "A")
         barrier.wait(timeout=3)
@@ -461,10 +459,9 @@ def _verify_upstream_latency_balancing(runtime: DnsRuntime) -> None:
         with ThreadPoolExecutor(max_workers=16) as executor:
             responses = list(executor.map(issue_query, range(16)))
         assert all(response is not None and response.rcode() == dns.rcode.NOERROR for response in responses)
-        first_attempts = [attempts[0] for attempts in calls_by_query.values()]
-        assert first_attempts.count(fast["address"]) == 8
-        assert first_attempts.count(steady["address"]) == 8
-        assert overloaded_fast == 0, "round-robin should keep a fast but capacity-limited server below its burst limit"
+        assert overloaded_fast > 0
+        assert any(steady["address"] in attempts for attempts in calls_by_query.values()), "capacity failures should fall back to the healthy endpoint"
+        assert runtime._ordered_servers(group) == [steady, fast], "a cooling endpoint should stop receiving first attempts"
     finally:
         runtime._query_upstream = original_query_upstream
         with runtime._lock:
@@ -1370,7 +1367,7 @@ def main() -> None:
     _verify_upstream_source_parameters(runtime)
     _verify_upstream_server_cooldown(runtime)
     _verify_upstream_latency_order(runtime)
-    _verify_upstream_latency_balancing(runtime)
+    _verify_upstream_fastest_first_and_fallback(runtime)
     _verify_upstream_servfail_fallback(runtime)
     _verify_upstream_runtime_stats(runtime)
     assert runtime.info()["transports"] == ["udp", "tcp"]
@@ -2805,7 +2802,7 @@ def main() -> None:
             "query_log_batch_deadline_race_uses_nonnegative_timeout": True,
             "upstream_server_failures_use_cooldown_and_recover": True,
             "failed_udp_upstream_recovery_probe_has_short_timeout": True,
-            "upstream_servers_balance_recent_latency_under_burst": True,
+            "upstream_fastest_first_and_fallback_after_capacity_error": True,
             "upstream_servfail_tries_alternate_servers": True,
             "upstream_observability_tracks_real_forwarding_and_is_bounded": True,
             "pending_apply_and_rollback": True,
