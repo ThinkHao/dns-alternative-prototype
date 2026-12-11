@@ -868,15 +868,18 @@
       error.textContent = '';
       if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后测试上游。'; return; }
       button.disabled = true;
-      resultEl.textContent = '正在对 example.com. A 发起测试查询…';
+      resultEl.textContent = '正在对每台上游连续测试 example.com. A（3 次）…';
       try {
         const response = await fetch('/api/upstreams/test', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(currentUpstreamPayload())});
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || '上游测试失败');
         resultEl.textContent = result.results.map(item => {
-          const state = item.ok ? '解析正常' : item.reachable ? `已连接，DNS 返回 ${item.rcode}` : '连接失败';
+          const state = item.ok ? '解析正常' : item.successful_samples > 0 ? '部分成功' : item.reachable ? `已连接，DNS 返回 ${item.rcode}` : '连接失败';
           const detail = item.error ? ` · ${item.error}` : '';
-          return `${item.server}：${state} · ${item.latency_ms} ms · ${item.answer_count} 条应答${detail}`;
+          const samples = `${Number(item.successful_samples || 0)}/${Number(item.sample_count || result.sample_count || 1)} 次成功`;
+          const median = item.median_latency_ms == null ? '中位 —' : `中位 ${Number(item.median_latency_ms)} ms`;
+          const slowest = item.slowest_latency_ms == null ? '最慢 —' : `最慢 ${Number(item.slowest_latency_ms)} ms`;
+          return `${item.server}：${state} · ${samples} · ${median} · ${slowest} · ${item.answer_count} 条应答${detail}`;
         }).join('\n');
       } catch (testError) {
         resultEl.textContent = '';

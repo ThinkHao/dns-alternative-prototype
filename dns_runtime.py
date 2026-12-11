@@ -70,6 +70,7 @@ UPSTREAM_LATENCY_STALE_SECONDS = 60.0
 UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS = 10.0
 UPSTREAM_LATENCY_HISTORY_BUCKETS = 30
 UPSTREAM_SERVER_STATS_MAX_ENTRIES = 2048
+UPSTREAM_CONNECTIVITY_TEST_SAMPLES = 3
 DNS_QUERY_DURATION_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 DNS_QUERY_DURATION_TRANSPORTS = ("udp", "tcp", "dot", "doh")
 DNS_UPSTREAM_QUERY_TRANSPORTS = ("udp", "tls", "doh")
@@ -2103,39 +2104,58 @@ class DnsRuntime:
 
     def test_upstream_group(self, group: dict) -> dict:
         def check(server: dict) -> dict:
-            started = time.monotonic()
             label = server["address"] if group["transport"] == "doh" else f'{server["address"]}:{server["port"]}'
-            try:
+            latencies = []
+            successful_samples = 0
+            reachable_samples = 0
+            errors = []
+            rcode = ""
+            answer_count = 0
+            for _ in range(UPSTREAM_CONNECTIVITY_TEST_SAMPLES):
                 query = dns.message.make_query("example.com.", "A")
-                response = self._query_upstream(query, group, server)
-                rcode = dns.rcode.to_text(response.rcode())
-                answer_count = sum(len(rrset) for rrset in response.answer)
-                ok = response.rcode() == dns.rcode.NXDOMAIN or (
-                    response.rcode() == dns.rcode.NOERROR and answer_count > 0
-                )
-                return {
-                    "server": label,
-                    "ok": ok,
-                    "reachable": True,
-                    "rcode": rcode,
-                    "answer_count": answer_count,
-                    "latency_ms": round((time.monotonic() - started) * 1000, 2),
-                    "error": "" if ok else f"DNS 返回 {rcode}",
-                }
-            except UPSTREAM_QUERY_ERRORS as exc:
-                return {
-                    "server": label,
-                    "ok": False,
-                    "reachable": False,
-                    "rcode": "",
-                    "answer_count": 0,
-                    "latency_ms": round((time.monotonic() - started) * 1000, 2),
-                    "error": f"{type(exc).__name__}: {str(exc)[:200]}",
-                }
+                sample_started = time.monotonic()
+                try:
+                    response = self._query_upstream(query, group, server)
+                    latencies.append((time.monotonic() - sample_started) * 1000)
+                    reachable_samples += 1
+                    rcode = dns.rcode.to_text(response.rcode())
+                    answer_count = sum(len(rrset) for rrset in response.answer)
+                    sample_ok = response.rcode() == dns.rcode.NXDOMAIN or (
+                        response.rcode() == dns.rcode.NOERROR and answer_count > 0
+                    )
+                    successful_samples += int(sample_ok)
+                    if not sample_ok:
+                        errors.append(f"DNS 返回 {rcode}")
+                except UPSTREAM_QUERY_ERRORS as exc:
+                    latencies.append((time.monotonic() - sample_started) * 1000)
+                    errors.append(f"{type(exc).__name__}: {str(exc)[:200]}")
+
+            ordered_latencies = sorted(latencies)
+            median_latency = ordered_latencies[len(ordered_latencies) // 2] if ordered_latencies else None
+            slowest_latency = ordered_latencies[-1] if ordered_latencies else None
+            return {
+                "server": label,
+                "ok": successful_samples == UPSTREAM_CONNECTIVITY_TEST_SAMPLES,
+                "reachable": reachable_samples > 0,
+                "rcode": rcode,
+                "answer_count": answer_count,
+                "sample_count": UPSTREAM_CONNECTIVITY_TEST_SAMPLES,
+                "successful_samples": successful_samples,
+                "latency_ms": round(median_latency, 2) if median_latency is not None else None,
+                "median_latency_ms": round(median_latency, 2) if median_latency is not None else None,
+                "slowest_latency_ms": round(slowest_latency, 2) if slowest_latency is not None else None,
+                "error": "; ".join(dict.fromkeys(errors))[:200],
+            }
 
         with ThreadPoolExecutor(max_workers=min(len(group["servers"]), 8)) as pool:
             results = list(pool.map(check, group["servers"]))
-        return {"query": "example.com. A", "transport": group["transport"], "ok": all(result["ok"] for result in results), "results": results}
+        return {
+            "query": "example.com. A",
+            "sample_count": UPSTREAM_CONNECTIVITY_TEST_SAMPLES,
+            "transport": group["transport"],
+            "ok": all(result["ok"] for result in results),
+            "results": results,
+        }
 
     def _ordered_policy_addresses(self, policy: dict) -> list[str]:
         addresses = policy.get("healthy_addresses") or policy["target"].split(",")
