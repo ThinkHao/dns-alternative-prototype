@@ -37,7 +37,7 @@ def available_dns_port() -> int:
     raise OSError("Unable to reserve a shared DNS UDP/TCP test port.")
 
 
-def metrics_payload(tcp_query_count: int, cache_hits: int) -> str:
+def metrics_payload(tcp_query_count: int, cache_hits: int, upstream_results: dict | None = None) -> str:
     lines = []
     histogram_specs = (
         ("dns_alternative_dns_query_duration_seconds", ("udp", "tcp", "dot"), "tcp", tcp_query_count, "0.005"),
@@ -61,6 +61,13 @@ def metrics_payload(tcp_query_count: int, cache_hits: int) -> str:
         "dns_alternative_query_log_queue_depth 0",
         'dns_alternative_dns_worker_queue_depth{transport="tcp"} 0',
     ))
+    upstream_results = upstream_results or {}
+    for transport in ("udp", "tls", "doh"):
+        counters = upstream_results.get(transport, {})
+        for counter_name in ("attempts", "responses", "transport_errors", "servfails"):
+            lines.append(
+                f'dns_alternative_upstream_{counter_name}_total{{transport="{transport}"}} {counters.get(counter_name, 0)}'
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -101,7 +108,17 @@ def main() -> None:
                 pass
 
         metrics_server = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        metrics_server.snapshots = [metrics_payload(0, 100), metrics_payload(34, 133)]
+        metrics_server.snapshots = [
+            metrics_payload(0, 100, {
+                "udp": {"attempts": 10, "responses": 8, "transport_errors": 2, "servfails": 1},
+                "tls": {"attempts": 5, "responses": 5, "transport_errors": 0, "servfails": 0},
+            }),
+            metrics_payload(34, 133, {
+                "udp": {"attempts": 14, "responses": 11, "transport_errors": 2, "servfails": 2},
+                "tls": {"attempts": 8, "responses": 8, "transport_errors": 0, "servfails": 0},
+                "doh": {"attempts": 2, "responses": 1, "transport_errors": 1, "servfails": 0},
+            }),
+        ]
         metrics_server.request_count = 0
         metrics_thread = threading.Thread(target=metrics_server.serve_forever, daemon=True)
         metrics_thread.start()
@@ -246,6 +263,11 @@ def main() -> None:
         assert server_metrics["histograms"]["dns_query"] == {"count": 34, "p95_bucket_seconds": 0.005}
         assert server_metrics["histograms"]["worker_dispatch"]["count"] == 4
         assert server_metrics["counter_deltas"]["cache_hits"] == 33
+        assert server_metrics["counter_deltas"]["upstream_results"] == {
+            "udp": {"attempts": 4, "responses": 3, "transport_errors": 0, "servfails": 1},
+            "tls": {"attempts": 3, "responses": 3, "transport_errors": 0, "servfails": 0},
+            "doh": {"attempts": 2, "responses": 1, "transport_errors": 1, "servfails": 0},
+        }
         assert server_metrics["gauges_after"]["query_log_queue_depth"] == 0
         assert edns_result.returncode == 0, edns_result.stderr or edns_result.stdout
         edns_reports = [json.loads(line) for line in edns_result.stdout.splitlines()]
