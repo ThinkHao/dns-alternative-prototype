@@ -1284,11 +1284,8 @@ class DnsRuntime:
                     cooling_down.append(server)
                 else:
                     available.append(server)
-                    if failure:
-                        self._upstream_server_failures.pop(key, None)
-                        stats = self._upstream_server_stats.get(key)
-                        if stats is not None:
-                            stats["recent_latency_ms"] = None
+                    if failure and failure[1] > 0:
+                        self._upstream_server_failures[key] = (failure[0], 0.0)
 
             def latency_order(server: dict) -> tuple[int, float]:
                 stats = self._upstream_server_stats.get(self._upstream_server_key(group, server))
@@ -1387,7 +1384,7 @@ class DnsRuntime:
                 self._upstream_server_failures.pop(key, None)
             else:
                 previous = self._upstream_server_failures.get(key)
-                failures = previous[0] + 1 if previous and previous[1] > now else 1
+                failures = previous[0] + 1 if previous else 1
                 cooldown = min(
                     UPSTREAM_FAILURE_COOLDOWN_BASE_SECONDS * (2 ** min(failures - 1, 3)),
                     UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS,

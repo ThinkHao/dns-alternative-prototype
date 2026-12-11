@@ -271,6 +271,14 @@ def _verify_upstream_server_cooldown(runtime: DnsRuntime) -> None:
     assert runtime._ordered_servers(group) == [first, second]
     with runtime._lock:
         assert first_key not in runtime._upstream_server_failures
+        assert runtime._upstream_server_failures[second_key] == (1, 0.0)
+
+    runtime._record_upstream_result(group, second, success=False, latency_ms=1500, error="Timeout")
+    with runtime._lock:
+        failures, retry_at = runtime._upstream_server_failures[second_key]
+        assert failures == 2 and retry_at >= time.monotonic() + 29
+    runtime._record_upstream_result(group, second, success=True)
+    with runtime._lock:
         assert second_key not in runtime._upstream_server_failures
 
 
@@ -324,7 +332,7 @@ def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
         failures, _retry_at = runtime._upstream_server_failures[keys[1]]
         runtime._upstream_server_failures[keys[1]] = (failures, time.monotonic() - 1)
         runtime._server_offsets[group["name"]] = 1
-    assert runtime._ordered_servers(group) == [fast, unobserved, slow]
+    assert runtime._ordered_servers(group) == [unobserved, slow, fast]
 
     with runtime._lock:
         runtime._server_offsets.pop(group["name"], None)
