@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -122,6 +123,17 @@ def main() -> None:
         metrics_server.request_count = 0
         metrics_thread = threading.Thread(target=metrics_server.serve_forever, daemon=True)
         metrics_thread.start()
+        tls_metrics_server = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
+        tls_metrics_server.snapshots = [metrics_payload(0, 0), metrics_payload(0, 4)]
+        tls_metrics_server.request_count = 0
+        tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_context.load_cert_chain(
+            Path(__file__).with_name("testdata") / "dot-test-cert.pem",
+            Path(__file__).with_name("testdata") / "dot-test-key.pem",
+        )
+        tls_metrics_server.socket = tls_context.wrap_socket(tls_metrics_server.socket, server_side=True)
+        tls_metrics_thread = threading.Thread(target=tls_metrics_server.serve_forever, daemon=True)
+        tls_metrics_thread.start()
         try:
             result = subprocess.run(
                 [
@@ -156,6 +168,43 @@ def main() -> None:
                     "--unique-names",
                     "--type", "A",
                     "--metrics-url", f"http://127.0.0.1:{metrics_server.server_port}/metrics",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            untrusted_tls_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("benchmark_dns.py")),
+                    "--server", "127.0.0.1",
+                    "--port", str(runtime.port),
+                    "--protocol", "udp",
+                    "--queries", "1",
+                    "--concurrency", "1",
+                    "--warmup", "0",
+                    "--name", "tls-metrics-bench.example.test",
+                    "--metrics-url", f"https://localhost:{tls_metrics_server.server_port}/metrics",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            trusted_tls_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("benchmark_dns.py")),
+                    "--server", "127.0.0.1",
+                    "--port", str(runtime.port),
+                    "--protocol", "udp",
+                    "--queries", "4",
+                    "--concurrency", "2",
+                    "--warmup", "0",
+                    "--name", "tls-metrics-bench.example.test",
+                    "--unique-names",
+                    "--type", "A",
+                    "--metrics-url", f"https://localhost:{tls_metrics_server.server_port}/metrics",
+                    "--metrics-ca", str(Path(__file__).with_name("testdata") / "dot-test-cert.pem"),
                 ],
                 capture_output=True,
                 text=True,
@@ -231,6 +280,9 @@ def main() -> None:
             metrics_server.shutdown()
             metrics_server.server_close()
             metrics_thread.join(timeout=2)
+            tls_metrics_server.shutdown()
+            tls_metrics_server.server_close()
+            tls_metrics_thread.join(timeout=2)
             runtime.stop()
             server.DB_PATH = original_db_path
         if result.returncode:
@@ -269,6 +321,13 @@ def main() -> None:
             "doh": {"attempts": 2, "responses": 1, "transport_errors": 1, "servfails": 0},
         }
         assert server_metrics["gauges_after"]["query_log_queue_depth"] == 0
+        assert untrusted_tls_result.returncode != 0
+        assert "CERTIFICATE_VERIFY_FAILED" in untrusted_tls_result.stderr
+        assert trusted_tls_result.returncode == 0, trusted_tls_result.stderr or trusted_tls_result.stdout
+        trusted_tls_reports = [json.loads(line) for line in trusted_tls_result.stdout.splitlines()]
+        assert len(trusted_tls_reports) == 1
+        assert trusted_tls_reports[0]["success"] == 4 and not trusted_tls_reports[0]["errors"]
+        assert trusted_tls_reports[0]["server_metrics"]["counter_deltas"]["cache_hits"] == 4
         assert edns_result.returncode == 0, edns_result.stderr or edns_result.stdout
         edns_reports = [json.loads(line) for line in edns_result.stdout.splitlines()]
         assert len(edns_reports) == 2 and {report["protocol"] for report in edns_reports} == {"UDP", "TCP"}
@@ -286,7 +345,7 @@ def main() -> None:
         assert all(report["unique_names"] for report in reports)
         assert all(report["success"] == 32 and not report["errors"] for report in reports)
         assert all(report["rcode_counts"] == {"NOERROR": 32} for report in reports)
-        assert len(observed_names) == 312
+        assert len(observed_names) == 316
         assert len(set(observed_names)) == len(observed_names)
         print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "parallel_tcp_connection_reuse": True}, ensure_ascii=False))
 

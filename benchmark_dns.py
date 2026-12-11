@@ -8,14 +8,16 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+from pathlib import Path
 import re
 import secrets
 import socket
+import ssl
 import threading
 import time
 from urllib.error import URLError
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 import dns.inet
 import dns.message
@@ -35,8 +37,20 @@ def _parse_metrics_url(value: str) -> str:
     return value
 
 
-def _read_metrics(url: str) -> dict[tuple[str, tuple[tuple[str, str], ...]], float]:
-    opener = build_opener(ProxyHandler({}))
+def _parse_metrics_ca(value: str) -> str:
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise argparse.ArgumentTypeError("metrics CA file does not exist")
+    return str(path)
+
+
+def _read_metrics(url: str, ca_file: str | None = None) -> dict[tuple[str, tuple[tuple[str, str], ...]], float]:
+    handlers = [ProxyHandler({})]
+    if ca_file:
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=ca_file)
+        handlers.append(HTTPSHandler(context=context))
+    opener = build_opener(*handlers)
     request = Request(url, headers={"Accept": "text/plain; version=0.0.4", "User-Agent": "dns-alternative-benchmark/1"})
     try:
         with opener.open(request, timeout=5) as response:
@@ -258,7 +272,7 @@ def _run_reused_udp(args: argparse.Namespace, query_name, query_type: int) -> tu
 
 
 def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
-    metrics_before = _read_metrics(args.metrics_url) if args.metrics_url else None
+    metrics_before = _read_metrics(args.metrics_url, args.metrics_ca) if args.metrics_url else None
     query_type = dns.rdatatype.from_text(args.type)
     run_id = secrets.token_hex(4)
 
@@ -318,7 +332,11 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         "max_ms": round(latencies[-1], 2),
     }
     if metrics_before is not None:
-        result["server_metrics"] = _server_metrics_delta(metrics_before, _read_metrics(args.metrics_url), protocol)
+        result["server_metrics"] = _server_metrics_delta(
+            metrics_before,
+            _read_metrics(args.metrics_url, args.metrics_ca),
+            protocol,
+        )
     return result
 
 
@@ -338,11 +356,16 @@ def main() -> int:
     parser.add_argument("--type", default="A", help="DNS record type")
     parser.add_argument("--timeout", type=float, default=3.0)
     parser.add_argument("--metrics-url", type=_parse_metrics_url, help="optionally capture server-side Prometheus metric deltas (fetched directly, without proxy settings)")
+    parser.add_argument("--metrics-ca", type=_parse_metrics_ca, help="CA certificate file to trust only for HTTPS metrics scraping")
     args = parser.parse_args()
     if args.port < 1 or args.port > 65535:
         parser.error("--port must be between 1 and 65535")
     if args.warmup < 0 or args.timeout <= 0:
         parser.error("--warmup must be non-negative and --timeout must be positive")
+    if args.metrics_ca and not args.metrics_url:
+        parser.error("--metrics-ca requires --metrics-url")
+    if args.metrics_ca and urlsplit(args.metrics_url).scheme != "https":
+        parser.error("--metrics-ca can only be used with an HTTPS metrics URL")
     protocols = ("udp", "tcp") if args.protocol == "both" else (args.protocol,)
     try:
         results = [_run_protocol(args, protocol) for protocol in protocols]
