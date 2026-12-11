@@ -44,11 +44,15 @@ def _parse_metrics_ca(value: str) -> str:
     return str(path)
 
 
-def _read_metrics(url: str, ca_file: str | None = None) -> dict[tuple[str, tuple[tuple[str, str], ...]], float]:
+def _read_metrics(url: str, ca_file: str | None = None, insecure: bool = False) -> dict[tuple[str, tuple[tuple[str, str], ...]], float]:
     handlers = [ProxyHandler({})]
-    if ca_file:
+    if ca_file or insecure:
         context = ssl.create_default_context()
-        context.load_verify_locations(cafile=ca_file)
+        if insecure:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        else:
+            context.load_verify_locations(cafile=ca_file)
         handlers.append(HTTPSHandler(context=context))
     opener = build_opener(*handlers)
     request = Request(url, headers={"Accept": "text/plain; version=0.0.4", "User-Agent": "dns-alternative-benchmark/1"})
@@ -282,7 +286,7 @@ def _run_reused_udp(args: argparse.Namespace, query_name, query_type: int) -> tu
 
 
 def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
-    metrics_before = _read_metrics(args.metrics_url, args.metrics_ca) if args.metrics_url else None
+    metrics_before = _read_metrics(args.metrics_url, args.metrics_ca, args.metrics_insecure) if args.metrics_url else None
     query_type = dns.rdatatype.from_text(args.type)
     run_id = secrets.token_hex(4)
 
@@ -344,7 +348,7 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
     if metrics_before is not None:
         result["server_metrics"] = _server_metrics_delta(
             metrics_before,
-            _read_metrics(args.metrics_url, args.metrics_ca),
+            _read_metrics(args.metrics_url, args.metrics_ca, args.metrics_insecure),
             protocol,
         )
     return result
@@ -367,6 +371,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=3.0)
     parser.add_argument("--metrics-url", type=_parse_metrics_url, help="optionally capture server-side Prometheus metric deltas (fetched directly, without proxy settings)")
     parser.add_argument("--metrics-ca", type=_parse_metrics_ca, help="CA certificate file to trust only for HTTPS metrics scraping")
+    parser.add_argument("--metrics-insecure", action="store_true", help="skip certificate and hostname verification only for HTTPS metrics scraping")
     args = parser.parse_args()
     if args.port < 1 or args.port > 65535:
         parser.error("--port must be between 1 and 65535")
@@ -376,6 +381,12 @@ def main() -> int:
         parser.error("--metrics-ca requires --metrics-url")
     if args.metrics_ca and urlsplit(args.metrics_url).scheme != "https":
         parser.error("--metrics-ca can only be used with an HTTPS metrics URL")
+    if args.metrics_insecure and not args.metrics_url:
+        parser.error("--metrics-insecure requires --metrics-url")
+    if args.metrics_insecure and urlsplit(args.metrics_url).scheme != "https":
+        parser.error("--metrics-insecure can only be used with an HTTPS metrics URL")
+    if args.metrics_ca and args.metrics_insecure:
+        parser.error("--metrics-ca and --metrics-insecure cannot be used together")
     protocols = ("udp", "tcp") if args.protocol == "both" else (args.protocol,)
     try:
         results = [_run_protocol(args, protocol) for protocol in protocols]

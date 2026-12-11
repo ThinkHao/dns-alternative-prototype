@@ -191,6 +191,25 @@ def main() -> None:
                 text=True,
                 timeout=20,
             )
+            insecure_tls_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("benchmark_dns.py")),
+                    "--server", "127.0.0.1",
+                    "--port", str(runtime.port),
+                    "--protocol", "udp",
+                    "--queries", "1",
+                    "--concurrency", "1",
+                    "--warmup", "0",
+                    "--name", "tls-metrics-bench.example.test",
+                    "--metrics-url", f"https://localhost:{tls_metrics_server.server_port}/metrics",
+                    "--metrics-insecure",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            tls_metrics_server.request_count = 0
             trusted_tls_result = subprocess.run(
                 [
                     sys.executable,
@@ -328,6 +347,11 @@ def main() -> None:
         assert server_metrics["gauges_after"]["query_log_queue_depth"] == 0
         assert untrusted_tls_result.returncode != 0
         assert "CERTIFICATE_VERIFY_FAILED" in untrusted_tls_result.stderr
+        assert insecure_tls_result.returncode == 0, insecure_tls_result.stderr or insecure_tls_result.stdout
+        insecure_tls_reports = [json.loads(line) for line in insecure_tls_result.stdout.splitlines()]
+        assert len(insecure_tls_reports) == 1
+        assert insecure_tls_reports[0]["success"] == 1 and not insecure_tls_reports[0]["errors"]
+        assert insecure_tls_reports[0]["server_metrics"]["counter_deltas"]["cache_hits"] == 4
         assert trusted_tls_result.returncode == 0, trusted_tls_result.stderr or trusted_tls_result.stdout
         trusted_tls_reports = [json.loads(line) for line in trusted_tls_result.stdout.splitlines()]
         assert len(trusted_tls_reports) == 1
@@ -350,9 +374,9 @@ def main() -> None:
         assert all(report["unique_names"] for report in reports)
         assert all(report["success"] == 32 and not report["errors"] for report in reports)
         assert all(report["rcode_counts"] == {"NOERROR": 32} for report in reports)
-        assert len(observed_names) == 316
+        assert len(observed_names) == 317
         assert len(set(observed_names)) == len(observed_names)
-        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "parallel_tcp_connection_reuse": True}, ensure_ascii=False))
+        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "parallel_tcp_connection_reuse": True, "insecure_metrics_tls": True}, ensure_ascii=False))
 
 
 if __name__ == "__main__":
