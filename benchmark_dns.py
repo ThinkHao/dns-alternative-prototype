@@ -97,22 +97,32 @@ def _counter_delta(before: dict, after: dict, name: str, **labels: str) -> int |
 def _histogram_delta(before: dict, after: dict, name: str, transport: str) -> dict:
     count = _counter_delta(before, after, f"{name}_count", transport=transport)
     if count is None:
-        return {"count": None, "p95_bucket_seconds": None}
+        return {"count": None, "p95_bucket_seconds": None, "mean_seconds": None}
+    mean_seconds = None
+    if count:
+        first_sum = _sample(before, f"{name}_sum", transport=transport)
+        last_sum = _sample(after, f"{name}_sum", transport=transport)
+        if first_sum is not None and last_sum is not None and last_sum >= first_sum:
+            mean_seconds = round((last_sum - first_sum) / count, 6)
     if count == 0:
-        return {"count": 0, "p95_bucket_seconds": None}
+        return {"count": 0, "p95_bucket_seconds": None, "mean_seconds": None}
 
     bucket_deltas = []
     for bound in ("0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "+Inf"):
         first = _sample(before, f"{name}_bucket", transport=transport, le=bound)
         last = _sample(after, f"{name}_bucket", transport=transport, le=bound)
         if first is None or last is None or last < first:
-            return {"count": count, "p95_bucket_seconds": None}
+            return {"count": count, "p95_bucket_seconds": None, "mean_seconds": mean_seconds}
         bucket_deltas.append((bound, int(last - first)))
     rank = math.ceil(count * 0.95)
     for bound, cumulative_count in bucket_deltas:
         if cumulative_count >= rank:
-            return {"count": count, "p95_bucket_seconds": float(bound) if bound != "+Inf" else None}
-    return {"count": count, "p95_bucket_seconds": None}
+            return {
+                "count": count,
+                "p95_bucket_seconds": float(bound) if bound != "+Inf" else None,
+                "mean_seconds": mean_seconds,
+            }
+    return {"count": count, "p95_bucket_seconds": None, "mean_seconds": mean_seconds}
 
 
 def _server_metrics_delta(before: dict, after: dict, protocol: str) -> dict:

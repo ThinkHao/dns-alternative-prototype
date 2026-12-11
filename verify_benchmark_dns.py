@@ -55,6 +55,7 @@ def metrics_payload(tcp_query_count: int, cache_hits: int, upstream_results: dic
                 for bound in bounds
             )
             lines.append(f'{metric}_count{{transport="{transport}"}} {active_count}')
+            lines.append(f'{metric}_sum{{transport="{transport}"}} {active_count * 0.001}')
     lines.extend((
         f"dns_alternative_cache_hits_total {cache_hits}",
         "dns_alternative_cache_misses_total 5",
@@ -312,7 +313,11 @@ def main() -> None:
         assert parallel_reused_reports[0]["warmup_failures"] == 0
         assert parallel_reused_reports[0]["rcode_counts"] == {"NOERROR": 128}
         server_metrics = reused_reports[0]["server_metrics"]
-        assert server_metrics["histograms"]["dns_query"] == {"count": 34, "p95_bucket_seconds": 0.005}
+        assert server_metrics["histograms"]["dns_query"] == {
+            "count": 34,
+            "p95_bucket_seconds": 0.005,
+            "mean_seconds": 0.001,
+        }
         assert server_metrics["histograms"]["worker_dispatch"]["count"] == 4
         assert server_metrics["counter_deltas"]["cache_hits"] == 33
         assert server_metrics["counter_deltas"]["upstream_results"] == {
