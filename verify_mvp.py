@@ -1878,6 +1878,14 @@ def main() -> None:
         assert status == 200 and next(item for item in unchanged_record["state"]["zones"] if item["id"] == zone_id)["serial"] == initial_serial + 2
         status, added_aaaa = _api(base, f"/api/zones/{zone_id}/records", {"owner": "www", "type": "AAAA", "value": "2001:db8::80", "ttl": 120})
         assert status == 201
+        multi_cache_records = (
+            ("multi-a-cache", "A", ("192.0.2.82", "192.0.2.83")),
+            ("multi-aaaa-cache", "AAAA", ("2001:db8::82", "2001:db8::83")),
+        )
+        for owner, record_type, values in multi_cache_records:
+            for value in values:
+                status, _ = _api(base, f"/api/zones/{zone_id}/records", {"owner": owner, "type": record_type, "value": value, "ttl": 90})
+                assert status == 201
         status, _ = _api(base, f"/api/zones/{zone_id}/records/{www_a_record['id']}", {"owner": "www", "type": "CNAME", "value": "alias-target", "ttl": 180}, method="PUT")
         assert status == 400
         status, added_alias = _api(base, f"/api/zones/{zone_id}/records", {"owner": "alias", "type": "CNAME", "value": "www", "ttl": 90})
@@ -1943,6 +1951,25 @@ def main() -> None:
         cached_zone_answer = dns.message.from_wire(cached_zone_wire)
         assert cached_zone_answer.id == cached_zone_query.id and cached_zone_answer.flags & dns.flags.AA
         assert cached_zone_answer.answer[0][0].address == "192.0.2.81"
+        for owner, record_type, values in multi_cache_records:
+            qname = f"{owner}.hosted.example.test"
+            first_query = dns.message.make_query(qname, record_type)
+            first_wire = runtime.answer(first_query.to_wire(), "203.0.113.25")
+            first_answer = dns.message.from_wire(first_wire)
+            assert first_answer.rcode() == dns.rcode.NOERROR and first_answer.flags & dns.flags.AA
+            assert {rdata.address for rrset in first_answer.answer for rdata in rrset} == set(values)
+            first_ttls = [struct.unpack_from("!I", first_wire, offset)[0] for offset in runtime._wire_ttl_offsets(first_wire)]
+            cached_query = dns.message.make_query(qname, record_type)
+            cached_query.id = (first_answer.id + 1) % 65536
+            time.sleep(1.05)
+            with patch.object(runtime, "_authoritative_answer", side_effect=AssertionError("multi-record authoritative cache missed")):
+                cached_wire = runtime.answer(cached_query.to_wire(), "203.0.113.25")
+            cached_answer = dns.message.from_wire(cached_wire)
+            cached_ttls = [struct.unpack_from("!I", cached_wire, offset)[0] for offset in runtime._wire_ttl_offsets(cached_wire)]
+            assert cached_answer.id == cached_query.id and cached_answer.flags & dns.flags.AA
+            assert {rdata.address for rrset in cached_answer.answer for rdata in rrset} == set(values)
+            assert len(first_ttls) == len(values) and len(cached_ttls) == len(first_ttls)
+            assert all(cached_ttl < first_ttl for first_ttl, cached_ttl in zip(first_ttls, cached_ttls))
         assert runtime._authoritative_response_cache
         assert authority_a_v6.answer[0][0].address == "192.0.2.81" and authority_a_v6.flags & dns.flags.AA
         assert authority_aaaa.answer[0][0].address == "2001:db8::80" and authority_aaaa.flags & dns.flags.AA
@@ -1956,7 +1983,7 @@ def main() -> None:
         assert authority_srv.answer[0][0].target.to_text() == "sip.hosted.example.test."
         assert all(answer.answer and answer.flags & dns.flags.AA for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb))
         assert {answer.answer[0].rdtype for answer in (authority_caa, authority_ptr, authority_srv, authority_https, authority_svcb)} == {dns.rdatatype.CAA, dns.rdatatype.PTR, dns.rdatatype.SRV, dns.rdatatype.HTTPS, dns.rdatatype.SVCB}
-        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 14
+        assert authority_soa.answer[0][0].rdtype == dns.rdatatype.SOA and authority_soa.answer[0][0].serial == initial_serial + 18
         assert authority_soa.answer[0][0].mname.to_text() == "ns1.hosted.example.test."
         assert child_referral.rcode() == dns.rcode.NOERROR and not (child_referral.flags & dns.flags.AA) and not child_referral.answer
         assert delegation_ns.rcode() == dns.rcode.NOERROR and not (delegation_ns.flags & dns.flags.AA) and not delegation_ns.answer
@@ -2546,6 +2573,7 @@ def main() -> None:
             "ipv4_mapped_v6_cidr_matching": True,
             "ipv6_upstream_forward": True,
             "authoritative_zone_a_aaaa_soa": True,
+            "authoritative_multi_rdata_response_cache": True,
             "authoritative_zone_soa_settings_edit_and_timers": True,
             "authoritative_zone_record_edit_and_serial": True,
             "authoritative_dname_redirection_and_yxdomain": True,

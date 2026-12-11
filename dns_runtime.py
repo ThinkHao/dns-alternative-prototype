@@ -1948,7 +1948,7 @@ class DnsRuntime:
             if index and any(record["type"] == "DNAME" for record in records_by_owner.get(ancestor + ".", [])):
                 return ()
         selected = DnsRuntime._select_zone_rrsets(zone["rrsets_by_owner"].get(owner), qtype)
-        if len(selected) != 1 or len(selected[0]) != 1:
+        if len(selected) != 1:
             return ()
         return selected
 
