@@ -277,9 +277,28 @@ def _verify_upstream_server_cooldown(runtime: DnsRuntime) -> None:
     with runtime._lock:
         failures, retry_at = runtime._upstream_server_failures[second_key]
         assert failures == 2 and retry_at >= time.monotonic() + 29
-    runtime._record_upstream_result(group, second, success=True)
+
+    probe_group = {"name": group["name"], "transport": "udp", "servers": [second]}
+    query = dns.message.make_query("cooldown-probe.example.test", "A")
+    original_query_upstream = runtime._query_upstream
+    probe_timeouts: list[float | None] = []
+
+    def mock_probe(query: dns.message.Message, _group: dict, _server: dict, **kwargs) -> dns.message.Message:
+        probe_timeouts.append(kwargs.get("timeout"))
+        return dns.message.make_response(query)
+
+    runtime._query_upstream = mock_probe
+    try:
+        response = runtime._query_upstream_group(query, probe_group)
+        assert response is not None and response.rcode() == dns.rcode.NOERROR
+    finally:
+        runtime._query_upstream = original_query_upstream
+    assert probe_timeouts == [min(runtime.timeout, dns_runtime.UPSTREAM_FAILURE_PROBE_TIMEOUT_SECONDS)]
     with runtime._lock:
         assert second_key not in runtime._upstream_server_failures
+        runtime._upstream_server_stats.pop(first_key, None)
+        runtime._upstream_server_stats.pop(second_key, None)
+        runtime._server_offsets.pop(group["name"], None)
 
 
 def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
@@ -2779,6 +2798,7 @@ def main() -> None:
             "live_dashboard_and_paginated_logs_do_not_wait_for_log_writer": True,
             "query_log_batch_deadline_race_uses_nonnegative_timeout": True,
             "upstream_server_failures_use_cooldown_and_recover": True,
+            "failed_udp_upstream_recovery_probe_has_short_timeout": True,
             "upstream_servers_balance_recent_latency_under_burst": True,
             "upstream_servfail_tries_alternate_servers": True,
             "upstream_observability_tracks_real_forwarding_and_is_bounded": True,

@@ -60,6 +60,7 @@ DOH_UPSTREAM_CLIENT_CACHE_SIZE = 4
 DOH_UPSTREAM_CLIENT_IDLE_SECONDS = 30.0
 UPSTREAM_FAILURE_COOLDOWN_BASE_SECONDS = 15.0
 UPSTREAM_FAILURE_COOLDOWN_MAX_SECONDS = 120.0
+UPSTREAM_FAILURE_PROBE_TIMEOUT_SECONDS = 0.5
 UPSTREAM_LATENCY_EWMA_WEIGHT = 0.5
 UPSTREAM_LATENCY_STALE_SECONDS = 60.0
 UPSTREAM_SERVER_STATS_MAX_ENTRIES = 2048
@@ -1416,7 +1417,8 @@ class DnsRuntime:
                 })
         return result
 
-    def _query_upstream(self, query: dns.message.Message, group: dict, server: dict) -> dns.message.Message:
+    def _query_upstream(self, query: dns.message.Message, group: dict, server: dict, *, timeout: float | None = None) -> dns.message.Message:
+        query_timeout = self.timeout if timeout is None else timeout
         source_address = group.get("source_address") or None
         if group.get("transport", "udp") == "doh":
             source_family = socket.AF_UNSPEC
@@ -1449,7 +1451,7 @@ class DnsRuntime:
             query,
             where=server["address"],
             port=server["port"],
-            timeout=self.timeout,
+            timeout=query_timeout,
             source=source_address,
         )
         return response
@@ -1694,7 +1696,13 @@ class DnsRuntime:
         for server in self._ordered_servers(group):
             started = time.monotonic()
             try:
-                response = self._query_upstream(query, group, server)
+                with self._lock:
+                    previous_failure = self._upstream_server_failures.get(self._upstream_server_key(group, server))
+                probe_timeout = min(self.timeout, UPSTREAM_FAILURE_PROBE_TIMEOUT_SECONDS)
+                if group.get("transport", "udp") == "udp" and previous_failure and probe_timeout < self.timeout:
+                    response = self._query_upstream(query, group, server, timeout=probe_timeout)
+                else:
+                    response = self._query_upstream(query, group, server)
             except UPSTREAM_QUERY_ERRORS as exc:
                 self._record_upstream_result(
                     group,
