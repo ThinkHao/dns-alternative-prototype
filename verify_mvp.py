@@ -1024,6 +1024,25 @@ def _verify_proxy_protocol_v2() -> None:
             client.sendall(local_header + struct.pack("!H", len(query_wire)) + query_wire)
             response_length = struct.unpack("!H", _socket_read_exactly(client, 2))[0]
             assert dns.message.from_wire(_socket_read_exactly(client, response_length)).question
+
+        fast_path_clients: list[str] = []
+
+        def answer_proxy_cache_hit(wire: bytes, client_ip: str, _transport: str, *, fields=None):
+            if client_ip != "198.51.100.43":
+                return None
+            fast_path_clients.append(client_ip)
+            return dns.message.make_response(dns.message.from_wire(wire)).to_wire(), time.monotonic()
+
+        runtime.answer_cache_hit = answer_proxy_cache_hit
+        dispatch_before_proxy_cache_hit = runtime.worker_dispatch_wait_stats()["udp"]["count"]
+        cache_query_wire = dns.message.make_query("proxy-cache-v2.example.test", "A").to_wire()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(2)
+            client.sendto(_proxy_v2_header("198.51.100.43", "127.0.0.1", 0x2) + cache_query_wire, ("127.0.0.1", runtime.port))
+            response, _address = client.recvfrom(65_535)
+        assert dns.message.from_wire(response).question
+        assert fast_path_clients == ["198.51.100.43"]
+        assert runtime.worker_dispatch_wait_stats()["udp"]["count"] == dispatch_before_proxy_cache_hit
     finally:
         runtime.stop()
     assert seen_clients == ["198.51.100.42", "198.51.100.42", "127.0.0.1", "127.0.0.1"]
@@ -2100,11 +2119,16 @@ def main() -> None:
         else:
             raise AssertionError("DoH POST should reject unsupported content types")
         cache_query = dns.message.make_query("cache.example.test", "A")
+        udp_dispatch_before_cache_miss = runtime.worker_dispatch_wait_stats()["udp"]["count"]
         cache_first = dns.query.udp(cache_query, "127.0.0.1", port=runtime.port, timeout=2)
+        udp_dispatch_after_cache_miss = runtime.worker_dispatch_wait_stats()["udp"]["count"]
+        assert udp_dispatch_after_cache_miss > udp_dispatch_before_cache_miss
         time.sleep(1.1)
         cache_second_query = dns.message.make_query("cache.example.test", "A")
         cache_second_query.id = (cache_query.id + 1) % 65536
+        udp_dispatch_before_cache_hit = runtime.worker_dispatch_wait_stats()["udp"]["count"]
         cache_second = dns.query.udp(cache_second_query, "127.0.0.1", port=runtime.port, timeout=2)
+        assert runtime.worker_dispatch_wait_stats()["udp"]["count"] == udp_dispatch_before_cache_hit
         assert cache_first.answer[0][0].address == cache_second.answer[0][0].address == "203.0.113.8"
         assert cache_second.id == cache_second_query.id
         assert cache_second.answer[0].ttl <= cache_first.answer[0].ttl - 1

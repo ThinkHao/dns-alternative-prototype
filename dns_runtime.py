@@ -201,6 +201,45 @@ class _BoundedRequestMixIn:
             if request_socket:
                 self._in_flight_sockets.add(request_socket)
         try:
+            runtime = getattr(self, "runtime", None)
+            if runtime is not None and getattr(self, "transport", "") == "udp" and not self._stopping.is_set():
+                wire, sock = request
+                client_ip = client_address[0]
+                prepared_request = None
+                cached = None
+                with self._stats_lock:
+                    self._active_requests += 1
+                try:
+                    try:
+                        if getattr(self, "proxy_protocol", False):
+                            client_ip, wire = parse_proxy_v2_header(wire, 0x2, client_ip)
+                            prepared_request = (wire, sock, client_ip)
+                        fields = runtime._simple_query_fields(wire)
+                        if fields is not None:
+                            cached = runtime.answer_cache_hit(wire, client_ip, "udp", fields=fields)
+                    except (ValueError, OSError):
+                        pass
+                    except Exception:
+                        LOGGER.exception("UDP cache fast path failed; falling back to worker pool")
+                finally:
+                    with self._stats_lock:
+                        self._active_requests -= 1
+                if prepared_request is not None:
+                    request = prepared_request
+                if cached is not None:
+                    response, handler_started = cached
+                    try:
+                        sock.sendto(response, client_address)
+                        runtime._record_handler_duration("udp", time.monotonic() - handler_started)
+                    except OSError:
+                        pass
+                    except Exception:
+                        LOGGER.exception("UDP cached response failed")
+                    finally:
+                        with self._stats_lock:
+                            self._in_flight_requests -= 1
+                        self._request_slots.release()
+                    return
             self._executor.submit(self._process_request, request, client_address, wait_started)
         except Exception:
             with self._stats_lock:
@@ -613,9 +652,12 @@ class _TLSServer(_TCPServer):
 class _UDPHandler(socketserver.BaseRequestHandler):
     def handle(self):
         handler_started = time.monotonic()
-        wire, sock = self.request
-        client_ip = self.client_address[0]
-        if getattr(self.server, "proxy_protocol", False):
+        if len(self.request) == 3:
+            wire, sock, client_ip = self.request
+        else:
+            wire, sock = self.request
+            client_ip = self.client_address[0]
+        if len(self.request) == 2 and getattr(self.server, "proxy_protocol", False):
             try:
                 client_ip, wire = parse_proxy_v2_header(wire, 0x2, client_ip)
             except ValueError:
@@ -2699,7 +2741,7 @@ class DnsRuntime:
         finally:
             self._record_query_duration(transport, time.monotonic() - started)
 
-    def answer_cache_hit(self, wire: bytes, client_ip: str, transport: str) -> tuple[bytes, float] | None:
+    def answer_cache_hit(self, wire: bytes, client_ip: str, transport: str, *, fields: tuple | None = None) -> tuple[bytes, float] | None:
         started = time.monotonic()
         config = self._query_config_snapshot[1]
         blocklists_loaded, active_blocklists = self._blocklist_cache_snapshot
@@ -2711,7 +2753,7 @@ class DnsRuntime:
                 or self._log_queue.qsize() >= self._log_queue.maxsize - self.stream_worker_count * 3
             ):
                 return None
-        fields = self._simple_query_fields(wire)
+        fields = fields if fields is not None else self._simple_query_fields(wire)
         if fields is None:
             return None
         cached, _matching_policies = self._answer_simple_cache_hit(
