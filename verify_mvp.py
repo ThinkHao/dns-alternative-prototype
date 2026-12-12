@@ -1667,6 +1667,10 @@ def main() -> None:
     with server.connect() as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     console_html = (APP_DIR / "index.html").read_text(encoding="utf-8")
+    release_version = (APP_DIR / "VERSION").read_text(encoding="utf-8").strip()
+    readme_text = (APP_DIR / "README.md").read_text(encoding="utf-8")
+    assert f"当前正式版为 [v{release_version}](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v{release_version})" in readme_text
+    assert f"ghcr.io/thinkhao/dns-alternative-prototype:v{release_version}" in readme_text
     assert "未实现节点注册、心跳监控、配置分发或集群状态同步" in console_html
     assert "events: []," in console_html and "policies: []," in console_html and "logs: []" in console_html
     assert "window.apiConnectionError = describeApiFailure(endpoint, error);\n        clearAuthenticatedState();" in console_html
