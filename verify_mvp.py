@@ -409,7 +409,14 @@ def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
     with runtime._lock:
         for key in keys:
             runtime._upstream_server_stats[key]["last_latency_at"] = time.monotonic() - dns_runtime.UPSTREAM_LATENCY_STALE_SECONDS - 1
-    assert runtime._ordered_servers(group) == [fast, slow, unobserved]
+    assert runtime._ordered_servers(group) == [unobserved, slow, fast]
+    with runtime._lock:
+        runtime._upstream_server_stats[keys[0]]["recent_latency_ms"] = 200
+        runtime._upstream_server_stats[keys[0]]["last_latency_at"] = time.monotonic()
+        runtime._upstream_server_stats[keys[0]]["last_rcode"] = dns.rcode.to_text(dns.rcode.NOERROR)
+    assert runtime._ordered_servers(group) == [fast, unobserved, slow]
+    with runtime._lock:
+        runtime._upstream_server_stats[keys[0]]["recent_latency_ms"] = 20
 
     runtime._record_upstream_result(group, fast, success=True, latency_ms=20, rcode=dns.rcode.NOERROR)
     runtime._record_upstream_result(group, slow, success=True, latency_ms=100, rcode=dns.rcode.NOERROR)
