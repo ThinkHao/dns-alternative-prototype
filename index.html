@@ -216,6 +216,7 @@
               <div class="preview-line"><span title="命中率 = 命中 ÷ (命中 + 未命中)；仅统计本次启动以来的上游响应缓存，不含权威缓存。">上游响应缓存命中率（本次启动）</span><strong id="overviewCacheHitRate">—</strong></div>
               <div class="preview-line"><span title="本机 DNS 收到请求到生成响应的耗时，包含上游等待，不含客户端网络；P95 使用直方图桶上界估算。">本机 DNS 查询 P95（本次启动）</span><strong id="overviewQueryP95">—</strong></div>
               <div class="preview-line"><span title="仅统计转发到 DNS 上游的等待时间，不含缓存命中。">上游等待均值（本次启动）</span><strong id="overviewUpstreamMean">—</strong></div>
+              <div class="preview-line"><span title="按 UDP、TLS、DoH 分列统计转发请求；P95 为本次启动以来的直方图桶上界，不含缓存命中和本机权威响应。">上游等待 P95（本次启动）</span><strong id="overviewUpstreamP95">—</strong></div>
             </div>
           </section>
           <section class="section">
@@ -1003,14 +1004,17 @@
     function updateOverviewPerformance(runtime, apiConnected, running) {
       const queryElement = document.getElementById('overviewQueryP95');
       const upstreamElement = document.getElementById('overviewUpstreamMean');
+      const upstreamP95Element = document.getElementById('overviewUpstreamP95');
       const cacheHitElement = document.getElementById('overviewCacheHitRate');
       if (!apiConnected || !running) {
         const status = apiConnected ? 'DNS 服务未运行' : 'API 未连接';
         queryElement.textContent = status;
         upstreamElement.textContent = status;
+        upstreamP95Element.textContent = status;
         cacheHitElement.textContent = status;
         queryElement.title = '';
         upstreamElement.title = '';
+        upstreamP95Element.title = '';
         cacheHitElement.title = '';
         return;
       }
@@ -1043,9 +1047,19 @@
         return `${transport.toUpperCase()} ${count.toLocaleString('zh-CN')} 次`;
       }).join('；') + '。P95 为本次启动以来的桶上界估算。';
 
-      const upstreamStats = Object.values(runtime.upstream_query_duration_stats || {});
+      const upstreamDurationStats = runtime.upstream_query_duration_stats || {};
+      const upstreamStats = Object.values(upstreamDurationStats);
       const upstreamCount = upstreamStats.reduce((total, stats) => total + Number(stats.count || 0), 0);
       const upstreamSum = upstreamStats.reduce((total, stats) => total + Number(stats.sum || 0), 0);
+      const upstreamP95Parts = ['udp', 'tls', 'doh'].map(transport => {
+        const value = formatP95(upstreamDurationStats[transport]);
+        return value ? `${transport.toUpperCase()} ${value}` : '';
+      }).filter(Boolean);
+      upstreamP95Element.textContent = upstreamP95Parts.length ? upstreamP95Parts.join(' · ') : '暂无转发样本';
+      upstreamP95Element.title = ['udp', 'tls', 'doh'].map(transport => {
+        const count = Number(upstreamDurationStats[transport]?.count || 0);
+        return `${transport.toUpperCase()} ${count.toLocaleString('zh-CN')} 次`;
+      }).join('；') + '。P95 为本次启动以来的桶上界估算。';
       if (!upstreamCount) {
         upstreamElement.textContent = '暂无转发样本';
         upstreamElement.title = '缓存命中和本机权威响应不计入上游等待。';

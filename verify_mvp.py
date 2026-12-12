@@ -1723,6 +1723,8 @@ def main() -> None:
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
     assert "renderUpstreamTrend" in console_html and "latency_history" in console_html and "最近 5 分钟趋势" in console_html
     assert 'id="overviewQueryP95"' in console_html and 'id="overviewUpstreamMean"' in console_html
+    assert 'id="overviewUpstreamP95"' in console_html and "formatP95(upstreamDurationStats[transport])" in console_html
+    assert "upstreamP95Element.textContent" in console_html and "暂无转发样本" in console_html
     assert 'id="overviewCacheHitRate"' in console_html and 'runtime.cache_hits' in console_html and 'runtime.cache_misses' in console_html
     assert "cacheHits / cacheLookups * 100" in console_html and "尚无上游响应缓存样本" in console_html
     assert "p95_upper_bound_seconds" in console_html and "updateOverviewPerformance" in console_html
