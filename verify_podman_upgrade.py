@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 import json
 from subprocess import CompletedProcess
@@ -15,6 +16,7 @@ from deploy.podman.upgrade_image import (
     _wait_for_ready,
     apply_image_update,
     image_line,
+    load_offline_archive,
     replace_image,
     wait_for_ready,
 )
@@ -34,7 +36,7 @@ def main() -> int:
         "busybox:latest",
         "ghcr.io/thinkhao/dns-alternative-prototype:latest",
         "ghcr.io/thinkhao/dns-alternative-prototype:candidate-a8747bd",
-        "ghcr.io/thinkhao/dns-alternative-prototype:v1.0.102;echo bad",
+        f"ghcr.io/thinkhao/dns-alternative-prototype:v{APP_VERSION};echo bad",
     ):
         try:
             replace_image(source, bad_image)
@@ -42,6 +44,55 @@ def main() -> int:
             pass
         else:
             raise AssertionError("non-official or malformed image was accepted")
+
+    with tempfile.TemporaryDirectory(prefix="dns-quadlet-offline-image-") as directory:
+        archive = Path(directory) / f"dns-alternative-v{APP_VERSION}-linux-amd64.tar.gz"
+        archive.write_bytes(b"verified offline release archive")
+        checksum_file = Path(f"{archive}.sha256")
+        checksum_file.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n", encoding="ascii")
+        commands: list[list[str]] = []
+
+        def fake_podman(command: list[str], *, check: bool = True) -> CompletedProcess[str]:
+            commands.append(command)
+            if command == ["podman", "image", "exists", NEW_IMAGE]:
+                return CompletedProcess(command, 0, "", "")
+            if command[:3] == ["podman", "info", "--format"]:
+                return CompletedProcess(command, 0, "amd64\n", "")
+            if command[:3] == ["podman", "image", "inspect"]:
+                return CompletedProcess(command, 0, "amd64\n", "")
+            return CompletedProcess(command, 0, "", "")
+
+        with patch("deploy.podman.upgrade_image._run", side_effect=fake_podman):
+            load_offline_archive("podman", NEW_IMAGE, archive)
+        assert commands[0] == ["podman", "load", "--input", str(archive)]
+        assert ["podman", "image", "exists", NEW_IMAGE] in commands
+
+        checksum_file.write_text(f"{'0' * 64}  {archive.name}\n", encoding="ascii")
+        commands.clear()
+        try:
+            with patch("deploy.podman.upgrade_image._run", side_effect=fake_podman):
+                load_offline_archive("podman", NEW_IMAGE, archive)
+        except UpgradeError as exc:
+            assert "SHA256" in str(exc)
+        else:
+            raise AssertionError("mismatched offline archive checksum was accepted")
+        assert not commands
+
+        def wrong_arch_podman(command: list[str], *, check: bool = True) -> CompletedProcess[str]:
+            if command[:3] == ["podman", "info", "--format"]:
+                return CompletedProcess(command, 0, "amd64\n", "")
+            if command[:3] == ["podman", "image", "inspect"]:
+                return CompletedProcess(command, 0, "arm64\n", "")
+            return fake_podman(command, check=check)
+
+        checksum_file.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n", encoding="ascii")
+        try:
+            with patch("deploy.podman.upgrade_image._run", side_effect=wrong_arch_podman):
+                load_offline_archive("podman", NEW_IMAGE, archive)
+        except UpgradeError as exc:
+            assert "架构不匹配" in str(exc)
+        else:
+            raise AssertionError("offline archive with the wrong architecture was accepted")
 
     with tempfile.TemporaryDirectory(prefix="dns-quadlet-upgrade-") as directory:
         root = Path(directory)
@@ -141,7 +192,7 @@ def main() -> int:
         )
     assert len(commands) == 2 and "+tcp" not in commands[0] and "+tcp" in commands[1]
 
-    print('{"result":"PASS","quadlet_image_replacement":true,"automatic_rollback":true,"api_udp_tcp_readiness":true,"readiness_retry":true}')
+    print('{"result":"PASS","quadlet_image_replacement":true,"automatic_rollback":true,"api_udp_tcp_readiness":true,"readiness_retry":true,"offline_archive_checksum_and_platform":true}')
     return 0
 
 

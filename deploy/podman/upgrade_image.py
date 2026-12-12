@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
@@ -151,6 +152,36 @@ def _image_exists(podman: str, image: str) -> bool:
     return _run([podman, "image", "exists", image], check=False).returncode == 0
 
 
+def load_offline_archive(podman: str, image: str, archive: Path) -> None:
+    checksum_file = Path(f"{archive}.sha256")
+    try:
+        checksum_parts = checksum_file.read_text(encoding="ascii").split()
+        if len(checksum_parts) != 2 or not re.fullmatch(r"[0-9a-fA-F]{64}", checksum_parts[0]):
+            raise UpgradeError(f"校验文件格式无效：{checksum_file}")
+        if Path(checksum_parts[1].lstrip("*")).name != archive.name:
+            raise UpgradeError(f"校验文件对应的镜像包名称不匹配：{checksum_file}")
+        digest = hashlib.sha256()
+        with archive.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    except OSError as exc:
+        raise UpgradeError(f"无法读取离线镜像包或 SHA256 文件：{exc}") from exc
+    if digest.hexdigest().lower() != checksum_parts[0].lower():
+        raise UpgradeError(f"离线镜像包 SHA256 校验失败：{archive}")
+
+    _run([podman, "load", "--input", str(archive)])
+    if not _image_exists(podman, image):
+        raise UpgradeError(f"离线镜像包未包含目标镜像：{image}")
+    host_arch = _run([podman, "info", "--format", "{{.Host.Arch}}"])
+    host_arch = host_arch.stdout.strip().lower()
+    image_arch = _run([podman, "image", "inspect", "--format", "{{.Architecture}}", image]).stdout.strip().lower()
+    aliases = {"x86_64": "amd64", "aarch64": "arm64"}
+    host_arch = aliases.get(host_arch, host_arch)
+    image_arch = aliases.get(image_arch, image_arch)
+    if not host_arch or image_arch != host_arch:
+        raise UpgradeError(f"离线镜像架构不匹配：主机 {host_arch or 'unknown'}，镜像 {image_arch or 'unknown'}。")
+
+
 def _wait_for_ready(
     health_url: str,
     address: str,
@@ -196,6 +227,7 @@ def _wait_for_ready(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, help="目标官方 GHCR tag 或 sha256 digest")
+    parser.add_argument("--offline-archive", type=Path, help="离线镜像包；旁边必须有同名 .sha256 校验文件")
     parser.add_argument("--dns-address", required=True, help="dnsdist 或 DNS 服务绑定的 IP 地址")
     parser.add_argument("--dns-port", type=int, default=53)
     parser.add_argument("--probe-name", default="example.com", help="必须能通过当前 DNS 上游解析的域名")
@@ -236,7 +268,9 @@ def main() -> int:
         parser.error(f"{args.service} 未处于 active 状态；未修改 Quadlet。")
 
     try:
-        if not _image_exists(args.podman, args.image):
+        if args.offline_archive:
+            load_offline_archive(args.podman, args.image, args.offline_archive)
+        elif not _image_exists(args.podman, args.image):
             _run([args.podman, "pull", args.image])
         if not _image_exists(args.podman, current_image):
             _run([args.podman, "pull", current_image])
