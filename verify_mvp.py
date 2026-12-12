@@ -1605,6 +1605,8 @@ def main() -> None:
     assert "renderUpstreamTrend" in console_html and "latency_history" in console_html and "最近 5 分钟趋势" in console_html
     assert "连续测试随机子域 probe-*.example.com. A（3 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
     assert "function upstreamTestRecommendation" in console_html and "建议优先使用" in console_html and "建议复测后再调整" in console_html
+    assert 'id="applyUpstreamTestOrderButton"' in console_html and "function applyUpstreamTestOrder" in console_html
+    assert "未成功的地址保留在末尾作为回退" in console_html and "invalidateUpstreamTestOrder" in console_html
     assert "冷却中" in console_html and "健康上游不可用时回退" in console_html and "下次查询将探测" not in console_html
     assert "if (!document.hidden) loadServerState();" in console_html and "visibilitychange" in console_html
     assert "loadLiveState" in console_html and "/api/live-state" in console_html

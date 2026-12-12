@@ -336,7 +336,7 @@
         </div>
         <div class="form-error" id="upstreamError" role="alert"></div>
         <div id="upstreamTestResult" class="section-meta" role="status" style="white-space:pre-line;line-height:1.6"></div>
-        <div class="modal-foot"><button class="btn" type="button" onclick="closeUpstreamModal()">取消</button><button class="btn" id="testUpstreamButton" type="button" onclick="testUpstream()">测试连通性</button><button class="btn btn-primary" type="submit">保存上游组</button></div>
+        <div class="modal-foot"><button class="btn" type="button" onclick="closeUpstreamModal()">取消</button><button class="btn" id="testUpstreamButton" type="button" onclick="testUpstream()">测试连通性</button><button class="btn" id="applyUpstreamTestOrderButton" type="button" onclick="applyUpstreamTestOrder()" disabled>按测速建议排序</button><button class="btn btn-primary" type="submit">保存上游组</button></div>
       </div>
     </form>
   </dialog>
@@ -463,6 +463,7 @@
         ['11:03:17.615','10.20.5.18','learn.example.edu.cn','A','NOERROR','中国联通','1.7 ms']
       ]
     };
+    let lastUpstreamTest = null;
     let querySamples = [];
     let queryLogRows = [];
     let queryLogTotal = 0;
@@ -818,6 +819,7 @@
     function openUpstreamModal(name = '') {
       const form = document.getElementById('upstreamForm');
       form.reset();
+      resetUpstreamTestOrder();
       document.getElementById('upstreamError').textContent = '';
       document.getElementById('upstreamTestResult').textContent = '';
       const group = state.upstreams.find(item => item.name === name);
@@ -861,6 +863,33 @@
       });
       return {name:String(form.get('name')).trim(),servers,transport,tls_server_name:String(form.get('tls_server_name') || '').trim(),source_address:String(form.get('source_address') || '').trim(),egress_line:String(form.get('egress_line') || '').trim(),trust_dnssec_ad:document.getElementById('uTrustDnssecAd').checked,is_default:document.getElementById('uDefault').checked};
     }
+    function resetUpstreamTestOrder() {
+      lastUpstreamTest = null;
+      document.getElementById('applyUpstreamTestOrderButton').disabled = true;
+    }
+    function invalidateUpstreamTestOrder() {
+      if (lastUpstreamTest) document.getElementById('upstreamTestResult').textContent += '\n\n配置已变化，请重新测速后再排序。';
+      resetUpstreamTestOrder();
+    }
+    function formatUpstreamTestServer(server, transport) {
+      if (transport === 'doh') return typeof server === 'string' ? server : `${server.address}${server.bootstrap_address ? ` ${server.bootstrap_address}` : ''}`;
+      if (typeof server === 'string') return server;
+      const address = String(server.address || '');
+      const port = Number(server.port || 53);
+      return address.includes(':') ? (port === 53 ? address : `[${address}]:${port}`) : `${address}:${port}`;
+    }
+    function applyUpstreamTestOrder() {
+      if (!lastUpstreamTest) return;
+      const ranked = rankUpstreamTestResults(lastUpstreamTest.results, lastUpstreamTest.sampleCount);
+      if (!ranked.length || lastUpstreamTest.servers.length !== lastUpstreamTest.results.length) return;
+      const ordered = ranked.map(entry => entry.index);
+      const selected = new Set(ordered);
+      lastUpstreamTest.servers.forEach((server, index) => { if (!selected.has(index)) ordered.push(index); });
+      document.getElementById('uServers').value = ordered.map(index => formatUpstreamTestServer(lastUpstreamTest.servers[index], lastUpstreamTest.transport)).join('\n');
+      const resultEl = document.getElementById('upstreamTestResult');
+      resultEl.textContent += '\n\n已按成功率和中位延迟调整输入顺序；未成功的地址保留在末尾作为回退。配置尚未保存，请确认后点击“保存上游组”生效。';
+      resetUpstreamTestOrder();
+    }
     async function testUpstream() {
       const button = document.getElementById('testUpstreamButton');
       const resultEl = document.getElementById('upstreamTestResult');
@@ -868,9 +897,12 @@
       error.textContent = '';
       if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后测试上游。'; return; }
       button.disabled = true;
+      resetUpstreamTestOrder();
       resultEl.textContent = '正在对每台上游连续测试随机子域 probe-*.example.com. A（3 次）…';
       try {
-        const response = await fetch('/api/upstreams/test', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(currentUpstreamPayload())});
+        const testedPayload = currentUpstreamPayload();
+        const testedForm = JSON.stringify(testedPayload);
+        const response = await fetch('/api/upstreams/test', {method:'POST', headers:{'Content-Type':'application/json'}, body:testedForm});
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || '上游测试失败');
         const details = result.results.map(item => {
@@ -882,6 +914,12 @@
           return `${item.server}：${state} · ${samples} · ${median} · ${slowest} · ${item.answer_count} 条应答${detail}`;
         }).join('\n');
         resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count)}\n\n${details}`;
+        if (JSON.stringify(currentUpstreamPayload()) === testedForm && testedPayload.servers.length > 1 && result.results.length === testedPayload.servers.length && rankUpstreamTestResults(result.results, result.sample_count).length) {
+          lastUpstreamTest = {transport:testedPayload.transport,servers:testedPayload.servers,results:result.results,sampleCount:result.sample_count};
+          document.getElementById('applyUpstreamTestOrderButton').disabled = false;
+        } else if (JSON.stringify(currentUpstreamPayload()) !== testedForm) {
+          resultEl.textContent += '\n\n测速期间配置已变化；请重新测速后再按建议排序。';
+        }
       } catch (testError) {
         resultEl.textContent = '';
         error.textContent = testError.message;
@@ -889,17 +927,22 @@
     }
     function editUpstream(name) { openUpstreamModal(name); }
     function closeUpstreamModal() { document.getElementById('upstreamModal').close(); }
-    function upstreamTestRecommendation(results, sampleCount) {
-      const ranked = (Array.isArray(results) ? results : []).filter(item =>
+    function rankUpstreamTestResults(results, sampleCount) {
+      return (Array.isArray(results) ? results : []).map((item, index) => ({item,index})).filter(({item}) =>
         Number(item.successful_samples) > 0 && item.median_latency_ms != null && Number.isFinite(Number(item.median_latency_ms))
       ).sort((a, b) => {
-        const aTotal = Number(a.sample_count || sampleCount || 1);
-        const bTotal = Number(b.sample_count || sampleCount || 1);
-        const reliability = Number(b.successful_samples) / bTotal - Number(a.successful_samples) / aTotal;
-        return reliability || Number(a.median_latency_ms) - Number(b.median_latency_ms);
+        const aItem = a.item;
+        const bItem = b.item;
+        const aTotal = Number(aItem.sample_count || sampleCount || 1);
+        const bTotal = Number(bItem.sample_count || sampleCount || 1);
+        const reliability = Number(bItem.successful_samples) / bTotal - Number(aItem.successful_samples) / aTotal;
+        return reliability || Number(aItem.median_latency_ms) - Number(bItem.median_latency_ms) || a.index - b.index;
       });
+    }
+    function upstreamTestRecommendation(results, sampleCount) {
+      const ranked = rankUpstreamTestResults(results, sampleCount);
       if (!ranked.length) return '没有成功解析的上游样本，暂不建议调整顺序。';
-      const best = ranked[0];
+      const best = ranked[0].item;
       const total = Number(best.sample_count || sampleCount || 1);
       const successful = Number(best.successful_samples || 0);
       const latency = Number(best.median_latency_ms).toFixed(1);
@@ -1445,6 +1488,8 @@
     document.getElementById('pTarget').addEventListener('input', syncActionFields);
     document.getElementById('recordType').addEventListener('change', syncRecordValueHelp);
     document.getElementById('uTransport').addEventListener('change', syncUpstreamFields);
+    document.getElementById('upstreamForm').addEventListener('input', invalidateUpstreamTestOrder);
+    document.getElementById('upstreamForm').addEventListener('change', invalidateUpstreamTestOrder);
     document.getElementById('upstreamForm').addEventListener('submit', async event => {
       event.preventDefault();
       const error = document.getElementById('upstreamError');
