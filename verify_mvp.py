@@ -312,6 +312,13 @@ def _verify_adaptive_timeout_for_known_fast_upstream(runtime: DnsRuntime) -> Non
     slow_group = {"name": "adaptive-timeout-slow-verify", "transport": "udp", "servers": [slow, second]}
     slow_key = runtime._upstream_server_key(slow_group, slow)
     slow_second_key = runtime._upstream_server_key(slow_group, second)
+    known_latency_group = {
+        "name": "adaptive-timeout-known-latency-verify",
+        "transport": "udp",
+        "servers": [first, second],
+    }
+    known_first_key = runtime._upstream_server_key(known_latency_group, first)
+    known_second_key = runtime._upstream_server_key(known_latency_group, second)
     with runtime._lock:
         runtime._upstream_server_stats.pop(first_key, None)
         runtime._upstream_server_stats.pop(second_key, None)
@@ -366,10 +373,44 @@ def _verify_adaptive_timeout_for_known_fast_upstream(runtime: DnsRuntime) -> Non
         response = runtime._query_upstream_group(dns.message.make_query("slow-upstream.example.test", "A"), slow_group)
         assert response is not None and response.rcode() == dns.rcode.NOERROR
         assert calls == [(slow["address"], None)]
+
+        runtime._record_upstream_result(
+            known_latency_group, first, success=True, latency_ms=300, rcode=dns.rcode.NOERROR,
+        )
+        runtime._record_upstream_result(
+            known_latency_group, second, success=True, latency_ms=400, rcode=dns.rcode.NOERROR,
+        )
+        calls.clear()
+        ordered_servers = runtime._ordered_servers
+        query_upstream = runtime._query_upstream
+
+        def mock_known_latency_query(query: dns.message.Message, _group: dict, server: dict, **kwargs) -> dns.message.Message:
+            calls.append((server["address"], kwargs.get("timeout")))
+            return dns.message.make_response(query)
+
+        runtime._ordered_servers = lambda _group: [first, second]
+        runtime._query_upstream = mock_known_latency_query
+        try:
+            response = runtime._query_upstream_group(
+                dns.message.make_query("adaptive-timeout-known-latency.example.test", "A"),
+                known_latency_group,
+            )
+        finally:
+            runtime._ordered_servers = ordered_servers
+            runtime._query_upstream = query_upstream
+        expected_timeout = min(
+            runtime.timeout,
+            max(
+                dns_runtime.UPSTREAM_ADAPTIVE_TIMEOUT_MIN_SECONDS,
+                0.3 * dns_runtime.UPSTREAM_ADAPTIVE_TIMEOUT_MULTIPLIER,
+            ),
+        )
+        assert response is not None and response.rcode() == dns.rcode.NOERROR
+        assert calls == [(first["address"], expected_timeout)]
     finally:
         runtime._query_upstream = original_query_upstream
         with runtime._lock:
-            for key in (first_key, second_key, slow_key, slow_second_key):
+            for key in (first_key, second_key, slow_key, slow_second_key, known_first_key, known_second_key):
                 runtime._upstream_server_stats.pop(key, None)
                 runtime._upstream_server_failures.pop(key, None)
             runtime._server_offsets.pop(group["name"], None)
