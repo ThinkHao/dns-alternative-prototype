@@ -634,6 +634,62 @@ def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
             runtime._upstream_server_failures.pop(key, None)
 
 
+def _verify_upstream_latency_restart_hints(runtime: DnsRuntime) -> None:
+    fast = {"address": "198.51.100.31", "port": 53}
+    slow = {"address": "198.51.100.32", "port": 53}
+    group = {"name": "latency-restart-verify", "transport": "udp", "servers": [slow, fast]}
+    keys = [runtime._upstream_server_key(group, server) for server in group["servers"]]
+    original_path = runtime._upstream_stats_path
+    original_dirty = runtime._upstream_stats_dirty
+    original_generation = runtime._upstream_stats_generation
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime._upstream_stats_path = Path(directory) / "upstream-latency.json"
+            with runtime._lock:
+                for key in keys:
+                    runtime._upstream_server_stats.pop(key, None)
+                runtime._server_offsets.pop(group["name"], None)
+                runtime._upstream_stats_dirty = False
+            runtime._record_upstream_result(group, fast, success=True, latency_ms=20, rcode=dns.rcode.NOERROR)
+            runtime._record_upstream_result(group, slow, success=True, latency_ms=100, rcode=dns.rcode.NOERROR)
+            assert runtime._upstream_stats_dirty and not runtime._upstream_stats_path.exists(), "DNS query recording must not write the sidecar synchronously"
+            runtime._persist_upstream_server_stats()
+            assert runtime._upstream_stats_path.exists()
+            assert not list(Path(directory).glob(".upstream-latency.json.*.tmp")), "atomic state file must leave no temporary files"
+            with runtime._lock:
+                for key in keys:
+                    runtime._upstream_server_stats.pop(key, None)
+                runtime._upstream_stats_dirty = False
+            runtime._load_upstream_server_stats()
+            assert runtime._ordered_servers(group) == [fast, slow], "fresh latency hints should survive restart and retain fastest-first order"
+            saved = json.loads(runtime._upstream_stats_path.read_text(encoding="utf-8"))
+            for entry in saved["entries"]:
+                entry["observed_at"] = time.time() - dns_runtime.UPSTREAM_LATENCY_STALE_SECONDS - 1
+            runtime._upstream_stats_path.write_text(json.dumps(saved), encoding="utf-8")
+            with runtime._lock:
+                for key in keys:
+                    runtime._upstream_server_stats.pop(key, None)
+            runtime._load_upstream_server_stats()
+            assert not any(key in runtime._upstream_server_stats for key in keys), "stale latency hints must not affect restart selection"
+            runtime._upstream_stats_path.write_text(json.dumps({
+                "version": 1,
+                "entries": [{"key": list(keys[0]), "recent_latency_ms": 10**400, "observed_at": time.time()}],
+            }), encoding="utf-8")
+            runtime._load_upstream_server_stats()
+            assert keys[0] not in runtime._upstream_server_stats, "out-of-range numeric hints must be ignored safely"
+            runtime._upstream_stats_path.write_text("{invalid", encoding="utf-8")
+            runtime._load_upstream_server_stats()
+    finally:
+        with runtime._lock:
+            for key in keys:
+                runtime._upstream_server_stats.pop(key, None)
+                runtime._upstream_server_failures.pop(key, None)
+            runtime._server_offsets.pop(group["name"], None)
+            runtime._upstream_stats_dirty = original_dirty
+            runtime._upstream_stats_generation = original_generation
+        runtime._upstream_stats_path = original_path
+
+
 def _verify_udp_worker_pool() -> None:
     udp = dns_runtime._UDPServer(("127.0.0.1", 0), _BlockingUDPHandler, worker_count=2, queue_size=2)
     udp.release_requests = threading.Event()
@@ -1704,6 +1760,7 @@ def main() -> None:
     _verify_upstream_server_cooldown(runtime)
     _verify_adaptive_timeout_for_known_fast_upstream(runtime)
     _verify_upstream_latency_order(runtime)
+    _verify_upstream_latency_restart_hints(runtime)
     _verify_upstream_fastest_first_and_fallback(runtime)
     _verify_upstream_servfail_fallback(runtime)
     _verify_upstream_runtime_stats(runtime)

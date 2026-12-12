@@ -8,6 +8,8 @@ import ipaddress
 import http.client
 import json
 import logging
+import math
+import os
 import queue
 import re
 import secrets
@@ -17,6 +19,7 @@ import ssl
 import sqlite3
 import struct
 import threading
+import tempfile
 import time
 import weakref
 from collections import OrderedDict
@@ -68,6 +71,7 @@ UPSTREAM_ADAPTIVE_TIMEOUT_MIN_SECONDS = 0.5
 UPSTREAM_ADAPTIVE_TIMEOUT_MULTIPLIER = 4.0
 UPSTREAM_LATENCY_EWMA_WEIGHT = 0.5
 UPSTREAM_LATENCY_STALE_SECONDS = 60.0
+UPSTREAM_STATS_PERSIST_INTERVAL_SECONDS = 5.0
 UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS = 10.0
 UPSTREAM_LATENCY_HISTORY_BUCKETS = 30
 UPSTREAM_SERVER_STATS_MAX_ENTRIES = 2048
@@ -831,6 +835,11 @@ class DnsRuntime:
         self._server_offsets: dict[str, int] = {}
         self._upstream_server_failures: dict[tuple, tuple[int, float]] = {}
         self._upstream_server_stats: OrderedDict[tuple, dict] = OrderedDict()
+        self._upstream_stats_path = self.db_path.with_name(f"{self.db_path.stem}.upstream-latency.json")
+        self._upstream_stats_dirty = False
+        self._upstream_stats_generation = 0
+        self._upstream_stats_stop = threading.Event()
+        self._upstream_stats_thread: threading.Thread | None = None
         self._upstream_result_counters = {
             transport: {"attempts": 0, "responses": 0, "transport_errors": 0, "servfails": 0}
             for transport in DNS_UPSTREAM_QUERY_TRANSPORTS
@@ -864,10 +873,16 @@ class DnsRuntime:
 
     def start(self) -> None:
         self._query_config()
+        self._load_upstream_server_stats()
         with self._log_lock:
             self._log_accepting = True
             self._log_thread = threading.Thread(target=self._log_loop, name="dns-runtime-log-writer", daemon=True)
             self._log_thread.start()
+        self._upstream_stats_stop.clear()
+        self._upstream_stats_thread = threading.Thread(
+            target=self._upstream_stats_persist_loop, name="dns-runtime-upstream-stats", daemon=True
+        )
+        self._upstream_stats_thread.start()
         servers = [("udp", self.udp_server), ("tcp", self.tcp_server)]
         if self.dot_server:
             servers.append(("dot", self.dot_server))
@@ -892,6 +907,10 @@ class DnsRuntime:
             thread.join(timeout=2)
         if self._health_thread:
             self._health_thread.join(timeout=2)
+        if self._upstream_stats_thread:
+            self._upstream_stats_stop.set()
+            self._upstream_stats_thread.join(timeout=2)
+            self._persist_upstream_server_stats()
         if self._log_thread and self._log_thread.is_alive():
             stopped = threading.Event()
             with self._log_lock:
@@ -899,6 +918,120 @@ class DnsRuntime:
                 self._log_queue.put(("stop", stopped))
             stopped.wait(10)
             self._log_thread.join(timeout=2)
+
+    def _load_upstream_server_stats(self) -> None:
+        try:
+            if self._upstream_stats_path.stat().st_size > 1_048_576:
+                return
+            payload = json.loads(self._upstream_stats_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return
+        if not isinstance(payload, dict) or payload.get("version") != 1 or not isinstance(payload.get("entries"), list):
+            return
+        now_wall = time.time()
+        now_monotonic = time.monotonic()
+        restored = []
+        for entry in payload["entries"][:UPSTREAM_SERVER_STATS_MAX_ENTRIES]:
+            if not isinstance(entry, dict):
+                continue
+            key = entry.get("key")
+            latency = entry.get("recent_latency_ms")
+            observed_at = entry.get("observed_at")
+            if (
+                not isinstance(key, list) or len(key) != 7
+                or not isinstance(key[0], str) or not isinstance(key[1], str) or key[1] not in DNS_UPSTREAM_QUERY_TRANSPORTS
+                or not isinstance(key[2], str) or not isinstance(key[3], int) or isinstance(key[3], bool)
+                or not 1 <= key[3] <= 65535
+                or not isinstance(key[4], str) or not isinstance(key[5], str) or not isinstance(key[6], str)
+                or not isinstance(latency, (int, float)) or isinstance(latency, bool)
+                or not isinstance(observed_at, (int, float)) or isinstance(observed_at, bool)
+            ):
+                continue
+            try:
+                latency = float(latency)
+                observed_at = float(observed_at)
+            except (OverflowError, ValueError):
+                continue
+            if not math.isfinite(latency) or latency < 0 or not math.isfinite(observed_at):
+                continue
+            age = now_wall - observed_at
+            if age < -5 or age > UPSTREAM_LATENCY_STALE_SECONDS:
+                continue
+            age = max(0.0, age)
+            rcode = entry.get("last_rcode", "")
+            if not isinstance(rcode, str) or rcode == dns.rcode.to_text(dns.rcode.SERVFAIL):
+                continue
+            restored.append((tuple(key), {
+                "attempts": 0,
+                "responses": 0,
+                "transport_errors": 0,
+                "servfails": 0,
+                "last_rcode": rcode,
+                "last_error": "",
+                "last_latency_ms": round(float(latency), 2),
+                "average_latency_ms": round(float(latency), 2),
+                "recent_latency_ms": round(float(latency), 2),
+                "last_latency_at": now_monotonic - age,
+                "latency_history": [],
+            }))
+        with self._lock:
+            for key, stats in restored:
+                self._upstream_server_stats[key] = stats
+                self._upstream_server_stats.move_to_end(key)
+            while len(self._upstream_server_stats) > UPSTREAM_SERVER_STATS_MAX_ENTRIES:
+                self._upstream_server_stats.popitem(last=False)
+
+    def _persist_upstream_server_stats(self) -> None:
+        with self._lock:
+            if not self._upstream_stats_dirty:
+                return
+            generation = self._upstream_stats_generation
+            now_monotonic = time.monotonic()
+            now_wall = time.time()
+            entries = []
+            for key, stats in self._upstream_server_stats.items():
+                latency = stats.get("recent_latency_ms")
+                observed = stats.get("last_latency_at")
+                rcode = stats.get("last_rcode", "")
+                if (
+                    stats.get("last_error") or rcode == dns.rcode.to_text(dns.rcode.SERVFAIL)
+                    or latency is None or observed is None or now_monotonic - observed > UPSTREAM_LATENCY_STALE_SECONDS
+                    or not isinstance(latency, (int, float)) or not math.isfinite(latency) or latency < 0
+                ):
+                    continue
+                entries.append({
+                    "key": list(key),
+                    "recent_latency_ms": float(latency),
+                    "last_rcode": str(rcode),
+                    "observed_at": now_wall - max(0.0, now_monotonic - observed),
+                })
+            payload = {"version": 1, "entries": entries[-UPSTREAM_SERVER_STATS_MAX_ENTRIES:]}
+        temporary_path = None
+        try:
+            self._upstream_stats_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self._upstream_stats_path.parent,
+                prefix=f".{self._upstream_stats_path.name}.", suffix=".tmp", delete=False,
+            ) as temporary_file:
+                temporary_path = Path(temporary_file.name)
+                json.dump(payload, temporary_file, separators=(",", ":"), allow_nan=False)
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+            os.replace(temporary_path, self._upstream_stats_path)
+        except (OSError, TypeError, ValueError):
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return
+        with self._lock:
+            if generation == self._upstream_stats_generation:
+                self._upstream_stats_dirty = False
+
+    def _upstream_stats_persist_loop(self) -> None:
+        while not self._upstream_stats_stop.wait(UPSTREAM_STATS_PERSIST_INTERVAL_SECONDS):
+            self._persist_upstream_server_stats()
 
     def info(self) -> dict:
         display_host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
@@ -1719,6 +1852,8 @@ class DnsRuntime:
         now = time.monotonic()
         with self._lock:
             if latency_ms is not None or rcode is not None or error:
+                self._upstream_stats_generation += 1
+                self._upstream_stats_dirty = True
                 transport = group.get("transport", "udp")
                 counters = self._upstream_result_counters.get(transport)
                 if counters is not None:
