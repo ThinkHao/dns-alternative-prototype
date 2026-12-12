@@ -2089,7 +2089,7 @@ def main() -> None:
         with patch.object(runtime, "_query_upstream", side_effect=ttl_only_upstream_probe):
             ttl_only_probe = runtime.test_upstream_group(comparison_group)
         assert ttl_only_probe["consistency"]["status"] == "consistent"
-        assert ttl_only_probe["consistency"]["consistent_samples"] == 3
+        assert ttl_only_probe["consistency"]["consistent_samples"] == 7
 
         def additional_difference_upstream_probe(query, _group, endpoint):
             response = dns.message.make_response(query)
@@ -2157,7 +2157,7 @@ def main() -> None:
         nodata_result = nodata_probe["results"][0]
         assert nodata_probe["ok"] and nodata_result["ok"] and nodata_result["reachable"]
         assert nodata_result["rcode"] == "NOERROR" and nodata_result["answer_count"] == 0
-        assert nodata_result["successful_samples"] == 3 and not nodata_result["error"]
+        assert nodata_result["successful_samples"] == 7 and not nodata_result["error"]
 
         probe_query_names = []
 
