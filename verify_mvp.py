@@ -1713,6 +1713,16 @@ def main() -> None:
     readme_text = (APP_DIR / "README.md").read_text(encoding="utf-8")
     assert f"当前正式版为 [v{release_version}](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v{release_version})" in readme_text
     assert f"ghcr.io/thinkhao/dns-alternative-prototype:v{release_version}" in readme_text
+    assert f"DNS_ALT_VERSION=v{release_version}" in readme_text
+    assert f"VERSION=v{release_version}" in readme_text
+    for template_name in (
+        "dns-alternative.container",
+        "dns-alternative-host-network.container",
+        "dns-alternative-dnsdist-backend.container",
+    ):
+        template = (APP_DIR / "deploy" / "podman" / template_name).read_text(encoding="utf-8")
+        assert f"Image=ghcr.io/thinkhao/dns-alternative-prototype:v{release_version}" in template
+    assert "deploy/podman/upgrade_image.py" in readme_text
     assert "未实现节点注册、心跳监控、配置分发或集群状态同步" in console_html
     assert "events: []," in console_html and "policies: []," in console_html and "logs: []" in console_html
     assert "window.apiConnectionError = describeApiFailure(endpoint, error);\n        clearAuthenticatedState();" in console_html

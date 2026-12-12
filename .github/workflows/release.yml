@@ -38,6 +38,7 @@ jobs:
           python verify_cluster_sync.py --live
           python verify_feed_sync.py
           python verify_dnsdist_frontend.py
+          python verify_podman_upgrade.py
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
