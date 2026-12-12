@@ -1689,7 +1689,7 @@ def main() -> None:
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
     assert "renderUpstreamTrend" in console_html and "latency_history" in console_html and "最近 5 分钟趋势" in console_html
     assert "测试同一批随机子域 probe-*.example.com. A（3 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
-    assert "答案一致性" in console_html and "mismatched_samples" in console_html and "已禁用自动测速排序" in console_html
+    assert "答案一致性" in console_html and "mismatched_samples" in console_html and "difference_fields" in console_html and "Additional" in console_html and "已禁用自动测速排序" in console_html
     assert "function upstreamTestRecommendation" in console_html and "建议优先使用" in console_html and "建议复测后再调整" in console_html
     assert 'id="applyUpstreamTestOrderButton"' in console_html and "function applyUpstreamTestOrder" in console_html
     assert "未成功的地址保留在末尾作为回退" in console_html and "invalidateUpstreamTestOrder" in console_html
@@ -1975,6 +1975,7 @@ def main() -> None:
         assert compared_names["198.51.100.61"] == compared_names["198.51.100.62"]
         assert len(set(compared_names["198.51.100.61"])) == 3
         assert {item["rcode"] for item in consistency["mismatches"][0]["responses"]} == {"NXDOMAIN", "NOERROR"}
+        assert consistency["mismatches"][0]["difference_fields"] == ["响应码"]
 
         def ttl_only_upstream_probe(query, _group, endpoint):
             response = dns.message.make_response(query)
@@ -1986,6 +1987,67 @@ def main() -> None:
             ttl_only_probe = runtime.test_upstream_group(comparison_group)
         assert ttl_only_probe["consistency"]["status"] == "consistent"
         assert ttl_only_probe["consistency"]["consistent_samples"] == 3
+
+        def additional_difference_upstream_probe(query, _group, endpoint):
+            response = dns.message.make_response(query)
+            response.answer.append(dns.rrset.from_text(query.question[0].name, 30, "IN", "CNAME", "Target.Example.com."))
+            address = "192.0.2.10" if endpoint["address"] == "198.51.100.61" else "192.0.2.20"
+            response.additional.append(dns.rrset.from_text("host.example.com.", 30, "IN", "A", address))
+            return response
+
+        with patch.object(runtime, "_query_upstream", side_effect=additional_difference_upstream_probe):
+            additional_probe = runtime.test_upstream_group(comparison_group)
+        additional_consistency = additional_probe["consistency"]
+        assert additional_consistency["status"] == "inconsistent"
+        assert additional_consistency["mismatches"][0]["difference_fields"] == ["Additional"]
+        assert len(additional_consistency["mismatches"][0]["responses"][0]["additional_sample"]) == 1
+
+        def answer_difference_upstream_probe(query, _group, endpoint):
+            response = dns.message.make_response(query)
+            address = "192.0.2.10" if endpoint["address"] == "198.51.100.61" else "192.0.2.20"
+            response.answer.append(dns.rrset.from_text(query.question[0].name, 30, "IN", "A", address))
+            return response
+
+        with patch.object(runtime, "_query_upstream", side_effect=answer_difference_upstream_probe):
+            answer_difference_probe = runtime.test_upstream_group(comparison_group)
+        assert answer_difference_probe["consistency"]["mismatches"][0]["difference_fields"] == ["Answer"]
+
+        def authority_difference_upstream_probe(query, _group, endpoint):
+            response = dns.message.make_response(query)
+            serial = 1 if endpoint["address"] == "198.51.100.61" else 2
+            response.authority.append(dns.rrset.from_text("example.com.", 30, "IN", "SOA", f"ns.example.com. hostmaster.example.com. {serial} 3600 600 86400 30"))
+            return response
+
+        with patch.object(runtime, "_query_upstream", side_effect=authority_difference_upstream_probe):
+            authority_difference_probe = runtime.test_upstream_group(comparison_group)
+        assert authority_difference_probe["consistency"]["mismatches"][0]["difference_fields"] == ["Authority"]
+
+        def cname_case_upstream_probe(query, _group, endpoint):
+            response = dns.message.make_response(query)
+            target = "Target.Example.com." if endpoint["address"] == "198.51.100.61" else "target.example.com."
+            response.answer.append(dns.rrset.from_text(query.question[0].name, 30, "IN", "CNAME", target))
+            return response
+
+        with patch.object(runtime, "_query_upstream", side_effect=cname_case_upstream_probe):
+            cname_case_probe = runtime.test_upstream_group(comparison_group)
+        assert cname_case_probe["consistency"]["status"] == "consistent"
+
+        def response_flag_upstream_probe(query, _group, endpoint):
+            response = dns.message.make_response(query)
+            response.answer.append(dns.rrset.from_text(query.question[0].name, 30, "IN", "A", "192.0.2.53"))
+            if endpoint["address"] == "198.51.100.61":
+                response.flags |= dns.flags.AA | dns.flags.AD
+            else:
+                response.flags |= dns.flags.TC | dns.flags.RA
+            return response
+
+        with patch.object(runtime, "_query_upstream", side_effect=response_flag_upstream_probe):
+            response_flag_probe = runtime.test_upstream_group(comparison_group)
+        flag_consistency = response_flag_probe["consistency"]
+        assert flag_consistency["status"] == "inconsistent"
+        assert flag_consistency["mismatches"][0]["difference_fields"] == ["标志位"]
+        assert set(flag_consistency["mismatches"][0]["responses"][0]["flags"]) == {"AA", "AD"}
+        assert set(flag_consistency["mismatches"][0]["responses"][1]["flags"]) == {"TC", "RA"}
 
         with patch.object(runtime, "_query_upstream", side_effect=lambda query, _group, _server: dns.message.make_response(query)):
             nodata_probe = runtime.test_upstream_group({"name": "nodata-probe", "transport": "udp", "servers": [{"address": "127.0.0.1", "port": mock_port}]})

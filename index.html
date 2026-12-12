@@ -935,9 +935,20 @@
         const consistencySummary = consistency.applicable
           ? `答案一致性 ${Number(consistency.consistent_samples || 0)}/${Number(consistency.checked_samples || 0)} 个可比样本${Number(consistency.unavailable_samples || 0) ? ` · ${Number(consistency.unavailable_samples)} 个样本无法比较` : ''}`
           : '单上游组，无组内一致性对照';
-        const mismatchDetails = (consistency.mismatches || []).map(sample =>
-          `响应差异 ${sample.query}：${sample.responses.map(item => `${item.server} ${item.rcode}（${Number(item.answer_count || 0)} 条${item.answer_sample?.length ? `：${item.answer_sample.join(', ')}` : ''}）`).join('；')}`
-        ).join('\n');
+        const mismatchDetails = (consistency.mismatches || []).map(sample => {
+          const responses = sample.responses.map(item => {
+            const sections = [
+              ['Answer', item.answer_sample],
+              ['Authority', item.authority_sample],
+              ['Additional', item.additional_sample],
+            ].filter(([, records]) => records?.length).map(([name, records]) => `${name}: ${records.join(', ')}`);
+            const flags = item.flags?.length ? ` · ${item.flags.join('/')}` : '';
+            const answers = sections.length ? sections.join('；') : `${Number(item.answer_count || 0)} 条 Answer`;
+            return `${item.server} ${item.rcode}${flags}（${answers}）`;
+          }).join('；');
+          const fields = sample.difference_fields?.length ? ` [${sample.difference_fields.join('、')}]` : '';
+          return `响应差异${fields} ${sample.query}：${responses}`;
+        }).join('\n');
         resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count, consistency)}\n${consistencySummary}\n\n${details}${mismatchDetails ? `\n\n${mismatchDetails}` : ''}`;
         const consistencyVerified = !consistency.applicable || (!Number(consistency.mismatched_samples || 0) && !Number(consistency.unavailable_samples || 0));
         if (JSON.stringify(currentUpstreamPayload()) === testedForm && consistencyVerified && testedPayload.servers.length > 1 && result.results.length === testedPayload.servers.length && rankUpstreamTestResults(result.results, result.sample_count).length) {

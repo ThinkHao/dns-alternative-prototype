@@ -2321,22 +2321,37 @@ class DnsRuntime:
 
     def test_upstream_group(self, group: dict) -> dict:
         probe_qnames = tuple(f"probe-{secrets.token_hex(6)}.example.com." for _ in range(UPSTREAM_CONNECTIVITY_TEST_SAMPLES))
+        semantic_flag_mask = dns.flags.AA | dns.flags.AD | dns.flags.TC | dns.flags.RA
+        semantic_flag_names = (
+            (dns.flags.AA, "AA"),
+            (dns.flags.AD, "AD"),
+            (dns.flags.TC, "TC"),
+            (dns.flags.RA, "RA"),
+        )
 
         def signature(response: dns.message.Message) -> tuple:
             sections = []
-            for rrsets in (response.answer, response.authority):
+            for rrsets in (response.answer, response.authority, response.additional):
                 records = []
                 for rrset in rrsets:
                     if rrset.rdtype == dns.rdatatype.OPT:
                         continue
                     records.append((
-                        rrset.name.to_text().lower(),
+                        rrset.name.canonicalize().to_digestable(),
                         int(rrset.rdclass),
                         int(rrset.rdtype),
-                        tuple(sorted(rdata.to_text() for rdata in rrset)),
+                        tuple(sorted(rdata.to_digestable() for rdata in rrset)),
                     ))
                 sections.append(tuple(sorted(records)))
-            return response.rcode(), tuple(sections)
+            return response.rcode(), response.flags & semantic_flag_mask, *sections
+
+        def section_sample(rrsets) -> list[str]:
+            return sorted(
+                f"{rrset.name.to_text()} {dns.rdatatype.to_text(rrset.rdtype)} {rdata.to_text()}"
+                for rrset in rrsets
+                if rrset.rdtype != dns.rdatatype.OPT
+                for rdata in rrset
+            )[:4]
 
         def check(server: dict) -> dict:
             label = server["address"] if group["transport"] == "doh" else f'{server["address"]}:{server["port"]}'
@@ -2356,16 +2371,14 @@ class DnsRuntime:
                     reachable_samples += 1
                     rcode = dns.rcode.to_text(response.rcode())
                     answer_count = sum(len(rrset) for rrset in response.answer)
-                    answer_sample = sorted(
-                        f"{rrset.name.to_text()} {dns.rdatatype.to_text(rrset.rdtype)} {rdata.to_text()}"
-                        for rrset in response.answer
-                        for rdata in rrset
-                    )[:4]
                     sample_responses.append({
                         "signature": signature(response),
                         "rcode": rcode,
+                        "flags": [name for bit, name in semantic_flag_names if response.flags & bit],
                         "answer_count": sum(len(rrset) for rrset in response.answer),
-                        "answer_sample": answer_sample,
+                        "answer_sample": section_sample(response.answer),
+                        "authority_sample": section_sample(response.authority),
+                        "additional_sample": section_sample(response.additional),
                     })
                     sample_ok = response.rcode() in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN)
                     successful_samples += int(sample_ok)
@@ -2407,15 +2420,26 @@ class DnsRuntime:
                     unavailable_samples += 1
                     continue
                 checked_samples += 1
-                if len({observation["signature"] for observation in observations}) > 1:
+                signatures = [observation["signature"] for observation in observations]
+                if len(set(signatures)) > 1:
+                    reference = signatures[0]
+                    difference_fields = [
+                        field
+                        for index, field in enumerate(("响应码", "标志位", "Answer", "Authority", "Additional"))
+                        if any(candidate[index] != reference[index] for candidate in signatures[1:])
+                    ]
                     mismatches.append({
                         "query": qname,
+                        "difference_fields": difference_fields,
                         "responses": [
                             {
                                 "server": result["server"],
                                 "rcode": observation["rcode"],
+                                "flags": observation["flags"],
                                 "answer_count": observation["answer_count"],
                                 "answer_sample": observation["answer_sample"],
+                                "authority_sample": observation["authority_sample"],
+                                "additional_sample": observation["additional_sample"],
                             }
                             for result, observation in zip(results, observations)
                         ],
