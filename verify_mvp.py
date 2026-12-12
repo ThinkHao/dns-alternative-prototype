@@ -1752,7 +1752,7 @@ def main() -> None:
     assert "cacheHits / cacheLookups * 100" in console_html and "尚无上游响应缓存样本" in console_html
     assert 'id="overviewCacheCoalescedQueries"' in console_html and 'runtime.cache_coalesced_queries' in console_html
     assert "p95_upper_bound_seconds" in console_html and "updateOverviewPerformance" in console_html
-    assert "正在测试每台上游的随机子域 probe-*.example.com. A（3 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
+    assert "正在测试每台上游的随机子域 probe-*.example.com. A（7 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
     assert 'id="uTestDomain"' in console_html and 'id="uTestType"' in console_html and "会将此域名发送给组内每台上游" in console_html
     assert "domain_consistency" in console_html and "业务域名校验条件已变化" in console_html and "业务域名答案" in console_html
     assert "答案一致性" in console_html and "mismatched_samples" in console_html and "difference_fields" in console_html and "Additional" in console_html and "已禁用自动测速排序" in console_html
@@ -2012,12 +2012,12 @@ def main() -> None:
         coalescing_upstream_requests += 1
         status, upstream_test = _api(base, "/api/upstreams/test", {"name": "probe-only", "servers": [{"address": "127.0.0.1", "port": mock_port}]})
         assert status == 200 and upstream_test["ok"] and upstream_test["query"] == "probe-*.example.com. A"
-        assert upstream_test["sample_count"] == 3
+        assert upstream_test["sample_count"] == 7
         assert not upstream_test["consistency"]["applicable"] and upstream_test["consistency"]["status"] == "single_upstream"
         probe_result = upstream_test["results"][0]
         assert probe_result["server"] == f"127.0.0.1:{mock_port}"
         assert probe_result["ok"] and probe_result["reachable"] and probe_result["rcode"] == "NOERROR"
-        assert probe_result["answer_count"] == 1 and probe_result["sample_count"] == 3 and probe_result["successful_samples"] == 3
+        assert probe_result["answer_count"] == 1 and probe_result["sample_count"] == 7 and probe_result["successful_samples"] == 7
         assert probe_result["latency_ms"] >= 0 and probe_result["median_latency_ms"] == probe_result["latency_ms"]
         assert probe_result["slowest_latency_ms"] >= probe_result["median_latency_ms"] and not probe_result["error"]
 
@@ -2074,9 +2074,9 @@ def main() -> None:
             inconsistent_probe = runtime.test_upstream_group(comparison_group)
         consistency = inconsistent_probe["consistency"]
         assert inconsistent_probe["ok"] and consistency["status"] == "inconsistent"
-        assert consistency["checked_samples"] == 3 and consistency["mismatched_samples"] == 3
+        assert consistency["checked_samples"] == 7 and consistency["mismatched_samples"] == 7
         assert compared_names["198.51.100.61"] == compared_names["198.51.100.62"]
-        assert len(set(compared_names["198.51.100.61"])) == 3
+        assert len(set(compared_names["198.51.100.61"])) == 7
         assert {item["rcode"] for item in consistency["mismatches"][0]["responses"]} == {"NXDOMAIN", "NOERROR"}
         assert consistency["mismatches"][0]["difference_fields"] == ["响应码"]
 
@@ -2173,8 +2173,8 @@ def main() -> None:
             partial_probe = runtime.test_upstream_group({"name": "partial-probe", "transport": "udp", "servers": [{"address": "127.0.0.1", "port": mock_port}]})
         partial_result = partial_probe["results"][0]
         assert not partial_probe["ok"] and not partial_result["ok"] and partial_result["reachable"]
-        assert partial_result["successful_samples"] == 2 and "TimeoutError" in partial_result["error"]
-        assert len(probe_query_names) == 3 and len(set(probe_query_names)) == 3
+        assert partial_result["successful_samples"] == 6 and "TimeoutError" in partial_result["error"]
+        assert len(probe_query_names) == 7 and len(set(probe_query_names)) == 7
         assert all(name.startswith("probe-") and name.endswith(".example.com.") for name in probe_query_names)
         assert _api(base, "/api/upstreams/test", ["invalid"])[0] == 400
         status, upstream_state = _api(base, "/api/state")

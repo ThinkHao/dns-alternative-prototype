@@ -938,7 +938,7 @@
       const testDomain = document.getElementById('uTestDomain').value.trim();
       const testType = document.getElementById('uTestType').value;
       const testedParameters = JSON.stringify({domain:testDomain,type:testType});
-      resultEl.textContent = `正在测试每台上游的随机子域 probe-*.example.com. A（3 次）${testDomain ? `，并校验 ${testDomain} ${testType} 答案一致性` : ''}…`;
+      resultEl.textContent = `正在测试每台上游的随机子域 probe-*.example.com. A（7 次）${testDomain ? `，并校验 ${testDomain} ${testType} 答案一致性` : ''}…`;
       try {
         const testedPayload = currentUpstreamPayload();
         const testedForm = JSON.stringify(testedPayload);
