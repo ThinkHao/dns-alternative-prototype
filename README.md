@@ -1,6 +1,6 @@
 # 域衡 DNS 替代品
 
-当前正式版为 [v1.0.107](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.107)。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
+当前正式版为 [v1.0.108](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.108)。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
 
 ## 功能范围
 
@@ -53,7 +53,7 @@ cp .env.example .env
 编辑 `.env`，至少设置发布版本。要作为局域网 DNS 使用时，再设置 DNS 监听地址和宿主机端口：
 
 ```dotenv
-DNS_ALT_VERSION=v1.0.107
+DNS_ALT_VERSION=v1.0.108
 DNS_ALT_STREAM_WORKERS=128
 DNS_ALT_API_PORT=8765
 DNS_ALT_DNS_HOST=0.0.0.0
@@ -96,7 +96,7 @@ docker compose --env-file .env -f compose.release.yml up -d
 GitHub Release 提供 Linux `amd64` 和 `arm64` 镜像包及各自的 SHA256 文件。选择与目标主机 CPU 架构匹配的包，在可联网的机器下载后，通过可信通道传到部署主机；以 `amd64` 为例：
 
 ```sh
-VERSION=v1.0.107
+VERSION=v1.0.108
 ASSET="dns-alternative-${VERSION}-linux-amd64.tar.gz"
 curl -fLO "https://github.com/ThinkHao/dns-alternative-prototype/releases/download/${VERSION}/${ASSET}"
 curl -fLO "https://github.com/ThinkHao/dns-alternative-prototype/releases/download/${VERSION}/${ASSET}.sha256"
@@ -148,7 +148,7 @@ SQLite 位于持久卷 `dns-data`。`docker compose down` 不会删除数据；�
 升级时先在控制台导出配置备份，再指定新版本并拉取：
 
 ```sh
-# 修改 .env 中 DNS_ALT_VERSION，例如改为 v1.0.107
+# 修改 .env 中 DNS_ALT_VERSION，例如改为 v1.0.108
 docker compose --env-file .env -f compose.release.yml pull
 docker compose --env-file .env -f compose.release.yml up -d
 ```
@@ -185,7 +185,7 @@ dig @127.0.0.1 -p 15300 example.com
 
 ```sh
 sudo python3 deploy/podman/upgrade_image.py \
-  --image ghcr.io/thinkhao/dns-alternative-prototype:v1.0.107 \
+  --image ghcr.io/thinkhao/dns-alternative-prototype:v1.0.108 \
   --dns-address 192.0.2.53 \
   --probe-name example.com
 ```
@@ -194,8 +194,8 @@ sudo python3 deploy/podman/upgrade_image.py \
 
 ```sh
 sudo python3 deploy/podman/upgrade_image.py \
-  --image ghcr.io/thinkhao/dns-alternative-prototype:v1.0.107 \
-  --offline-archive ./dns-alternative-v1.0.107-linux-amd64.tar.gz \
+  --image ghcr.io/thinkhao/dns-alternative-prototype:v1.0.108 \
+  --offline-archive ./dns-alternative-v1.0.108-linux-amd64.tar.gz \
   --dns-address 192.0.2.53 \
   --probe-name example.com
 ```
