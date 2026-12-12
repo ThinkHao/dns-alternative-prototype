@@ -214,6 +214,7 @@
               <div class="preview-line"><span>本次启动已处理查询</span><strong id="overviewQueryCount">—</strong></div>
               <div class="preview-line"><span>当前上游缓存条目</span><strong id="overviewCacheEntries">—</strong></div>
               <div class="preview-line"><span title="命中率 = 命中 ÷ (命中 + 未命中)；仅统计本次启动以来的上游响应缓存，不含权威缓存。">上游响应缓存命中率（本次启动）</span><strong id="overviewCacheHitRate">—</strong></div>
+              <div class="preview-line"><span title="同一 DNS 查询在缓存尚未返回期间加入现有请求并共享其响应；累计统计本次启动以来成功合并的请求。">同域并发合并请求（本次启动）</span><strong id="overviewCacheCoalescedQueries">—</strong></div>
               <div class="preview-line"><span title="本机 DNS 收到请求到生成响应的耗时，包含上游等待，不含客户端网络；P95 使用直方图桶上界估算。">本机 DNS 查询 P95（本次启动）</span><strong id="overviewQueryP95">—</strong></div>
               <div class="preview-line"><span title="仅统计转发到 DNS 上游的等待时间，不含缓存命中。">上游等待均值（本次启动）</span><strong id="overviewUpstreamMean">—</strong></div>
               <div class="preview-line"><span title="按 UDP、TLS、DoH 分列统计转发请求；P95 为本次启动以来的直方图桶上界，不含缓存命中和本机权威响应。">上游等待 P95（本次启动）</span><strong id="overviewUpstreamP95">—</strong></div>
@@ -1046,16 +1047,19 @@
       const upstreamElement = document.getElementById('overviewUpstreamMean');
       const upstreamP95Element = document.getElementById('overviewUpstreamP95');
       const cacheHitElement = document.getElementById('overviewCacheHitRate');
+      const cacheCoalescedElement = document.getElementById('overviewCacheCoalescedQueries');
       if (!apiConnected || !running) {
         const status = apiConnected ? 'DNS 服务未运行' : 'API 未连接';
         queryElement.textContent = status;
         upstreamElement.textContent = status;
         upstreamP95Element.textContent = status;
         cacheHitElement.textContent = status;
+        cacheCoalescedElement.textContent = status;
         queryElement.title = '';
         upstreamElement.title = '';
         upstreamP95Element.title = '';
         cacheHitElement.title = '';
+        cacheCoalescedElement.title = '';
         return;
       }
 
@@ -1066,8 +1070,11 @@
         ? `${(cacheHits / cacheLookups * 100).toFixed(1)}%`
         : '暂无样本';
       cacheHitElement.title = cacheLookups
-        ? `${cacheHits.toLocaleString('zh-CN')} 次命中，${cacheMisses.toLocaleString('zh-CN')} 次未命中；统计本次启动以来的上游响应缓存。`
+        ? `${cacheHits.toLocaleString('zh-CN')} 次命中，${cacheMisses.toLocaleString('zh-CN')} 次未命中；按上游缓存查找次数统计，本次启动以来累计。`
         : '尚无上游响应缓存样本。';
+      const coalescedQueries = Math.max(0, Number(runtime.cache_coalesced_queries || 0));
+      cacheCoalescedElement.textContent = coalescedQueries.toLocaleString('zh-CN');
+      cacheCoalescedElement.title = '并发请求共享同一上游响应的数量，不包括等待后仍需单独转发的请求。';
 
       const queryStats = runtime.query_duration_stats || {};
       const formatP95 = stats => {

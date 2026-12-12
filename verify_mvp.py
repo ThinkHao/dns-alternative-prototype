@@ -1734,6 +1734,7 @@ def main() -> None:
     assert "upstreamP95Element.textContent" in console_html and "暂无转发样本" in console_html
     assert 'id="overviewCacheHitRate"' in console_html and 'runtime.cache_hits' in console_html and 'runtime.cache_misses' in console_html
     assert "cacheHits / cacheLookups * 100" in console_html and "尚无上游响应缓存样本" in console_html
+    assert 'id="overviewCacheCoalescedQueries"' in console_html and 'runtime.cache_coalesced_queries' in console_html
     assert "p95_upper_bound_seconds" in console_html and "updateOverviewPerformance" in console_html
     assert "正在测试每台上游的随机子域 probe-*.example.com. A（3 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
     assert 'id="uTestDomain"' in console_html and 'id="uTestType"' in console_html and "会将此域名发送给组内每台上游" in console_html
@@ -1926,6 +1927,7 @@ def main() -> None:
         config_after_upstream = runtime._query_config()
         assert config_after_upstream is not config_before_upstream
         assert runtime._get_group()["name"] == "lab-upstream"
+        cache_coalesced_before = runtime.info()["cache_coalesced_queries"]
         with mock_udp.request_count_lock:
             coalescing_requests_before = mock_udp.request_count
         mock_udp.response_delay_seconds = 0.1
@@ -1954,6 +1956,8 @@ def main() -> None:
         assert coalesced_answers == [(1000 + index, "203.0.113.8") for index in range(16)]
         assert coalescing_upstream_requests == 1, coalescing_upstream_requests
         cacheable_coalescing_upstream_requests = coalescing_upstream_requests
+        cache_coalesced_queries = runtime.info()["cache_coalesced_queries"] - cache_coalesced_before
+        assert cache_coalesced_queries > 0, cache_coalesced_queries
 
         with mock_udp.request_count_lock:
             uncached_coalescing_requests_before = mock_udp.request_count
@@ -3310,6 +3314,7 @@ def main() -> None:
         assert "dns_alternative_query_log_write_errors_total 0" in metrics
         assert "dns_alternative_cache_hits_total " in metrics
         assert "dns_alternative_cache_misses_total " in metrics
+        assert "dns_alternative_cache_coalesced_queries_total " in metrics
         assert "dns_alternative_cache_entries " in metrics
         assert 'dns_alternative_pool_targets{state="healthy"}' in metrics
         assert "example.test" not in metrics
@@ -3435,6 +3440,7 @@ def main() -> None:
             "upstream_cache_manual_clear_auth_audit_and_metrics": True,
             "concurrent_cache_miss_coalescing_udp_tcp": (
                 cacheable_coalescing_upstream_requests == 1
+                and cache_coalesced_queries > 0
                 and uncached_coalescing_upstream_requests == 1
                 and uncached_followup_requests == 2
             ),

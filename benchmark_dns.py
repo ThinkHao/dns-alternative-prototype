@@ -145,6 +145,7 @@ def _server_metrics_delta(before: dict, after: dict, protocol: str) -> dict:
         "counter_deltas": {
             "cache_hits": _counter_delta(before, after, "dns_alternative_cache_hits_total"),
             "cache_misses": _counter_delta(before, after, "dns_alternative_cache_misses_total"),
+            "cache_coalesced_queries": _counter_delta(before, after, "dns_alternative_cache_coalesced_queries_total"),
             "query_log_write_errors": _counter_delta(before, after, "dns_alternative_query_log_write_errors_total"),
             "upstream_results": {
                 upstream_transport: {

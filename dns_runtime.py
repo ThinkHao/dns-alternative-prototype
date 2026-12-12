@@ -858,6 +858,7 @@ class DnsRuntime:
         self._inflight_queries: dict[tuple, _InFlightDNSQuery] = {}
         self._cache_hits = 0
         self._cache_misses = 0
+        self._cache_coalesced_queries = 0
         self._server_offsets: dict[str, int] = {}
         self._upstream_server_failures: dict[tuple, tuple[int, float]] = {}
         self._upstream_server_stats: OrderedDict[tuple, dict] = OrderedDict()
@@ -1090,6 +1091,7 @@ class DnsRuntime:
             result["cache_entries"] = len(self._response_cache)
             result["cache_hits"] = self._cache_hits
             result["cache_misses"] = self._cache_misses
+            result["cache_coalesced_queries"] = self._cache_coalesced_queries
             health_state = {}
             for row in policies:
                 status = self._target_health.get(row["id"], {}) if self._health_configs.get(row["id"]) == self._probe_signature(row) else {}
@@ -2970,6 +2972,10 @@ class DnsRuntime:
             self._inflight_queries[key] = flight
             return flight, True
 
+    def _record_cache_coalesced_query(self) -> None:
+        with self._lock:
+            self._cache_coalesced_queries += 1
+
     def _complete_inflight_query(
         self, key: tuple, flight: _InFlightDNSQuery, response_wire: bytes | None,
     ) -> None:
@@ -3337,12 +3343,14 @@ class DnsRuntime:
                         if cached is not None:
                             if isinstance(cached, bytes):
                                 rcode = dns.rcode.to_text(cached[3] & 0x0F)
+                                self._record_cache_coalesced_query()
                                 self._log(client_ip, qname, qtype, "上游并发合并", route_name, rcode, (time.monotonic() - started) * 1000)
                                 return cached
                             self._echo_dnssec_ok(query, cached)
                             if clear_cached_ad:
                                 cached.flags &= ~dns.flags.AD
                             rcode = dns.rcode.to_text(cached.rcode())
+                            self._record_cache_coalesced_query()
                             self._log(client_ip, qname, qtype, "上游并发合并", route_name, rcode, (time.monotonic() - started) * 1000)
                             return cached.to_wire()
 
@@ -3364,6 +3372,7 @@ class DnsRuntime:
                             struct.pack_into("!H", shared_wire, 2, flags)
                         shared_response = bytes(shared_wire)
                         rcode = dns.rcode.to_text(shared_response[3] & 0x0F)
+                        self._record_cache_coalesced_query()
                         self._log(client_ip, qname, qtype, "上游并发合并", route_name, rcode, (time.monotonic() - started) * 1000)
                         return shared_response
             if flight_owner:
