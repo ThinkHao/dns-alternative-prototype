@@ -1688,7 +1688,8 @@ def main() -> None:
     assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
     assert "renderUpstreamTrend" in console_html and "latency_history" in console_html and "最近 5 分钟趋势" in console_html
-    assert "连续测试随机子域 probe-*.example.com. A（3 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
+    assert "测试同一批随机子域 probe-*.example.com. A（3 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
+    assert "答案一致性" in console_html and "mismatched_samples" in console_html and "已禁用自动测速排序" in console_html
     assert "function upstreamTestRecommendation" in console_html and "建议优先使用" in console_html and "建议复测后再调整" in console_html
     assert 'id="applyUpstreamTestOrderButton"' in console_html and "function applyUpstreamTestOrder" in console_html
     assert "未成功的地址保留在末尾作为回退" in console_html and "invalidateUpstreamTestOrder" in console_html
@@ -1939,12 +1940,52 @@ def main() -> None:
         status, upstream_test = _api(base, "/api/upstreams/test", {"name": "probe-only", "servers": [{"address": "127.0.0.1", "port": mock_port}]})
         assert status == 200 and upstream_test["ok"] and upstream_test["query"] == "probe-*.example.com. A"
         assert upstream_test["sample_count"] == 3
+        assert not upstream_test["consistency"]["applicable"] and upstream_test["consistency"]["status"] == "single_upstream"
         probe_result = upstream_test["results"][0]
         assert probe_result["server"] == f"127.0.0.1:{mock_port}"
         assert probe_result["ok"] and probe_result["reachable"] and probe_result["rcode"] == "NOERROR"
         assert probe_result["answer_count"] == 1 and probe_result["sample_count"] == 3 and probe_result["successful_samples"] == 3
         assert probe_result["latency_ms"] >= 0 and probe_result["median_latency_ms"] == probe_result["latency_ms"]
         assert probe_result["slowest_latency_ms"] >= probe_result["median_latency_ms"] and not probe_result["error"]
+
+        compared_names = {"198.51.100.61": [], "198.51.100.62": []}
+
+        def inconsistent_upstream_probe(query, _group, endpoint):
+            address = endpoint["address"]
+            compared_names[address].append(query.question[0].name.to_text())
+            response = dns.message.make_response(query)
+            response.authority.append(dns.rrset.from_text("example.com.", 30, "IN", "SOA", "ns.example.com. hostmaster.example.com. 1 3600 600 86400 30"))
+            if address == "198.51.100.61":
+                response.set_rcode(dns.rcode.NXDOMAIN)
+            return response
+
+        comparison_group = {
+            "name": "comparison-probe",
+            "transport": "udp",
+            "servers": [
+                {"address": "198.51.100.61", "port": 53},
+                {"address": "198.51.100.62", "port": 53},
+            ],
+        }
+        with patch.object(runtime, "_query_upstream", side_effect=inconsistent_upstream_probe):
+            inconsistent_probe = runtime.test_upstream_group(comparison_group)
+        consistency = inconsistent_probe["consistency"]
+        assert inconsistent_probe["ok"] and consistency["status"] == "inconsistent"
+        assert consistency["checked_samples"] == 3 and consistency["mismatched_samples"] == 3
+        assert compared_names["198.51.100.61"] == compared_names["198.51.100.62"]
+        assert len(set(compared_names["198.51.100.61"])) == 3
+        assert {item["rcode"] for item in consistency["mismatches"][0]["responses"]} == {"NXDOMAIN", "NOERROR"}
+
+        def ttl_only_upstream_probe(query, _group, endpoint):
+            response = dns.message.make_response(query)
+            ttl = 30 if endpoint["address"] == "198.51.100.61" else 90
+            response.answer.append(dns.rrset.from_text(query.question[0].name, ttl, "IN", "A", "192.0.2.53"))
+            return response
+
+        with patch.object(runtime, "_query_upstream", side_effect=ttl_only_upstream_probe):
+            ttl_only_probe = runtime.test_upstream_group(comparison_group)
+        assert ttl_only_probe["consistency"]["status"] == "consistent"
+        assert ttl_only_probe["consistency"]["consistent_samples"] == 3
 
         with patch.object(runtime, "_query_upstream", side_effect=lambda query, _group, _server: dns.message.make_response(query)):
             nodata_probe = runtime.test_upstream_group({"name": "nodata-probe", "transport": "udp", "servers": [{"address": "127.0.0.1", "port": mock_port}]})

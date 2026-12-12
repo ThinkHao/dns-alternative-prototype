@@ -916,7 +916,7 @@
       if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后测试上游。'; return; }
       button.disabled = true;
       resetUpstreamTestOrder();
-      resultEl.textContent = '正在对每台上游连续测试随机子域 probe-*.example.com. A（3 次）…';
+      resultEl.textContent = '正在对每台上游测试同一批随机子域 probe-*.example.com. A（3 次）…';
       try {
         const testedPayload = currentUpstreamPayload();
         const testedForm = JSON.stringify(testedPayload);
@@ -931,12 +931,22 @@
           const slowest = item.slowest_latency_ms == null ? '最慢 —' : `最慢 ${Number(item.slowest_latency_ms)} ms`;
           return `${item.server}：${state} · ${samples} · ${median} · ${slowest} · ${item.answer_count} 条应答${detail}`;
         }).join('\n');
-        resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count)}\n\n${details}`;
-        if (JSON.stringify(currentUpstreamPayload()) === testedForm && testedPayload.servers.length > 1 && result.results.length === testedPayload.servers.length && rankUpstreamTestResults(result.results, result.sample_count).length) {
+        const consistency = result.consistency || {};
+        const consistencySummary = consistency.applicable
+          ? `答案一致性 ${Number(consistency.consistent_samples || 0)}/${Number(consistency.checked_samples || 0)} 个可比样本${Number(consistency.unavailable_samples || 0) ? ` · ${Number(consistency.unavailable_samples)} 个样本无法比较` : ''}`
+          : '单上游组，无组内一致性对照';
+        const mismatchDetails = (consistency.mismatches || []).map(sample =>
+          `响应差异 ${sample.query}：${sample.responses.map(item => `${item.server} ${item.rcode}（${Number(item.answer_count || 0)} 条${item.answer_sample?.length ? `：${item.answer_sample.join(', ')}` : ''}）`).join('；')}`
+        ).join('\n');
+        resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count, consistency)}\n${consistencySummary}\n\n${details}${mismatchDetails ? `\n\n${mismatchDetails}` : ''}`;
+        const consistencyVerified = !consistency.applicable || (!Number(consistency.mismatched_samples || 0) && !Number(consistency.unavailable_samples || 0));
+        if (JSON.stringify(currentUpstreamPayload()) === testedForm && consistencyVerified && testedPayload.servers.length > 1 && result.results.length === testedPayload.servers.length && rankUpstreamTestResults(result.results, result.sample_count).length) {
           lastUpstreamTest = {transport:testedPayload.transport,servers:testedPayload.servers,results:result.results,sampleCount:result.sample_count};
           document.getElementById('applyUpstreamTestOrderButton').disabled = false;
         } else if (JSON.stringify(currentUpstreamPayload()) !== testedForm) {
           resultEl.textContent += '\n\n测速期间配置已变化；请重新测速后再按建议排序。';
+        } else if (!consistencyVerified) {
+          resultEl.textContent += '\n\n上游应答不一致或样本不足，已禁用自动测速排序；请先核对各上游的解析策略。';
         }
       } catch (testError) {
         resultEl.textContent = '';
@@ -957,7 +967,13 @@
         return reliability || Number(aItem.median_latency_ms) - Number(bItem.median_latency_ms) || a.index - b.index;
       });
     }
-    function upstreamTestRecommendation(results, sampleCount) {
+    function upstreamTestRecommendation(results, sampleCount, consistency = {}) {
+      if (consistency.applicable && Number(consistency.mismatched_samples || 0) > 0) {
+        return `检测到 ${Number(consistency.mismatched_samples)} 个同名探测应答不一致，暂不建议按延迟排序。`;
+      }
+      if (consistency.applicable && Number(consistency.unavailable_samples || 0) > 0) {
+        return '上游一致性样本不足，建议复测后再调整顺序。';
+      }
       const ranked = rankUpstreamTestResults(results, sampleCount);
       if (!ranked.length) return '没有成功解析的上游样本，暂不建议调整顺序。';
       const best = ranked[0].item;

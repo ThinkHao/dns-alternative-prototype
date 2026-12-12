@@ -2320,16 +2320,34 @@ class DnsRuntime:
         return last_servfail
 
     def test_upstream_group(self, group: dict) -> dict:
+        probe_qnames = tuple(f"probe-{secrets.token_hex(6)}.example.com." for _ in range(UPSTREAM_CONNECTIVITY_TEST_SAMPLES))
+
+        def signature(response: dns.message.Message) -> tuple:
+            sections = []
+            for rrsets in (response.answer, response.authority):
+                records = []
+                for rrset in rrsets:
+                    if rrset.rdtype == dns.rdatatype.OPT:
+                        continue
+                    records.append((
+                        rrset.name.to_text().lower(),
+                        int(rrset.rdclass),
+                        int(rrset.rdtype),
+                        tuple(sorted(rdata.to_text() for rdata in rrset)),
+                    ))
+                sections.append(tuple(sorted(records)))
+            return response.rcode(), tuple(sections)
+
         def check(server: dict) -> dict:
             label = server["address"] if group["transport"] == "doh" else f'{server["address"]}:{server["port"]}'
             latencies = []
             successful_samples = 0
             reachable_samples = 0
             errors = []
+            sample_responses = []
             rcode = ""
             answer_count = 0
-            for _ in range(UPSTREAM_CONNECTIVITY_TEST_SAMPLES):
-                qname = f"probe-{secrets.token_hex(6)}.example.com."
+            for qname in probe_qnames:
                 query = dns.message.make_query(qname, "A")
                 sample_started = time.monotonic()
                 try:
@@ -2338,12 +2356,24 @@ class DnsRuntime:
                     reachable_samples += 1
                     rcode = dns.rcode.to_text(response.rcode())
                     answer_count = sum(len(rrset) for rrset in response.answer)
+                    answer_sample = sorted(
+                        f"{rrset.name.to_text()} {dns.rdatatype.to_text(rrset.rdtype)} {rdata.to_text()}"
+                        for rrset in response.answer
+                        for rdata in rrset
+                    )[:4]
+                    sample_responses.append({
+                        "signature": signature(response),
+                        "rcode": rcode,
+                        "answer_count": sum(len(rrset) for rrset in response.answer),
+                        "answer_sample": answer_sample,
+                    })
                     sample_ok = response.rcode() in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN)
                     successful_samples += int(sample_ok)
                     if not sample_ok:
                         errors.append(f"DNS 返回 {rcode}")
                 except UPSTREAM_QUERY_ERRORS as exc:
                     latencies.append((time.monotonic() - sample_started) * 1000)
+                    sample_responses.append(None)
                     errors.append(f"{type(exc).__name__}: {str(exc)[:200]}")
 
             ordered_latencies = sorted(latencies)
@@ -2361,15 +2391,50 @@ class DnsRuntime:
                 "median_latency_ms": round(median_latency, 2) if median_latency is not None else None,
                 "slowest_latency_ms": round(slowest_latency, 2) if slowest_latency is not None else None,
                 "error": "; ".join(dict.fromkeys(errors))[:200],
+                "_sample_responses": sample_responses,
             }
 
         with ThreadPoolExecutor(max_workers=min(len(group["servers"]), 8)) as pool:
             results = list(pool.map(check, group["servers"]))
+        sample_responses_by_server = [result.pop("_sample_responses") for result in results]
+        mismatches = []
+        checked_samples = 0
+        unavailable_samples = 0
+        if len(results) > 1:
+            for sample_index, qname in enumerate(probe_qnames):
+                observations = [samples[sample_index] for samples in sample_responses_by_server]
+                if any(observation is None for observation in observations):
+                    unavailable_samples += 1
+                    continue
+                checked_samples += 1
+                if len({observation["signature"] for observation in observations}) > 1:
+                    mismatches.append({
+                        "query": qname,
+                        "responses": [
+                            {
+                                "server": result["server"],
+                                "rcode": observation["rcode"],
+                                "answer_count": observation["answer_count"],
+                                "answer_sample": observation["answer_sample"],
+                            }
+                            for result, observation in zip(results, observations)
+                        ],
+                    })
+        consistency = {
+            "applicable": len(results) > 1,
+            "status": "single_upstream" if len(results) < 2 else "inconsistent" if mismatches else "incomplete" if unavailable_samples else "consistent",
+            "checked_samples": checked_samples,
+            "consistent_samples": checked_samples - len(mismatches),
+            "mismatched_samples": len(mismatches),
+            "unavailable_samples": unavailable_samples,
+            "mismatches": mismatches,
+        }
         return {
             "query": "probe-*.example.com. A",
             "sample_count": UPSTREAM_CONNECTIVITY_TEST_SAMPLES,
             "transport": group["transport"],
             "ok": all(result["ok"] for result in results),
+            "consistency": consistency,
             "results": results,
         }
 
