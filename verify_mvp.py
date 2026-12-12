@@ -1741,6 +1741,7 @@ def main() -> None:
     assert "domain_consistency" in console_html and "业务域名校验条件已变化" in console_html and "业务域名答案" in console_html
     assert "答案一致性" in console_html and "mismatched_samples" in console_html and "difference_fields" in console_html and "Additional" in console_html and "已禁用自动测速排序" in console_html
     assert "function upstreamTestRecommendation" in console_html and "建议优先使用" in console_html and "建议复测后再调整" in console_html
+    assert "function upstreamDomainScopedRecommendation" in console_html and "仅包含此服务器的上游组" in console_html
     assert 'id="applyUpstreamTestOrderButton"' in console_html and "function applyUpstreamTestOrder" in console_html
     assert "未成功的地址保留在末尾作为回退" in console_html and "invalidateUpstreamTestOrder" in console_html
     assert "冷却中" in console_html and "健康上游不可用时回退" in console_html and "下次查询将探测" not in console_html

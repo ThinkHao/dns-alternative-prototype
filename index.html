@@ -992,7 +992,8 @@
           mismatched_samples: consistencyChecks.reduce((total, item) => total + Number(item.mismatched_samples || 0), 0),
           unavailable_samples: consistencyChecks.reduce((total, item) => total + Number(item.unavailable_samples || 0), 0),
         };
-        resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count, combinedConsistency)}\n${consistencySummary}${domainSummary ? `\n${domainSummary}` : ''}\n\n${details}${domainDetailsBlock}${mismatchDetails ? `\n\n${mismatchDetails}` : ''}`;
+        const domainScopedRecommendation = upstreamDomainScopedRecommendation(domainConsistency, consistency);
+        resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count, combinedConsistency)}${domainScopedRecommendation ? `\n\n${domainScopedRecommendation}` : ''}\n${consistencySummary}${domainSummary ? `\n${domainSummary}` : ''}\n\n${details}${domainDetailsBlock}${mismatchDetails ? `\n\n${mismatchDetails}` : ''}`;
         const consistencyVerified = consistencyChecks.every(item => !Number(item.mismatched_samples || 0) && !Number(item.unavailable_samples || 0));
         const configUnchanged = JSON.stringify(currentUpstreamPayload()) === testedForm;
         const parametersUnchanged = JSON.stringify({domain:document.getElementById('uTestDomain').value.trim(),type:document.getElementById('uTestType').value}) === testedParameters;
@@ -1041,6 +1042,15 @@
       return successful === total
         ? `建议优先使用 ${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）。`
         : `本次相对较优：${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）；建议复测后再调整。`;
+    }
+    function upstreamDomainScopedRecommendation(domainConsistency, probeConsistency) {
+      const probeNeedsReview = Number(probeConsistency?.mismatched_samples || 0) > 0 || Number(probeConsistency?.unavailable_samples || 0) > 0;
+      if (!probeNeedsReview || !domainConsistency?.applicable || Number(domainConsistency.checked_samples || 0) < 1 ||
+          Number(domainConsistency.mismatched_samples || 0) > 0 || Number(domainConsistency.unavailable_samples || 0) > 0) return '';
+      const fastest = (domainConsistency.results || []).filter(item => item.ok && item.latency_ms != null && Number.isFinite(Number(item.latency_ms)))
+        .sort((a, b) => Number(a.latency_ms) - Number(b.latency_ms))[0];
+      if (!fastest) return '';
+      return `业务域名建议：${domainConsistency.query} 的答案在各上游一致；当前最快为 ${fastest.server}（${Number(fastest.latency_ms).toFixed(1)} ms）。如要使用该线路，可新建仅包含此服务器的上游组，并添加仅匹配该域名的解析策略。`;
     }
     function updateOverviewPerformance(runtime, apiConnected, running) {
       const queryElement = document.getElementById('overviewQueryP95');
