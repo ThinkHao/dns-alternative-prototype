@@ -1048,6 +1048,20 @@ def _verify_runtime_log_timestamp_second_cache() -> None:
     assert parsed.tzinfo is not None and parsed.microsecond == 0
 
 
+def _verify_recursion_decision_cache() -> None:
+    runtime = object.__new__(DnsRuntime)
+    runtime.recursion_allow_networks = (ipaddress.ip_network("192.0.2.0/24"),)
+    dns_runtime._recursion_allowed_for_client.cache_clear()
+
+    assert runtime._recursion_allowed("192.0.2.25")
+    hits_before = dns_runtime._recursion_allowed_for_client.cache_info().hits
+    assert runtime._recursion_allowed("192.0.2.25")
+    assert dns_runtime._recursion_allowed_for_client.cache_info().hits == hits_before + 1
+    assert runtime._recursion_allowed("::ffff:192.0.2.25")
+    assert not runtime._recursion_allowed("203.0.113.25")
+    assert not runtime._recursion_allowed("invalid-client-ip")
+
+
 def _verify_empty_authoritative_zone_fast_path() -> None:
     runtime = object.__new__(DnsRuntime)
     runtime._query_config = lambda: {"zones_by_name": {}}
@@ -1657,6 +1671,7 @@ def _verify_policy_matching_skips_clock_without_temporal_rules() -> None:
 
 def main() -> None:
     _verify_runtime_log_timestamp_second_cache()
+    _verify_recursion_decision_cache()
     _verify_empty_authoritative_zone_fast_path()
     _verify_log_batch_deadline_race()
     _verify_query_log_batch_size()

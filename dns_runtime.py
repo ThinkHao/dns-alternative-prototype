@@ -52,6 +52,23 @@ def _parse_client_ip(client_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
     return ipaddress.ip_address(client_ip.split("%", 1)[0])
 
 
+@lru_cache(maxsize=4096)
+def _recursion_allowed_for_client(
+    recursion_allow_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+    client_ip: str,
+) -> bool:
+    try:
+        client = _parse_client_ip(client_ip)
+    except ValueError:
+        return False
+    addresses = (client, client.ipv4_mapped) if isinstance(client, ipaddress.IPv6Address) and client.ipv4_mapped else (client,)
+    return any(
+        address.version == network.version and address in network
+        for address in addresses
+        for network in recursion_allow_networks
+    )
+
+
 ACTIVE_STATUS = "启用"
 DEFAULT_GROUP = "default"
 DEFAULT_RECURSION_ALLOW_CIDRS = (
@@ -1477,14 +1494,7 @@ class DnsRuntime:
             return cache
 
     def _recursion_allowed(self, client_ip: str) -> bool:
-        try:
-            client = _parse_client_ip(client_ip)
-        except ipaddress.AddressValueError:
-            return False
-        addresses = [client]
-        if isinstance(client, ipaddress.IPv6Address) and client.ipv4_mapped:
-            addresses.append(client.ipv4_mapped)
-        return any(address.version == network.version and address in network for address in addresses for network in self.recursion_allow_networks)
+        return _recursion_allowed_for_client(self.recursion_allow_networks, client_ip)
 
     def _matching_zone(self, qname: str, config: dict | None = None) -> dict | None:
         config = config if config is not None else self._query_config()
@@ -2909,7 +2919,13 @@ class DnsRuntime:
         if cached is None:
             return None, matching_policies
         if isinstance(cached, bytes):
-            rcode = dns.rcode.to_text(cached[3] & 0x0F)
+            rcode_code = cached[3] & 0x0F
+            if rcode_code == dns.rcode.NOERROR:
+                rcode = "NOERROR"
+            elif rcode_code == dns.rcode.NXDOMAIN:
+                rcode = "NXDOMAIN"
+            else:
+                rcode = dns.rcode.to_text(rcode_code)
             self._log(client_ip, qname, qtype, "上游缓存命中", "默认上游", rcode, (time.monotonic() - started) * 1000)
             return cached, matching_policies
         if clear_cached_ad:
