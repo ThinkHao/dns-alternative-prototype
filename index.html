@@ -992,8 +992,9 @@
           mismatched_samples: consistencyChecks.reduce((total, item) => total + Number(item.mismatched_samples || 0), 0),
           unavailable_samples: consistencyChecks.reduce((total, item) => total + Number(item.unavailable_samples || 0), 0),
         };
+        const consistencyExplanation = upstreamConsistencyExplanation(consistency);
         const domainScopedRecommendation = upstreamDomainScopedRecommendation(domainConsistency, consistency);
-        resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count, combinedConsistency)}${domainScopedRecommendation ? `\n\n${domainScopedRecommendation}` : ''}\n${consistencySummary}${domainSummary ? `\n${domainSummary}` : ''}\n\n${details}${domainDetailsBlock}${mismatchDetails ? `\n\n${mismatchDetails}` : ''}`;
+        resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count, combinedConsistency)}${consistencyExplanation ? `\n\n${consistencyExplanation}` : ''}${domainScopedRecommendation ? `\n\n${domainScopedRecommendation}` : ''}\n${consistencySummary}${domainSummary ? `\n${domainSummary}` : ''}\n\n${details}${domainDetailsBlock}${mismatchDetails ? `\n\n${mismatchDetails}` : ''}`;
         const consistencyVerified = consistencyChecks.every(item => !Number(item.mismatched_samples || 0) && !Number(item.unavailable_samples || 0));
         const configUnchanged = JSON.stringify(currentUpstreamPayload()) === testedForm;
         const parametersUnchanged = JSON.stringify({domain:document.getElementById('uTestDomain').value.trim(),type:document.getElementById('uTestType').value}) === testedParameters;
@@ -1042,6 +1043,17 @@
       return successful === total
         ? `建议优先使用 ${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）。`
         : `本次相对较优：${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）；建议复测后再调整。`;
+    }
+    function upstreamConsistencyExplanation(consistency) {
+      const mismatches = Array.isArray(consistency?.mismatches) ? consistency.mismatches : [];
+      const negativeResponseDiffers = mismatches.some(sample => {
+        const responses = Array.isArray(sample.responses) ? sample.responses : [];
+        return responses.some(item => item.rcode === 'NXDOMAIN') &&
+          responses.some(item => item.rcode === 'NOERROR' && Number(item.answer_count || 0) === 0);
+      });
+      return negativeResponseDiffers
+        ? '诊断：同名查询出现 NXDOMAIN 与 NOERROR（Answer 为空，NODATA）两种响应。两边都没有返回所查记录，但对域名是否存在的判断不同；请核对通配符、过滤规则或上游解析策略。要按业务域名选择线路，请填写实际域名进行对照测试。'
+        : '';
     }
     function upstreamDomainScopedRecommendation(domainConsistency, probeConsistency) {
       const probeNeedsReview = Number(probeConsistency?.mismatched_samples || 0) > 0 || Number(probeConsistency?.unavailable_samples || 0) > 0;
