@@ -140,12 +140,16 @@ def parse_proxy_v2_header(payload: bytes, expected_protocol: int, trusted_peer_i
 _NOW_TEXT_LOCAL = threading.local()
 
 
-def now_text() -> str:
+def now_text_and_epoch() -> tuple[str, int]:
     current_second = int(time.time())
     if getattr(_NOW_TEXT_LOCAL, "second", None) != current_second:
         _NOW_TEXT_LOCAL.second = current_second
         _NOW_TEXT_LOCAL.value = datetime.fromtimestamp(current_second, timezone.utc).astimezone().isoformat(timespec="seconds")
-    return _NOW_TEXT_LOCAL.value
+    return _NOW_TEXT_LOCAL.value, current_second
+
+
+def now_text() -> str:
+    return now_text_and_epoch()[0]
 
 
 class _AddressFamilyMixin:
@@ -2811,7 +2815,8 @@ class DnsRuntime:
         return cached.to_wire(), matching_policies
 
     def _log(self, client_ip: str, qname: str, qtype: str, action: str, target: str, rcode: str, elapsed_ms: float) -> None:
-        values = (client_ip, qname, qtype, action, target, rcode, round(elapsed_ms, 2), now_text())
+        created_at, created_at_epoch = now_text_and_epoch()
+        values = (client_ip, qname, qtype, action, target, rcode, round(elapsed_ms, 2), created_at, created_at_epoch)
         with self._log_lock:
             accepting = self._log_accepting
             if accepting:
@@ -2868,10 +2873,10 @@ class DnsRuntime:
     def _write_log_batch(self, batch: list[tuple]) -> None:
         try:
             with self._connect() as db:
-                insert_sql = "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES"
+                insert_sql = "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at,created_at_epoch) VALUES"
                 for offset in range(0, len(batch), DNS_QUERY_LOG_INSERT_CHUNK_SIZE):
                     rows = batch[offset:offset + DNS_QUERY_LOG_INSERT_CHUNK_SIZE]
-                    placeholders = ",".join(["(?,?,?,?,?,?,?,?)"] * len(rows))
+                    placeholders = ",".join(["(?,?,?,?,?,?,?,?,?)"] * len(rows))
                     values = tuple(value for row in rows for value in row)
                     db.execute(insert_sql + placeholders, values)
                 if self.query_log_retention_limit:

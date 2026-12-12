@@ -245,10 +245,34 @@ def init_db() -> None:
                 target TEXT NOT NULL,
                 rcode TEXT NOT NULL,
                 latency_ms REAL NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                created_at_epoch REAL NOT NULL DEFAULT 0
             );
             """
         )
+        query_log_columns = {row[1] for row in db.execute("PRAGMA table_info(query_logs)")}
+        if "created_at_epoch" not in query_log_columns:
+            db.execute("ALTER TABLE query_logs ADD COLUMN created_at_epoch REAL NOT NULL DEFAULT 0")
+        local_timezone = datetime.now().astimezone().tzinfo
+        last_query_log_id = 0
+        while rows := db.execute(
+            "SELECT id,created_at FROM query_logs WHERE id>? AND created_at_epoch=0 ORDER BY id LIMIT 1000",
+            (last_query_log_id,),
+        ).fetchall():
+            last_query_log_id = rows[-1]["id"]
+            migrated_epochs = []
+            for row in rows:
+                try:
+                    created_at = datetime.fromisoformat(row["created_at"])
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=local_timezone)
+                    epoch = created_at.timestamp()
+                except (TypeError, ValueError, OverflowError, OSError):
+                    continue
+                if epoch:
+                    migrated_epochs.append((epoch, row["id"]))
+            if migrated_epochs:
+                db.executemany("UPDATE query_logs SET created_at_epoch=? WHERE id=?", migrated_epochs)
         upstream_columns = {row[1] for row in db.execute("PRAGMA table_info(upstream_groups)")}
         if "transport" not in upstream_columns:
             db.execute("ALTER TABLE upstream_groups ADD COLUMN transport TEXT NOT NULL DEFAULT 'udp'")
@@ -294,6 +318,7 @@ def init_db() -> None:
             )
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_default_upstream ON upstream_groups(is_default) WHERE is_default=1")
         db.execute("CREATE INDEX IF NOT EXISTS query_logs_created_at ON query_logs(id DESC)")
+        db.execute("CREATE INDEX IF NOT EXISTS query_logs_created_at_epoch ON query_logs(created_at_epoch)")
         db.execute("CREATE INDEX IF NOT EXISTS zone_records_owner ON zone_records(zone_id, owner, type)")
         db.execute("CREATE INDEX IF NOT EXISTS zone_history_zone ON zone_history(zone_id, id DESC)")
         zone_columns = {row[1] for row in db.execute("PRAGMA table_info(zones)")}
@@ -760,34 +785,51 @@ def query_analytics(hours: int) -> dict:
         RUNTIME.flush_logs()
     now = datetime.now().astimezone()
     cutoff = now - timedelta(hours=hours)
+    cutoff_epoch = cutoff.timestamp()
+    now_epoch = now.timestamp()
     with connect() as db:
-        sql = "SELECT client_ip,qname,rcode,action,created_at FROM query_logs ORDER BY id DESC"
+        sql = "SELECT client_ip,qname,rcode,action,created_at,created_at_epoch FROM query_logs ORDER BY id DESC"
         params: tuple[object, ...] = ()
         if QUERY_LOG_RETENTION_LIMIT:
             sql += " LIMIT ?"
             params = (QUERY_LOG_RETENTION_LIMIT,)
+        else:
+            retained_scanned = db.execute("SELECT COUNT(*) FROM query_logs").fetchone()[0]
+            sql = (
+                "SELECT client_ip,qname,rcode,action,created_at,created_at_epoch FROM query_logs "
+                "WHERE (created_at_epoch BETWEEN ? AND ?) OR created_at_epoch=0"
+            )
+            params = (cutoff_epoch, now_epoch)
         cursor = db.execute(sql, params)
-        retained_scanned = 0
+        if QUERY_LOG_RETENTION_LIMIT:
+            retained_scanned = 0
         query_count = 0
         blocked_count = 0
         domain_counts: Counter[str] = Counter()
         client_counts: Counter[str] = Counter()
         response_counts: Counter[str] = Counter()
         while rows := cursor.fetchmany(1000):
-            retained_scanned += len(rows)
+            if QUERY_LOG_RETENTION_LIMIT:
+                retained_scanned += len(rows)
             for row in rows:
-                try:
-                    created_at = datetime.fromisoformat(row["created_at"])
-                except (TypeError, ValueError):
-                    continue
-                if created_at.tzinfo is None:
-                    created_at = created_at.replace(tzinfo=now.tzinfo)
-                if cutoff <= created_at.astimezone(now.tzinfo) <= now:
-                    query_count += 1
-                    blocked_count += row["action"] in {"策略拦截", "威胁域名拦截", "递归访问控制拒绝"}
-                    domain_counts[row["qname"]] += 1
-                    client_counts[row["client_ip"]] += 1
-                    response_counts[row["rcode"]] += 1
+                epoch = row["created_at_epoch"]
+                if epoch:
+                    if not cutoff_epoch <= epoch <= now_epoch:
+                        continue
+                else:
+                    try:
+                        created_at = datetime.fromisoformat(row["created_at"])
+                    except (TypeError, ValueError):
+                        continue
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=now.tzinfo)
+                    if not cutoff <= created_at.astimezone(now.tzinfo) <= now:
+                        continue
+                query_count += 1
+                blocked_count += row["action"] in {"策略拦截", "威胁域名拦截", "递归访问控制拒绝"}
+                domain_counts[row["qname"]] += 1
+                client_counts[row["client_ip"]] += 1
+                response_counts[row["rcode"]] += 1
     return {
         "hours": hours,
         "window_start": cutoff.isoformat(timespec="seconds"),

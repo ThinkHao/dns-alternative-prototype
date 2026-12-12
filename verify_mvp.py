@@ -978,16 +978,32 @@ def _verify_query_log_retention() -> None:
         db = sqlite3.connect(db_path)
         try:
             db.execute("CREATE TABLE query_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, client_ip TEXT, qname TEXT, qtype TEXT, action TEXT, target TEXT, rcode TEXT, latency_ms REAL, created_at TEXT)")
+            legacy_stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            db.execute(
+                "INSERT INTO query_logs(client_ip,qname,qtype,action,target,rcode,latency_ms,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("192.0.2.9", "legacy.example.test", "A", "测试", "192.0.2.2", "NOERROR", 1.0, legacy_stamp),
+            )
             db.commit()
         finally:
             db.close()
+        original_db_path = server.DB_PATH
+        try:
+            server.DB_PATH = db_path
+            server.init_db()
+            with server.connect() as db:
+                legacy_epoch = db.execute("SELECT created_at_epoch FROM query_logs WHERE qname='legacy.example.test'").fetchone()[0]
+                assert abs(legacy_epoch - datetime.fromisoformat(legacy_stamp).timestamp()) < 1
+                assert db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='query_logs_created_at_epoch'").fetchone()
+        finally:
+            server.DB_PATH = original_db_path
         runtime = object.__new__(DnsRuntime)
         runtime.db_path = db_path
         runtime.query_log_retention_limit = 3
         runtime._lock = threading.Lock()
         runtime._query_log_write_errors = 0
         stamp = server.now_text()
-        batch = [("192.0.2.1", f"retention-{index}.example.test", "A", "测试", "192.0.2.2", "NOERROR", 1.0, stamp) for index in range(205)]
+        epoch = int(datetime.fromisoformat(stamp).timestamp())
+        batch = [("192.0.2.1", f"retention-{index}.example.test", "A", "测试", "192.0.2.2", "NOERROR", 1.0, stamp, epoch) for index in range(205)]
         runtime._write_log_batch(batch)
         with runtime._connect() as db:
             names = [row[0] for row in db.execute("SELECT qname FROM query_logs ORDER BY id")]
