@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -20,6 +21,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 import dns.inet
+import dns.flags
 import dns.message
 import dns.query
 import dns.rcode
@@ -286,6 +288,124 @@ def _run_reused_udp(args: argparse.Namespace, query_name, query_type: int) -> tu
             sock.close()
 
 
+class _AsyncUDPProtocol(asyncio.DatagramProtocol):
+    def __init__(self) -> None:
+        self.transport: asyncio.DatagramTransport | None = None
+        self.pending: dict[int, asyncio.Future[tuple[bytes, float]]] = {}
+        self.next_id = secrets.randbelow(1 << 16)
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, _address) -> None:
+        if len(data) < 2:
+            return
+        future = self.pending.get(int.from_bytes(data[:2], "big"))
+        if future is not None and not future.done():
+            future.set_result((data, time.perf_counter()))
+
+    def allocate_id(self) -> int:
+        for _ in range(1 << 16):
+            query_id = self.next_id
+            self.next_id = (self.next_id + 1) & 0xFFFF
+            if query_id not in self.pending:
+                return query_id
+        raise RuntimeError("all DNS transaction IDs are in use")
+
+
+async def _async_udp_request(
+    protocol: _AsyncUDPProtocol,
+    remote_addr: tuple,
+    query_name: str,
+    query_type: int,
+    timeout: float,
+    *,
+    edns: bool = False,
+) -> tuple[float, str | None, str | None]:
+    loop = asyncio.get_running_loop()
+    started = time.perf_counter()
+    query_id = protocol.allocate_id()
+    query = dns.message.make_query(query_name, query_type)
+    query.id = query_id
+    if edns:
+        query.use_edns(edns=0, payload=1232)
+    future = loop.create_future()
+    protocol.pending[query_id] = future
+    try:
+        if protocol.transport is None:
+            raise OSError("UDP transport is not ready")
+        protocol.transport.sendto(query.to_wire(), remote_addr)
+        data, completed_at = await asyncio.wait_for(future, timeout=timeout)
+        response = dns.message.from_wire(data)
+        if (
+            response.id != query_id
+            or not response.flags & dns.flags.QR
+            or response.question != query.question
+        ):
+            raise ValueError("invalid DNS response")
+        return (completed_at - started) * 1000, dns.rcode.to_text(response.rcode()), None
+    except Exception as exc:
+        return (time.perf_counter() - started) * 1000, None, type(exc).__name__
+    finally:
+        protocol.pending.pop(query_id, None)
+
+
+async def _run_async_udp(
+    args: argparse.Namespace,
+    query_name,
+    query_type: int,
+) -> tuple[list[tuple[float, str | None, str | None]], int, float]:
+    worker_count = min(args.concurrency, args.queries)
+    family = dns.inet.af_for_address(args.server)
+    local_host = "::" if family == socket.AF_INET6 else "0.0.0.0"
+    loop = asyncio.get_running_loop()
+    protocol = _AsyncUDPProtocol()
+    try:
+        transport, _ = await loop.create_datagram_endpoint(
+            lambda: protocol,
+            local_addr=(local_host, 0),
+            family=family,
+        )
+    except OSError as exc:
+        return [(0.0, None, type(exc).__name__)] * args.queries, args.warmup, 0.0
+
+    remote_addr = (args.server, args.port)
+    try:
+        warmup_failures = 0
+        for index in range(args.warmup):
+            sample = await _async_udp_request(
+                protocol,
+                remote_addr,
+                query_name(index, warmup=True),
+                query_type,
+                args.timeout,
+                edns=args.edns,
+            )
+            warmup_failures += sample[2] is not None
+
+        started = time.perf_counter()
+
+        async def run_worker(worker_index: int) -> list[tuple[float, str | None, str | None]]:
+            return [
+                await _async_udp_request(
+                    protocol,
+                    remote_addr,
+                    query_name(index),
+                    query_type,
+                    args.timeout,
+                    edns=args.edns,
+                )
+                for index in range(worker_index, args.queries, worker_count)
+            ]
+
+        worker_results = await asyncio.gather(*(run_worker(index) for index in range(worker_count)))
+        duration = time.perf_counter() - started
+        samples = [sample for group in worker_results for sample in group]
+        return samples, warmup_failures, duration
+    finally:
+        transport.close()
+
+
 def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
     metrics_before = _read_metrics(args.metrics_url, args.metrics_ca, args.metrics_insecure) if args.metrics_url else None
     query_type = dns.rdatatype.from_text(args.type)
@@ -300,6 +420,8 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
 
     if protocol == "tcp" and args.tcp_connection == "reuse":
         samples, warmup_failures, duration = _run_reused_tcp(args, query_name, query_type)
+    elif protocol == "udp" and args.udp_engine == "asyncio":
+        samples, warmup_failures, duration = asyncio.run(_run_async_udp(args, query_name, query_type))
     elif protocol == "udp" and args.udp_socket == "reuse":
         samples, warmup_failures, duration = _run_reused_udp(args, query_name, query_type)
     else:
@@ -328,8 +450,9 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         "protocol": protocol.upper(),
         "tcp_connection_mode": args.tcp_connection if protocol == "tcp" else "not-applicable",
         "tcp_connection_setup_included": protocol == "tcp" and args.tcp_connection == "new",
-        "udp_socket_mode": args.udp_socket if protocol == "udp" else "not-applicable",
-        "udp_socket_setup_included": protocol == "udp" and args.udp_socket == "new",
+        "udp_engine": args.udp_engine if protocol == "udp" else "not-applicable",
+        "udp_socket_mode": "async-shared" if protocol == "udp" and args.udp_engine == "asyncio" else args.udp_socket if protocol == "udp" else "not-applicable",
+        "udp_socket_setup_included": protocol == "udp" and args.udp_engine == "threaded" and args.udp_socket == "new",
         "query": f"{args.name} {args.type.upper()}",
         "edns": args.edns,
         "queries": args.queries,
@@ -362,6 +485,7 @@ def main() -> int:
     parser.add_argument("--protocol", choices=("udp", "tcp", "both"), default="both")
     parser.add_argument("--tcp-connection", choices=("new", "reuse"), default="new", help="open one connection per query or reuse one per worker")
     parser.add_argument("--udp-socket", choices=("new", "reuse"), default="new", help="open one socket per query or reuse one socket per worker")
+    parser.add_argument("--udp-engine", choices=("threaded", "asyncio"), default="threaded", help="use a high-concurrency asyncio client with one shared UDP socket")
     parser.add_argument("--queries", type=_positive_int, default=1000)
     parser.add_argument("--concurrency", type=_positive_int, default=16)
     parser.add_argument("--warmup", type=int, default=12)
@@ -376,6 +500,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.port < 1 or args.port > 65535:
         parser.error("--port must be between 1 and 65535")
+    if args.udp_engine == "asyncio" and args.concurrency > (1 << 16) - 1:
+        parser.error("--concurrency must not exceed 65535 with --udp-engine asyncio")
     if args.warmup < 0 or args.timeout <= 0:
         parser.error("--warmup must be non-negative and --timeout must be positive")
     if args.metrics_ca and not args.metrics_url:

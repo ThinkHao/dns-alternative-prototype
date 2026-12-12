@@ -343,6 +343,27 @@ def main() -> None:
                 text=True,
                 timeout=20,
             )
+            async_udp_port_start = len(observed_udp_ports)
+            async_udp_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("benchmark_dns.py")),
+                    "--server", "127.0.0.1",
+                    "--port", str(runtime.port),
+                    "--protocol", "udp",
+                    "--udp-engine", "asyncio",
+                    "--queries", "128",
+                    "--concurrency", "128",
+                    "--warmup", "2",
+                    "--name", "async-bench.example.test",
+                    "--unique-names",
+                    "--type", "A",
+                    "--edns",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
         finally:
             metrics_server.shutdown()
             metrics_server.server_close()
@@ -420,14 +441,25 @@ def main() -> None:
         assert not reused_udp_reports[0]["udp_socket_setup_included"]
         assert reused_udp_reports[0]["success"] == 32 and not reused_udp_reports[0]["errors"]
         assert reused_udp_reports[0]["rcode_counts"] == {"NOERROR": 32}
-        assert len(observed_udp_ports) == 34
-        assert len(set(observed_udp_ports)) == 4
+        assert async_udp_result.returncode == 0, async_udp_result.stderr or async_udp_result.stdout
+        async_udp_reports = [json.loads(line) for line in async_udp_result.stdout.splitlines()]
+        assert len(async_udp_reports) == 1
+        async_udp_report = async_udp_reports[0]
+        assert async_udp_report["udp_engine"] == "asyncio"
+        assert async_udp_report["udp_socket_mode"] == "async-shared"
+        assert not async_udp_report["udp_socket_setup_included"]
+        assert async_udp_report["edns"] and async_udp_report["success"] == 128 and not async_udp_report["errors"]
+        assert async_udp_report["warmup_failures"] == 0
+        assert async_udp_report["rcode_counts"] == {"NOERROR": 128}
+        assert len(observed_udp_ports) == 34 + 130
+        assert len(set(observed_udp_ports[:34])) == 4
+        assert len(set(observed_udp_ports[async_udp_port_start:])) == 1
         assert all(report["unique_names"] for report in reports)
         assert all(report["success"] == 32 and not report["errors"] for report in reports)
         assert all(report["rcode_counts"] == {"NOERROR": 32} for report in reports)
-        assert len(observed_names) == 283
+        assert len(observed_names) == 413
         assert len(set(observed_names)) == len(observed_names)
-        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "parallel_tcp_connection_reuse": True, "cached_tcp_queries_bypass_worker_dispatch": True, "insecure_metrics_tls": True}, ensure_ascii=False))
+        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "async_udp_concurrency": 128, "parallel_tcp_connection_reuse": True, "cached_tcp_queries_bypass_worker_dispatch": True, "insecure_metrics_tls": True}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

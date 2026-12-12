@@ -434,6 +434,12 @@ python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol tcp --tcp-connec
 python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol udp --udp-socket new --queries 1000 --concurrency 16 --warmup 12 --name example.com --type A
 python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol udp --udp-socket reuse --queries 1000 --concurrency 16 --warmup 12 --name example.com --type A
 
+# 高并发热路径：asyncio 在一个 UDP socket 上保持多个查询同时在途
+python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol udp --udp-engine asyncio --queries 100000 --concurrency 128 --warmup 128 --timeout 5 --name example.com --type A --metrics-url http://127.0.0.1:8765/metrics
+
+# 冷路径近似测试：使用受控测试域名下的随机唯一子域名
+python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol udp --udp-engine asyncio --queries 1000 --concurrency 32 --warmup 0 --timeout 5 --name example.com --type A --unique-names --metrics-url http://127.0.0.1:8765/metrics
+
 # 模拟常见 EDNS0 客户端（空 OPT，UDP payload 1232）
 python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol both --queries 1000 --concurrency 16 --warmup 12 --name example.com --type A --edns
 
@@ -449,6 +455,8 @@ python benchmark_dns.py --server 172.20.19.113 --port 53 --protocol udp --querie
 # 临时测试且保持证书未受信任时，可仅对指标请求跳过证书和主机名校验
 python benchmark_dns.py --server 172.20.19.113 --port 53 --protocol udp --queries 100 --concurrency 8 --warmup 1 --name example.com --type A --metrics-url https://172.20.19.113/metrics --metrics-insecure
 ```
+
+`--udp-engine asyncio` 使用一个共享 UDP socket，并发维护最多 `--concurrency` 个在途请求，仅作用于 UDP；`--udp-socket` 只用于默认的 threaded 引擎。DNS transaction ID 为 16-bit，因此此模式并发上限为 65,535。建议从 32–128 并发逐步增加；容量结果必须确认 `errors` 为空，并结合服务端 handler、worker、缓存与队列指标。高并发压测也会受客户端 CPU 和 socket 收包能力限制，客户端出现超时不能据此判定服务端容量。
 
 脚本逐协议输出 JSON，包括成功数、RCODE、QPS、P50/P95/P99 和最大延迟。`--metrics-url` 可在同一结果中附加 DNS 查询、handler、worker 调度、上游等待直方图增量、上游结果计数、缓存计数及队列水位；采集请求直接访问该 URL，不使用系统代理设置。worker 调度指标只统计进入 worker 池的查询；UDP、DNS/TCP 与 DoT 的直接缓存命中会被排除。HTTPS 默认使用系统证书信任校验；遇到自签证书时，`--metrics-ca` 可仅为本次采集追加指定 CA，系统信任库不变，主机名仍须与证书匹配。仅在临时测试且接受中间人风险时，`--metrics-insecure` 可只对指标请求跳过证书和主机名校验，不能与 `--metrics-ca` 同时使用。服务端指标窗口包含预热请求，也可能包含同时发生的其他客户端流量；均值由 Prometheus 直方图 sum/count 增量计算；P95 是桶上界，不是精确分位数，worker 调度计数在复用 TCP 时也不等于 DNS 查询数。`--edns` 会附加一个无选项的 EDNS0 OPT 记录和 1232 字节 payload，用于测量常见 EDNS 客户端路径。TCP 的 `--tcp-connection new` 会将每次建连时间计入查询延迟；`reuse` 会由每个 worker 并行建立并复用一条连接，准备阶段的建连与预热不计入查询耗时，避免串行预建连接造成空闲等待。UDP 的 `--udp-socket new` 每次查询创建 socket，`reuse` 则由每个 worker 复用一个 UDP socket。对照 `new` 与 `reuse` 可估计客户端连接或 socket 创建的影响，服务端仍按真实链路处理请求。上游耗时按传输类型聚合，不带域名、客户端或上游地址标签。`--unique-names` 为每个请求生成不同的随机子域名，减少缓存命中，用于近似观察上游未命中路径。示例中的 `example.com` 应替换为你控制的测试域名；请求会进入真实 DNS 链路并写入查询日志，确认测试范围后再限制请求量，只在测试实例运行。
 
