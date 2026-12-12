@@ -930,6 +930,7 @@ class DnsRuntime:
         self._log_accepting = False
         self._log_thread: threading.Thread | None = None
         self._query_log_write_errors = 0
+        self._query_log_dropped = 0
         self._response_cache: OrderedDict[tuple, tuple[bytes, tuple[int, ...], float, float]] = OrderedDict()
         self._authoritative_cache_lock = threading.Lock()
         self._authoritative_response_cache: dict[tuple, tuple[bytes, tuple[int, ...], float, float]] = {}
@@ -1167,6 +1168,7 @@ class DnsRuntime:
         with self._lock:
             result["query_log_queue_depth"] = self._log_queue.qsize()
             result["query_log_write_errors"] = self._query_log_write_errors
+            result["query_log_dropped"] = self._query_log_dropped
             result["cache_entries"] = len(self._response_cache)
             result["cache_hits"] = self._cache_hits
             result["cache_misses"] = self._cache_misses
@@ -3124,14 +3126,20 @@ class DnsRuntime:
     def _log(self, client_ip: str, qname: str, qtype: str, action: str, target: str, rcode: str, elapsed_ms: float) -> None:
         created_at, created_at_epoch = now_text_and_epoch()
         values = (client_ip, qname, qtype, action, target, rcode, round(elapsed_ms, 2), created_at, created_at_epoch)
+        dropped = False
         with self._log_lock:
             accepting = self._log_accepting
             if accepting:
-                self._log_queue.put(("log", values))
+                try:
+                    self._log_queue.put_nowait(("log", values))
+                except queue.Full:
+                    dropped = True
         if not accepting:
             self._write_log_batch([values])
         with self._lock:
             self._query_count += 1
+            if dropped:
+                self._query_log_dropped += 1
 
     def flush_logs(self, timeout: float = 5.0) -> bool:
         done = threading.Event()

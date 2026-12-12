@@ -155,6 +155,7 @@
     .preview-line { display: flex; justify-content: space-between; gap: 12px; padding: 10px 11px; font-size: 10px; border-bottom: 1px solid #edf0f3; }
     .preview-line:last-child { border-bottom: 0; }
     .preview-line span:first-child { color: var(--muted); }
+    .preview-line strong.warn { color: #b36b00; }
     .preview-tabs { display: flex; gap: 6px; margin-top: 13px; }
     .preview-tabs button { border: 1px solid var(--line); border-radius: 6px; background: #fff; padding: 7px 10px; color: var(--muted); cursor: pointer; font: inherit; font-size: 10px; }
     .preview-tabs button.active { color: var(--blue); border-color: #b8d0f7; background: #f2f7ff; }
@@ -212,6 +213,7 @@
               <div class="preview-line"><span>监听地址</span><strong id="overviewListener">—</strong></div>
               <div class="preview-line"><span>服务状态</span><strong id="overviewListenerStatus">等待 API</strong></div>
               <div class="preview-line"><span>本次启动已处理查询</span><strong id="overviewQueryCount">—</strong></div>
+              <div class="preview-line"><span title="当前等待写入的日志条数 / 本次启动以来因队列已满而跳过的日志条数。丢弃日志用于保护 DNS 响应不被 SQLite 写入阻塞。">查询日志待写 / 丢弃</span><strong id="overviewLogQueue">—</strong></div>
               <div class="preview-line"><span>当前上游缓存条目</span><strong id="overviewCacheEntries">—</strong></div>
               <div class="preview-line"><span title="命中率 = 命中 ÷ (命中 + 未命中)；仅统计本次启动以来的上游响应缓存，不含权威缓存。">上游响应缓存命中率（本次启动）</span><strong id="overviewCacheHitRate">—</strong></div>
               <div class="preview-line"><span title="同一 DNS 查询在缓存尚未返回期间加入现有请求并共享其响应；累计统计本次启动以来成功合并的请求。">同域并发合并请求（本次启动）</span><strong id="overviewCacheCoalescedQueries">—</strong></div>
@@ -746,6 +748,11 @@
       document.getElementById('overviewListener').textContent = runtime.endpoint || (authNeedsLogin ? '登录后显示' : '—');
       document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? apiUnavailable : running ? '运行中' : '已停止';
       document.getElementById('overviewCacheEntries').textContent = window.apiConnected ? Number(runtime.cache_entries || 0).toLocaleString('zh-CN') : '—';
+      const logQueueDepth = Number(runtime.query_log_queue_depth || 0);
+      const logDropped = Number(runtime.query_log_dropped || 0);
+      const logQueueElement = document.getElementById('overviewLogQueue');
+      logQueueElement.textContent = window.apiConnected ? `${logQueueDepth.toLocaleString('zh-CN')} / ${logDropped.toLocaleString('zh-CN')}` : '—';
+      logQueueElement.classList.toggle('warn', window.apiConnected && logDropped > 0);
       updateOverviewPerformance(runtime, window.apiConnected, running);
       document.getElementById('clearCacheButton').disabled = !window.apiConnected || !running;
       document.getElementById('overviewDnsTransports').textContent = window.apiConnected && runtime.transports?.length ? runtime.transports.map(value => value.toUpperCase()).join(' / ') : '—';
@@ -1167,6 +1174,11 @@
         document.getElementById('overviewListener').textContent = runtime.endpoint || (authNeedsLogin ? '登录后显示' : '—');
         document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? apiUnavailable : running ? '运行中' : '已停止';
         document.getElementById('overviewCacheEntries').textContent = window.apiConnected ? Number(runtime.cache_entries || 0).toLocaleString('zh-CN') : '—';
+        const logQueueDepth = Number(runtime.query_log_queue_depth || 0);
+        const logDropped = Number(runtime.query_log_dropped || 0);
+        const logQueueElement = document.getElementById('overviewLogQueue');
+        logQueueElement.textContent = window.apiConnected ? `${logQueueDepth.toLocaleString('zh-CN')} / ${logDropped.toLocaleString('zh-CN')}` : '—';
+        logQueueElement.classList.toggle('warn', window.apiConnected && logDropped > 0);
         updateOverviewPerformance(runtime, window.apiConnected, running);
         document.getElementById('clearCacheButton').disabled = !window.apiConnected || !running;
         document.getElementById('overviewDnsTransports').textContent = window.apiConnected && runtime.transports?.length ? runtime.transports.map(value => value.toUpperCase()).join(' / ') : '—';

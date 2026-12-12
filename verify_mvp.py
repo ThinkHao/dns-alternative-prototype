@@ -1139,6 +1139,31 @@ def _verify_query_log_retention() -> None:
         assert count == 5 and runtime._query_log_write_errors == 0
 
 
+def _verify_query_log_queue_overflow_is_nonblocking() -> None:
+    runtime = object.__new__(DnsRuntime)
+    runtime._log_queue = queue.Queue(maxsize=1)
+    runtime._log_queue.put_nowait(("log", None))
+    runtime._log_lock = threading.Lock()
+    runtime._log_accepting = True
+    runtime._lock = threading.Lock()
+    runtime._query_log_dropped = 0
+    runtime._query_count = 0
+
+    def unexpected_write(_batch):
+        raise AssertionError("a full query log queue must not fall back to synchronous SQLite writes")
+
+    runtime._write_log_batch = unexpected_write
+    worker = threading.Thread(
+        target=runtime._log,
+        args=("192.0.2.1", "backpressure.example.test", "A", "测试", "192.0.2.2", "NOERROR", 1.0),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=1)
+    assert not worker.is_alive(), "DNS request thread blocked while the query log queue was full"
+    assert runtime._query_log_dropped == 1 and runtime._query_count == 1
+
+
 def _verify_runtime_log_timestamp_second_cache() -> None:
     original_time = dns_runtime.time.time
     fixed_second = 1_700_000_000
@@ -1796,6 +1821,7 @@ def main() -> None:
     _verify_policy_matching_skips_clock_without_temporal_rules()
     _verify_legacy_migration()
     _verify_query_log_retention()
+    _verify_query_log_queue_overflow_is_nonblocking()
     server.init_db()
     _verify_udp_worker_pool()
     _verify_tcp_worker_pool()
@@ -3466,6 +3492,8 @@ def main() -> None:
         assert 'dns_alternative_dns_worker_backpressure_wait_seconds_total{transport="tcp"} ' in metrics
         assert "dns_alternative_query_log_queue_depth 0" in metrics
         assert "dns_alternative_query_log_write_errors_total 0" in metrics
+        assert "dns_alternative_query_log_dropped_total 0" in metrics
+        assert 'id="overviewLogQueue"' in console_html
         assert "dns_alternative_cache_hits_total " in metrics
         assert "dns_alternative_cache_misses_total " in metrics
         assert "dns_alternative_cache_coalesced_queries_total " in metrics
@@ -3614,6 +3642,7 @@ def main() -> None:
             "policy_expiry_runtime_preview_apply_edit_and_backup_restore": True,
             "query_log_search_pagination": True,
             "query_log_configurable_retention_and_unlimited_mode": True,
+            "query_log_queue_overflow_drops_without_blocking_dns": True,
             "query_log_streamed_csv_export_and_formula_safety": True,
             "query_analytics_windows_top_domains_clients_and_response_codes": True,
             "parallel_dns_queries_write_logs_without_lock_errors": True,
