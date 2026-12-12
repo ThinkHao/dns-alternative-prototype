@@ -472,6 +472,68 @@ def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
             runtime._upstream_server_failures.pop(key, None)
 
 
+def _verify_upstream_priority_order(runtime: DnsRuntime) -> None:
+    primary = {"address": "198.51.100.30", "port": 53}
+    backup = {"address": "198.51.100.31", "port": 53}
+    tertiary = {"address": "198.51.100.32", "port": 53}
+    servers = [primary, backup, tertiary]
+    group = {"name": "priority-order-verify", "transport": "udp", "selection_mode": "priority", "servers": servers}
+    keys = [runtime._upstream_server_key(group, server) for server in servers]
+    with runtime._lock:
+        for key in keys:
+            runtime._upstream_server_stats.pop(key, None)
+            runtime._upstream_server_failures.pop(key, None)
+        runtime._server_offsets[group["name"]] = 2
+
+    runtime._record_upstream_result(group, primary, success=True, latency_ms=120, rcode=dns.rcode.NOERROR)
+    runtime._record_upstream_result(group, backup, success=True, latency_ms=3, rcode=dns.rcode.NOERROR)
+    runtime._record_upstream_result(group, tertiary, success=True, latency_ms=20, rcode=dns.rcode.NOERROR)
+    assert runtime._ordered_servers(group) == servers
+    assert runtime._ordered_servers(group) == servers
+
+    query = dns.message.make_query("priority-servfail-fallback.example.test", "A")
+    servfail_response = dns.message.make_response(query)
+    servfail_response.set_rcode(dns.rcode.SERVFAIL)
+    fallback_response = dns.message.make_response(query)
+    calls: list[str] = []
+    original_query_upstream = runtime._query_upstream
+
+    def mock_priority_servfail(_query: dns.message.Message, _group: dict, server: dict, **_kwargs) -> dns.message.Message:
+        calls.append(server["address"])
+        return servfail_response if server is primary else fallback_response
+
+    runtime._query_upstream = mock_priority_servfail
+    try:
+        assert runtime._query_upstream_group(query, group) is fallback_response
+        assert calls == [primary["address"], backup["address"]]
+    finally:
+        runtime._query_upstream = original_query_upstream
+    assert runtime._ordered_servers(group) == [backup, tertiary, primary]
+    runtime._record_upstream_result(group, primary, success=True, latency_ms=15, rcode=dns.rcode.NOERROR)
+    assert runtime._ordered_servers(group) == servers
+
+    runtime._record_upstream_result(group, primary, success=False, latency_ms=1200, error="Timeout")
+    assert runtime._ordered_servers(group) == [backup, tertiary, primary]
+    with runtime._lock:
+        failures, _retry_at = runtime._upstream_server_failures[keys[0]]
+        runtime._upstream_server_failures[keys[0]] = (failures, time.monotonic() - 1)
+    assert runtime._ordered_servers(group) == [backup, tertiary, primary]
+
+    runtime._record_upstream_result(group, primary, success=True, latency_ms=15, rcode=dns.rcode.NOERROR)
+    assert runtime._ordered_servers(group) == servers
+    with runtime._lock:
+        for key in keys:
+            runtime._upstream_server_failures[key] = (1, time.monotonic() + 30)
+        runtime._server_offsets[group["name"]] = 1
+    assert runtime._ordered_servers(group) == [backup, tertiary, primary]
+
+    with runtime._lock:
+        runtime._server_offsets.pop(group["name"], None)
+        for key in keys:
+            runtime._upstream_server_stats.pop(key, None)
+            runtime._upstream_server_failures.pop(key, None)
+
+
 def _verify_upstream_servfail_fallback(runtime: DnsRuntime) -> None:
     first = {"address": "198.51.100.20", "port": 53}
     second = {"address": "198.51.100.21", "port": 53}
@@ -1335,8 +1397,8 @@ def _verify_legacy_migration() -> None:
     _verify_doh_upstream_client_reuse()
     with server.connect() as db:
         stamp = server.now_text()
-        legacy_group = db.execute("SELECT transport,tls_server_name,source_address,trust_dnssec_ad FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
-        assert tuple(legacy_group) == ("udp", "", "", 0)
+        legacy_group = db.execute("SELECT transport,tls_server_name,source_address,trust_dnssec_ad,selection_mode FROM upstream_groups WHERE name='legacy-upstream'").fetchone()
+        assert tuple(legacy_group) == ("udp", "", "", 0, "latency")
         legacy_zone = db.execute("SELECT mname,rname,soa_refresh,soa_retry,soa_expire,transfer_allow_cidrs,transfer_tsig_key_name,transfer_tsig_secret FROM zones WHERE name='legacy.example.test'").fetchone()
         assert tuple(legacy_zone) == ("ns1.legacy.example.test.", "hostmaster.legacy.example.test.", 3600, 600, 1209600, "", "", "")
         db.executemany(
@@ -1756,9 +1818,13 @@ def main() -> None:
     assert 'id="uTestDomain"' in console_html and 'id="uTestType"' in console_html and "会将此域名发送给组内每台上游" in console_html
     assert "domain_consistency" in console_html and "业务域名校验条件已变化" in console_html and "拆分上游组" in console_html
     assert "答案一致性" in console_html and "mismatched_samples" in console_html and "difference_fields" in console_html and "Additional" in console_html and "已禁用“按测速结果调整输入顺序”" in console_html
+    assert 'id="uSelectionMode"' in console_html and "selection_mode:String(form.get('selection_mode')" in console_html
+    assert "按配置顺序（第一台为主，后续为备用）" in console_html and "SERVFAIL 上游暂后置" in console_html
     assert "function upstreamTestRecommendation" in console_html and "建议优先使用" in console_html and "建议复测后再调整" in console_html
+    assert "当前按配置顺序主备" in console_html and "function upstreamSelectionNote" in console_html
     assert "function upstreamConsistencyExplanation" in console_html and "Answer 为空，NODATA" in console_html and "请填写实际域名进行对照测试" in console_html
-    assert "运行时仍会优先尝试近期延迟较低的上游" in console_html and "测速排序只调整输入配置顺序" in console_html and "按域名分流" in console_html
+    assert "运行时优先尝试近期延迟较低的健康上游" in console_html and "运行时按配置顺序尝试健康上游" in console_html
+    assert "测速排序只调整输入配置顺序" in console_html and "按域名分流" in console_html
     assert "function upstreamDomainScopedRecommendation" in console_html and "仅包含此服务器的上游组" in console_html
     assert 'id="applyUpstreamTestOrderButton"' in console_html and "function applyUpstreamTestOrder" in console_html
     assert "未成功的地址保留在末尾作为回退" in console_html and "invalidateUpstreamTestOrder" in console_html
@@ -1822,6 +1888,14 @@ def main() -> None:
     assert legacy_config["upstream_groups"][0]["servers"] == [{"address": "192.0.2.53", "port": 53}]
     assert legacy_config["upstream_groups"][0]["egress_line"] == ""
     assert legacy_config["upstream_groups"][0]["trust_dnssec_ad"] is False
+    assert legacy_config["upstream_groups"][0]["selection_mode"] == "latency"
+    assert server.normalize_upstream({"name": "priority-upstream", "servers": ["192.0.2.53"], "selection_mode": "priority"})["selection_mode"] == "priority"
+    try:
+        server.normalize_upstream({"name": "bad-selection-mode", "servers": ["192.0.2.53"], "selection_mode": "round-robin"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unsupported upstream selection modes should be rejected")
     tagged_config = server.normalize_config({
         "schema_version": "dns-local-config/v1",
         "policies": [{"name": "线路映射", "domain": "line.example.test", "network": "127.0.0.0/8", "line": "教育网", "action_type": "forward", "target": "telecom-upstream", "ttl": 60}],
@@ -1859,6 +1933,7 @@ def main() -> None:
     _verify_upstream_server_cooldown(runtime)
     _verify_adaptive_timeout_for_known_fast_upstream(runtime)
     _verify_upstream_latency_order(runtime)
+    _verify_upstream_priority_order(runtime)
     _verify_duration_summaries(runtime)
     _verify_upstream_latency_restart_hints(runtime)
     _verify_upstream_fastest_first_and_fallback(runtime)
@@ -2322,14 +2397,16 @@ def main() -> None:
         assert tls_calls[0][4] & dns.flags.AD
         assert tls_calls[1][4] & dns.flags.AD and tls_calls[1][5] & dns.flags.DO
         assert tls_calls[2][4] & dns.flags.CD and not (tls_calls[2][4] & dns.flags.AD)
-        status, relabeled_dot = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test", "source_address": "127.0.0.2", "egress_line": "中国电信", "trust_dnssec_ad": True})
+        status, relabeled_dot = _api(base, "/api/upstreams", {"name": "lab-dot", "servers": ["127.0.0.1"], "transport": "tls", "tls_server_name": "dns.example.test", "source_address": "127.0.0.2", "egress_line": "中国电信", "trust_dnssec_ad": True, "selection_mode": "priority"})
         assert status == 200
+        assert next(group for group in relabeled_dot["state"]["upstreams"] if group["name"] == "lab-dot")["selection_mode"] == "priority"
         relabeled_policy = next(policy for policy in relabeled_dot["state"]["policies"] if policy["id"] == dot_policy["policy"]["id"])
         assert relabeled_policy["line"] == "中国电信"
         with server.connect() as db:
             exported_config = server.capture_config(db)
             stored_line = db.execute("SELECT line FROM policies WHERE id=?", (dot_policy["policy"]["id"],)).fetchone()["line"]
         exported_dot = next(group for group in exported_config["upstream_groups"] if group["name"] == "lab-dot")
+        assert exported_dot["selection_mode"] == "priority"
         exported_dot_policy = next(policy for policy in exported_config["policies"] if policy["id"] == dot_policy["policy"]["id"])
         assert stored_line == exported_dot["egress_line"] == exported_dot_policy["line"] == "中国电信"
         status, doh_policy = _api(base, "/api/policies", {"name": "DNS-over-HTTPS 转发验证", "domain": "doh-route.example.test", "network": "127.0.0.0/8", "line": "内网", "action_type": "forward", "target": "lab-doh", "priority": 910, "ttl": 30})
@@ -3151,7 +3228,7 @@ def main() -> None:
         assert len(backup["domain_blocklists"]) == 1 and backup["domain_blocklists"][0]["domains"] == ["malware.example.test"]
         assert next(zone for zone in backup["zones"] if zone["name"] == "hosted.example.test")["transfer_allow_cidrs"] == "127.0.0.1/32"
         backup_dot_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-dot")
-        assert backup_dot_group["transport"] == "tls" and backup_dot_group["tls_server_name"] == "dns.example.test" and backup_dot_group["source_address"] == "127.0.0.2" and backup_dot_group["trust_dnssec_ad"]
+        assert backup_dot_group["transport"] == "tls" and backup_dot_group["tls_server_name"] == "dns.example.test" and backup_dot_group["source_address"] == "127.0.0.2" and backup_dot_group["trust_dnssec_ad"] and backup_dot_group["selection_mode"] == "priority"
         backup_doh_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-doh")
         assert backup_doh_group["transport"] == "doh" and backup_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1" and backup_doh_group["source_address"] == "127.0.0.2" and backup_doh_group["trust_dnssec_ad"]
         backup_udp_group = next(group for group in backup["upstream_groups"] if group["name"] == "lab-upstream")
@@ -3180,7 +3257,7 @@ def main() -> None:
         restored_acl_zone = next(zone for zone in imported["state"]["zones"] if zone["name"] == "hosted.example.test")
         assert restored_acl_zone["transfer_allow_cidrs"] == "127.0.0.1/32"
         imported_dot_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-dot")
-        assert imported_dot_group["transport"] == "tls" and imported_dot_group["tls_server_name"] == "dns.example.test" and imported_dot_group["source_address"] == "127.0.0.2" and imported_dot_group["trust_dnssec_ad"]
+        assert imported_dot_group["transport"] == "tls" and imported_dot_group["tls_server_name"] == "dns.example.test" and imported_dot_group["source_address"] == "127.0.0.2" and imported_dot_group["trust_dnssec_ad"] and imported_dot_group["selection_mode"] == "priority"
         imported_doh_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-doh")
         assert imported_doh_group["transport"] == "doh" and imported_doh_group["servers"][0]["bootstrap_address"] == "192.0.2.1" and imported_doh_group["source_address"] == "127.0.0.2" and imported_doh_group["trust_dnssec_ad"]
         imported_udp_group = next(group for group in imported["state"]["upstreams"] if group["name"] == "lab-upstream")
@@ -3504,6 +3581,7 @@ def main() -> None:
             "upstream_server_failures_use_cooldown_and_recover": True,
             "known_fast_udp_upstream_uses_bounded_first_failure_timeout": True,
             "failed_udp_upstream_recovery_probe_has_short_timeout": True,
+            "upstream_priority_mode_preserves_config_order_and_fails_over": True,
             "upstream_fastest_first_keeps_recovery_probes_as_fallback": True,
             "upstream_servfail_tries_alternate_servers": True,
             "upstream_observability_tracks_real_forwarding_and_is_bounded": True,

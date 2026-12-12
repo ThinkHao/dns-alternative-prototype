@@ -341,6 +341,7 @@
           <div class="field full"><label for="uSourceAddress">上游源 IP（可选）</label><input id="uSourceAddress" name="source_address" maxlength="45" placeholder="例如：192.0.2.10 或 2001:db8::10"><span class="section-meta">绑定本机已有的源 IP；网卡选择和策略路由由操作系统路由表决定。请确认该地址已配置在本机。</span></div>
           <div class="field"><label for="uEgressLine">出口线路标签</label><select id="uEgressLine" name="egress_line"><option value="">未标记</option><option>教育网</option><option>中国电信</option><option>中国联通</option><option>中国移动</option><option>备用线路</option><option>内网</option></select><span class="section-meta">转发策略会继承此标签。它记录线路与上游组的对应关系，不会配置网卡或系统路由。</span></div>
           <div class="field"><label for="uTransport">传输方式</label><select id="uTransport" name="transport"><option value="udp">标准 DNS（UDP，截断时回退 TCP）</option><option value="tls">DNS-over-TLS</option><option value="doh">DNS-over-HTTPS</option></select></div>
+          <div class="field full"><label for="uSelectionMode">上游选择方式</label><select id="uSelectionMode" name="selection_mode"><option value="latency">延迟优先（近期响应更快的健康上游优先）</option><option value="priority">按配置顺序（第一台为主，后续为备用）</option></select><span class="section-meta">延迟优先适用于答案一致的上游；配置顺序适用于明确的主备或需要固定应答策略的上游。连接失败或超时会触发冷却；SERVFAIL 上游暂后置，恢复成功后回到配置顺序。</span></div>
           <div class="field" id="uTlsServerNameField"><label for="uTlsServerName">TLS 证书主机名（DoT）</label><input id="uTlsServerName" name="tls_server_name" maxlength="253" placeholder="可选，例如 dns.google"><span class="section-meta">启用证书链和主机名校验；留空时用服务器 IP 校验</span></div>
           <div class="field full" id="uTrustDnssecField" style="display:none"><label><input id="uTrustDnssecAd" name="trust_dnssec_ad" type="checkbox"> 信任此加密上游返回的 DNSSEC AD 验证标记</label><span class="section-meta">仅接受证书校验通过的 DoT/DoH 上游；验证由上游完成。本机不做完整 DNSSEC 验签。客户端须请求 AD 或 DO；CD 请求不会被标记为可信。</span></div>
           <div class="field full"><label><input id="uDefault" name="is_default" type="checkbox"> 设为未命中时的默认回退组</label></div>
@@ -569,7 +570,8 @@
       const transport = group.transport === 'tls'
         ? `DNS-over-TLS${group.tls_server_name ? ` · ${esc(group.tls_server_name)}` : ''}`
         : group.transport === 'doh' ? 'DNS-over-HTTPS · 校验 HTTPS 证书' : '标准 DNS · UDP/TCP 回退';
-      const extra = `${group.egress_line ? `<div class="sub">出口线路标签：${esc(group.egress_line)}</div>` : ''}${group.source_address ? `<div class="sub">源 IP：${esc(group.source_address)}</div>` : ''}${group.trust_dnssec_ad ? '<div class="sub">信任加密上游 DNSSEC AD 状态</div>' : ''}`;
+      const selectionMode = group.selection_mode === 'priority' ? '按配置顺序主备' : '延迟优先';
+      const extra = `<div class="sub">上游策略：${selectionMode}</div>${group.egress_line ? `<div class="sub">出口线路标签：${esc(group.egress_line)}</div>` : ''}${group.source_address ? `<div class="sub">源 IP：${esc(group.source_address)}</div>` : ''}${group.trust_dnssec_ad ? '<div class="sub">信任加密上游 DNSSEC AD 状态</div>' : ''}`;
       const observations = group.servers.map(server => renderUpstreamObservation(group, server)).join('');
       return `<tr><td class="name">${esc(group.name)}</td><td>${addresses}<div class="sub">${transport}</div>${extra}</td><td>${observations}</td><td>${group.is_default ? '<span class="status">默认</span>' : '<span class="section-meta">—</span>'}</td><td><button class="row-action" onclick="editUpstream('${esc(group.name)}')">编辑</button> <button class="row-action" onclick="deleteUpstream('${esc(group.name)}')">删除</button></td></tr>`;
     }
@@ -866,6 +868,7 @@
         document.getElementById('uSourceAddress').value = group.source_address || '';
         document.getElementById('uEgressLine').value = group.egress_line || '';
         document.getElementById('uTrustDnssecAd').checked = Boolean(group.trust_dnssec_ad);
+        document.getElementById('uSelectionMode').value = group.selection_mode || 'latency';
         document.getElementById('uDefault').checked = group.is_default;
       }
       syncUpstreamFields();
@@ -894,7 +897,7 @@
         if (ipv6) return {address:ipv6[1],port:Number(ipv6[2] || 53)};
         return (value.match(/:/g) || []).length > 1 ? {address:value,port:53} : value;
       });
-      return {name:String(form.get('name')).trim(),servers,transport,tls_server_name:String(form.get('tls_server_name') || '').trim(),source_address:String(form.get('source_address') || '').trim(),egress_line:String(form.get('egress_line') || '').trim(),trust_dnssec_ad:document.getElementById('uTrustDnssecAd').checked,is_default:document.getElementById('uDefault').checked};
+      return {name:String(form.get('name')).trim(),servers,transport,tls_server_name:String(form.get('tls_server_name') || '').trim(),source_address:String(form.get('source_address') || '').trim(),egress_line:String(form.get('egress_line') || '').trim(),trust_dnssec_ad:document.getElementById('uTrustDnssecAd').checked,selection_mode:String(form.get('selection_mode') || 'latency'),is_default:document.getElementById('uDefault').checked};
     }
     function resetUpstreamTestOrder() {
       lastUpstreamTest = null;
@@ -992,9 +995,9 @@
           mismatched_samples: consistencyChecks.reduce((total, item) => total + Number(item.mismatched_samples || 0), 0),
           unavailable_samples: consistencyChecks.reduce((total, item) => total + Number(item.unavailable_samples || 0), 0),
         };
-        const consistencyExplanation = upstreamConsistencyExplanation(consistency, domainConsistency);
+        const consistencyExplanation = upstreamConsistencyExplanation(consistency, domainConsistency, testedPayload.selection_mode);
         const domainScopedRecommendation = upstreamDomainScopedRecommendation(domainConsistency, consistency);
-        resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count, combinedConsistency)}${consistencyExplanation ? `\n\n${consistencyExplanation}` : ''}${domainScopedRecommendation ? `\n\n${domainScopedRecommendation}` : ''}\n${consistencySummary}${domainSummary ? `\n${domainSummary}` : ''}\n\n${details}${domainDetailsBlock}${mismatchDetails ? `\n\n${mismatchDetails}` : ''}`;
+        resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count, combinedConsistency, testedPayload.selection_mode)}${consistencyExplanation ? `\n\n${consistencyExplanation}` : ''}${domainScopedRecommendation ? `\n\n${domainScopedRecommendation}` : ''}\n${consistencySummary}${domainSummary ? `\n${domainSummary}` : ''}\n\n${details}${domainDetailsBlock}${mismatchDetails ? `\n\n${mismatchDetails}` : ''}`;
         const consistencyVerified = consistencyChecks.every(item => !Number(item.mismatched_samples || 0) && !Number(item.unavailable_samples || 0));
         const configUnchanged = JSON.stringify(currentUpstreamPayload()) === testedForm;
         const parametersUnchanged = JSON.stringify({domain:document.getElementById('uTestDomain').value.trim(),type:document.getElementById('uTestType').value}) === testedParameters;
@@ -1006,7 +1009,7 @@
         } else if (!parametersUnchanged) {
           resultEl.textContent += '\n\n测速期间业务域名校验条件已变化；请重新测速后再按建议排序。';
         } else if (!consistencyVerified) {
-          resultEl.textContent += '\n\n已禁用“按测速结果调整输入顺序”。注意：这只禁用手动测速排序；运行时仍会按近期延迟优先尝试可用上游，并在超时或 SERVFAIL 时回退。若上游使用不同内网、过滤或通配符策略，请拆分上游组，再用解析策略按域名分流。';
+          resultEl.textContent += `\n\n已禁用“按测速结果调整输入顺序”。${upstreamSelectionNote(testedPayload.selection_mode)}若上游使用不同内网、过滤或通配符策略，请拆分上游组，再用解析策略按域名分流。`;
         }
       } catch (testError) {
         resultEl.textContent = '';
@@ -1027,7 +1030,7 @@
         return reliability || Number(aItem.median_latency_ms) - Number(bItem.median_latency_ms) || a.index - b.index;
       });
     }
-    function upstreamTestRecommendation(results, sampleCount, consistency = {}) {
+    function upstreamTestRecommendation(results, sampleCount, consistency = {}, selectionMode = 'latency') {
       if (consistency.applicable && Number(consistency.mismatched_samples || 0) > 0) {
         return `检测到 ${Number(consistency.mismatched_samples)} 个同名探测应答不一致，暂不建议按延迟排序。`;
       }
@@ -1040,22 +1043,30 @@
       const total = Number(best.sample_count || sampleCount || 1);
       const successful = Number(best.successful_samples || 0);
       const latency = Number(best.median_latency_ms).toFixed(1);
+      if (selectionMode === 'priority') return successful === total
+        ? `当前按配置顺序主备；实测延迟最低的是 ${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）。`
+        : `当前按配置顺序主备；本次相对较快的是 ${best.server}（${successful}/${total} 次成功，中位 ${latency} ms），建议复测。`;
       return successful === total
         ? `建议优先使用 ${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）。`
         : `本次相对较优：${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）；建议复测后再调整。`;
     }
-    function upstreamConsistencyExplanation(...consistencyChecks) {
-      const mismatches = consistencyChecks.flatMap(consistency => Array.isArray(consistency?.mismatches) ? consistency.mismatches : []);
+    function upstreamConsistencyExplanation(probeConsistency, domainConsistency, selectionMode = 'latency') {
+      const mismatches = [probeConsistency, domainConsistency].flatMap(consistency => Array.isArray(consistency?.mismatches) ? consistency.mismatches : []);
       if (!mismatches.length) return '';
       const negativeResponseDiffers = mismatches.some(sample => {
         const responses = Array.isArray(sample.responses) ? sample.responses : [];
         return responses.some(item => item.rcode === 'NXDOMAIN') &&
           responses.some(item => item.rcode === 'NOERROR' && Number(item.answer_count || 0) === 0);
       });
-      const runtimeNote = '运行时仍会优先尝试近期延迟较低的上游；超时或 SERVFAIL 时才回退。测速排序只调整输入配置顺序，不能锁定每次查询所用的上游。若上游承载不同内网、过滤或通配符策略，请拆分上游组并用解析策略按域名分流。';
+      const runtimeNote = `${upstreamSelectionNote(selectionMode)}测速排序只调整输入配置顺序，不会更改上游选择方式。若上游承载不同内网、过滤或通配符策略，请拆分上游组并用解析策略按域名分流。`;
       return negativeResponseDiffers
         ? `诊断：同名查询出现 NXDOMAIN 与 NOERROR（Answer 为空，NODATA）两种响应。两边都没有返回所查记录，但对域名是否存在的判断不同；请核对通配符、过滤规则或上游解析策略。要按业务域名选择线路，请填写实际域名进行对照测试。\n${runtimeNote}`
         : runtimeNote;
+    }
+    function upstreamSelectionNote(selectionMode) {
+      return selectionMode === 'priority'
+        ? '运行时按配置顺序尝试健康上游；连接失败或超时节点进入冷却，SERVFAIL 上游暂后置，恢复成功后回到配置顺序。'
+        : '运行时优先尝试近期延迟较低的健康上游；超时或 SERVFAIL 时切换到下一台。';
     }
     function upstreamDomainScopedRecommendation(domainConsistency, probeConsistency) {
       const probeNeedsReview = Number(probeConsistency?.mismatched_samples || 0) > 0 || Number(probeConsistency?.unavailable_samples || 0) > 0;

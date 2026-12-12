@@ -1811,6 +1811,30 @@ class DnsRuntime:
             return []
         now = time.monotonic()
         with self._lock:
+            if group.get("selection_mode", "latency") == "priority":
+                available = []
+                recovering = []
+                cooling_down = []
+                for server in servers:
+                    key = self._upstream_server_key(group, server)
+                    failure = self._upstream_server_failures.get(key)
+                    stats = self._upstream_server_stats.get(key)
+                    servfail = stats and stats.get("last_rcode") == dns.rcode.to_text(dns.rcode.SERVFAIL)
+                    if failure and failure[1] > now:
+                        cooling_down.append(server)
+                    elif servfail or (failure and failure[0] > 0 and failure[1] > 0):
+                        if failure and failure[0] > 0 and failure[1] > 0:
+                            self._upstream_server_failures[key] = (failure[0], 0.0)
+                        recovering.append(server)
+                    else:
+                        available.append(server)
+                if available or recovering:
+                    return available + recovering + cooling_down
+                offset = self._server_offsets.get(group["name"], 0)
+                self._server_offsets[group["name"]] = offset + 1
+                server_offset = offset % len(servers)
+                return servers[server_offset:] + servers[:server_offset]
+
             offset = self._server_offsets.get(group["name"], 0)
             self._server_offsets[group["name"]] = offset + 1
             server_offset = offset % len(servers)
