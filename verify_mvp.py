@@ -1704,6 +1704,10 @@ def main() -> None:
     assert "未实现节点注册、心跳监控、配置分发或集群状态同步" in console_html
     assert "events: []," in console_html and "policies: []," in console_html and "logs: []" in console_html
     assert "window.apiConnectionError = describeApiFailure(endpoint, error);\n        clearAuthenticatedState();" in console_html
+    assert "let authTransition = 0;" in console_html
+    assert "button.textContent.trim() !== '退出登录'" in console_html
+    assert "fetchWithTimeout('/api/logout', {method:'POST', cache:'no-store'})" in console_html
+    assert "const authRevision = authTransition;" in console_html and "if (authRevision !== authTransition) return;" in console_html
     assert 'id="serviceStatusBadge"' in console_html and "renderServiceStatusBadge" in console_html
     assert "DNS 服务运行中" in console_html and "需要管理员登录" in console_html
     assert 'id="runtimeStateLabel" data-state="connecting"' in console_html

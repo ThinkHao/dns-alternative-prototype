@@ -464,6 +464,7 @@
     let analyticsRequest = 0;
     let logSearchTimer = null;
     let queryLogRetentionLimit = 2000;
+    let authTransition = 0;
     let serverStateRequestInFlight = false;
     let runtimeStateRequestInFlight = false;
     let lastFullStateRefreshAt = 0;
@@ -1135,32 +1136,39 @@
     }
     async function handleAuthButton() {
       if (!window.authSessionKnown) return loadServerState();
-      if (!window.adminAuthenticated) return showAuthDialog();
+      const button = document.getElementById('authButton');
+      if (button.textContent.trim() !== '退出登录') return showAuthDialog();
+      const transition = ++authTransition;
+      button.disabled = true;
       try {
-        const response = await fetch('/api/logout', {method:'POST'});
+        const response = await fetchWithTimeout('/api/logout', {method:'POST', cache:'no-store'});
         if (!response.ok) throw new Error('退出登录失败');
+        if (transition !== authTransition) return;
         loginPromptSuppressed = true;
         syncAuthControl({auth_required:window.authRequired, authenticated:false});
         clearAuthenticatedState();
         document.getElementById('runtimeStatus').textContent = '已退出登录';
         render();
         toast('已退出登录');
-      } catch (error) { toast(error.message); }
+      } catch (error) { if (transition === authTransition) toast(error.message); }
+      finally { button.disabled = false; }
     }
     async function submitAdminLogin(event) {
       event.preventDefault();
+      const transition = ++authTransition;
       const error = document.getElementById('authError');
       const passwordInput = document.getElementById('adminPassword');
       error.textContent = '';
       try {
-        const response = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password:passwordInput.value})});
+        const response = await fetchWithTimeout('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password:passwordInput.value})});
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || '登录失败');
+        if (transition !== authTransition) return;
         passwordInput.value = '';
         loginPromptSuppressed = false;
         document.getElementById('authModal').close();
         await loadServerState();
-      } catch (exception) { error.textContent = exception.message; }
+      } catch (exception) { if (transition === authTransition) error.textContent = exception.message; }
     }
     async function fetchWithTimeout(url, options = {}) {
       const controller = new AbortController();
@@ -1192,8 +1200,10 @@
       if (serverStateRequestInFlight || runtimeStateRequestInFlight) return;
       if (!window.apiConnected || (window.authRequired && !window.adminAuthenticated)) return loadServerState();
       runtimeStateRequestInFlight = true;
+      const authRevision = authTransition;
       try {
         const response = await fetchWithTimeout('/api/live-state', {cache:'no-store'});
+        if (authRevision !== authTransition) return;
         if (response.status === 401) {
           window.apiConnectionError = '';
           window.apiConnected = false;
@@ -1201,14 +1211,17 @@
           return;
         }
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const liveState = await response.json();
+        if (authRevision !== authTransition) return;
         window.apiConnectionError = '';
-        applyLiveState(await response.json());
+        applyLiveState(liveState);
         if (document.querySelector('[data-view="logs"]:not(.hidden)')) {
           const now = performance.now();
           if (now - lastQueryLogsRefreshAt >= 15000) await loadQueryLogs();
           if (now - lastQueryAnalyticsRefreshAt >= 60000) await loadQueryAnalytics();
         }
       } catch (error) {
+        if (authRevision !== authTransition) return;
         window.apiConnected = false;
         window.apiConnectionError = describeApiFailure('/api/live-state', error);
         queryLogRows = [];
@@ -1230,10 +1243,12 @@
         renderConnectionIndicators();
       }
       let endpoint = '/api/session';
+      const authRevision = authTransition;
       try {
         const sessionResponse = await fetchWithTimeout('/api/session', {cache:'no-store'});
         if (!sessionResponse.ok) throw new Error(`HTTP ${sessionResponse.status}`);
         const session = await sessionResponse.json();
+        if (authRevision !== authTransition) return;
         syncAuthControl(session);
         if (window.authRequired && !window.adminAuthenticated) {
           window.apiConnectionError = '';
@@ -1247,6 +1262,7 @@
         if (document.getElementById('authModal').open) document.getElementById('authModal').close();
         endpoint = '/api/state';
         const response = await fetchWithTimeout('/api/state', {cache:'no-store'});
+        if (authRevision !== authTransition) return;
         if (response.status === 401) {
           window.apiConnectionError = '';
           syncAuthControl({auth_required:true, authenticated:false});
@@ -1257,11 +1273,14 @@
           return;
         }
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const serverState = await response.json();
+        if (authRevision !== authTransition) return;
         window.apiConnectionError = '';
-        applyServerState(await response.json());
+        applyServerState(serverState);
         if (document.querySelector('[data-view="logs"]:not(.hidden)')) await loadQueryLogs();
         if (document.querySelector('[data-view="logs"]:not(.hidden)')) await loadQueryAnalytics();
       } catch (error) {
+        if (authRevision !== authTransition) return;
         window.apiConnectionError = describeApiFailure(endpoint, error);
         clearAuthenticatedState();
         if (!window.authSessionKnown) {
