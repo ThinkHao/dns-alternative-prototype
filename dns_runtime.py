@@ -807,12 +807,17 @@ class DnsRuntime:
                 raise ValueError(f"DNS-over-TLS 证书或私钥无法加载：{exc}") from exc
         last_error = None
         for _ in range(128 if port == 0 else 1):
-            tcp_server = _AsyncDNSStreamServer((host, port), worker_count=stream_worker_count)
-            chosen_port = int(tcp_server.server_address[1])
+            udp_server = None
+            tcp_server = None
             try:
-                udp_server = _UDPServer((host, chosen_port), _UDPHandler)
+                udp_server = _UDPServer((host, port), _UDPHandler)
+                chosen_port = int(udp_server.server_address[1])
+                tcp_server = _AsyncDNSStreamServer((host, chosen_port), worker_count=stream_worker_count)
             except OSError as exc:
-                tcp_server.server_close()
+                if tcp_server is not None:
+                    tcp_server.server_close()
+                if udp_server is not None:
+                    udp_server.server_close()
                 last_error = exc
                 continue
             self.udp_server = udp_server
