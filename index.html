@@ -440,28 +440,12 @@
       analytics: null,
       dns_runtime: null,
       recentQps: null,
-      events: [
-        { text: '样例集群完成状态同步', time: '今天 10:42:16 · 系统' },
-        { text: '策略「校园网默认递归」校验通过', time: '今天 10:38:04 · 管理员' },
-        { text: 'auth-02 区域数据同步完成', time: '今天 09:54:27 · 系统' }
-      ],
-      policies: [
-        { name: '校园网默认递归', match: '10.0.0.0/8 · 全域', network: '10.0.0.0/8', domain: '*.external', line: '教育网', action_type:'forward', target: 'campus-upstream', priority: 100, ttl: '300s', status: '待复核' },
-        { name: '教学平台优选线路', match: '10.20.0.0/16', network: '10.20.0.0/16', domain: 'learn.example.edu.cn', line: '中国联通', action_type:'answer', target: '10.20.8.15', priority: 200, ttl: '60s', status: '启用' },
-        { name: '图书馆内网访问', match: '10.30.0.0/16', network: '10.30.0.0/16', domain: 'library.example.edu.cn', line: '内网', action_type:'answer', target: '172.22.4.10', priority: 150, ttl: '120s', status: '启用' },
-        { name: '访客网络备用解析', match: '172.18.0.0/16', network: '172.18.0.0/16', domain: '*.external', line: '中国移动', action_type:'forward', target: 'guest-upstream', priority: 100, ttl: '180s', status: '待复核' }
-      ],
+      events: [],
+      policies: [],
       upstreams: [],
       upstream_stats: [],
       zones: [],
-      logs: [
-        ['11:03:18.442','10.20.5.18','learn.example.edu.cn','A','NOERROR','中国联通','1.8 ms'],
-        ['11:03:18.391','10.30.8.62','library.example.edu.cn','AAAA','NOERROR','内网','1.2 ms'],
-        ['11:03:17.927','172.18.2.107','portal.example.com','A','NOERROR','中国移动','18.4 ms'],
-        ['11:03:17.821','10.20.9.41','video.example.net','HTTPS','NOERROR','教育网','21.7 ms'],
-        ['11:03:17.772','10.11.6.33','bad-domain.test','A','REFUSED','拦截策略','0.9 ms'],
-        ['11:03:17.615','10.20.5.18','learn.example.edu.cn','A','NOERROR','中国联通','1.7 ms']
-      ]
+      logs: []
     };
     let lastUpstreamTest = null;
     let querySamples = [];
@@ -1171,19 +1155,13 @@
         if (document.querySelector('[data-view="logs"]:not(.hidden)')) await loadQueryLogs();
         if (document.querySelector('[data-view="logs"]:not(.hidden)')) await loadQueryAnalytics();
       } catch (error) {
-        window.apiConnected = false;
         window.apiConnectionError = describeApiFailure(endpoint, error);
+        clearAuthenticatedState();
         if (!window.authSessionKnown) {
           const button = document.getElementById('authButton');
           button.style.display = '';
           button.textContent = '重试 API';
         }
-        queryLogRows = [];
-        queryLogTotal = 0;
-        state.analytics = null;
-        state.dns_runtime = null;
-        state.recentQps = null;
-        querySamples = [];
         document.getElementById('runtimeStatus').textContent = error.name === 'AbortError' ? '本机 API 响应超时' : '本机 API 未连接';
         render();
       } finally { serverStateRequestInFlight = false; }
