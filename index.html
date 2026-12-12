@@ -515,10 +515,16 @@
       const warning = Boolean(transportError || (rcode && !['NOERROR', 'NXDOMAIN'].includes(rcode)));
       const label = transportError ? `传输失败 · ${transportError}` : rcode ? `最近响应 · ${rcode}` : '已有转发请求';
       const formatLatency = value => value === null || value === undefined ? '—' : `${Number(value).toFixed(1)} ms`;
+      const p95Samples = Number(stats.latency_samples || 0);
+      const p95Latency = stats.p95_upper_bound_ms;
+      const p95Label = p95Samples ? p95Latency === null || p95Latency === undefined
+        ? `P95 > 5000 ms · ${p95Samples.toLocaleString('zh-CN')} 次（本次启动）`
+        : `P95 ≤ ${formatLatency(p95Latency)} · ${p95Samples.toLocaleString('zh-CN')} 次（本次启动）`
+        : '本次启动暂无 P95 样本';
       const consecutiveFailures = Number(stats.consecutive_failures || 0);
       const cooldownRemaining = Number(stats.cooldown_remaining_seconds || 0);
       const recoveryStatus = consecutiveFailures ? cooldownRemaining > 0 ? `冷却中 · ${cooldownRemaining.toFixed(1)} 秒后恢复探测资格` : '冷却结束 · 健康上游不可用时回退' : '';
-      return `<div class="upstream-observation"><span class="status ${warning || recoveryStatus ? 'warn' : ''}">${esc(label)}</span><span class="sub">最近 ${formatLatency(stats.last_latency_ms)} · 平均 ${formatLatency(stats.average_latency_ms)}</span><span class="sub">尝试 ${Number(stats.attempts).toLocaleString('zh-CN')} · 传输错误 ${Number(stats.transport_errors).toLocaleString('zh-CN')} · SERVFAIL ${Number(stats.servfails).toLocaleString('zh-CN')}</span>${renderUpstreamTrend(stats)}${recoveryStatus ? `<span class="sub">${esc(recoveryStatus)}</span>` : ''}</div>`;
+      return `<div class="upstream-observation"><span class="status ${warning || recoveryStatus ? 'warn' : ''}">${esc(label)}</span><span class="sub">最近 ${formatLatency(stats.last_latency_ms)} · 平均 ${formatLatency(stats.average_latency_ms)}</span><span class="sub">${p95Label}</span><span class="sub">尝试 ${Number(stats.attempts).toLocaleString('zh-CN')} · 传输错误 ${Number(stats.transport_errors).toLocaleString('zh-CN')} · SERVFAIL ${Number(stats.servfails).toLocaleString('zh-CN')}</span>${renderUpstreamTrend(stats)}${recoveryStatus ? `<span class="sub">${esc(recoveryStatus)}</span>` : ''}</div>`;
     }
     function renderUpstreamTrend(stats) {
       const buckets = (Array.isArray(stats.latency_history) ? stats.latency_history : []).filter(bucket =>

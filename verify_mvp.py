@@ -602,6 +602,8 @@ def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
     counters_before = runtime.upstream_result_counters()["udp"]
     try:
         dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS = 360000
+        empty_stats = runtime.upstream_stats([group])[0]
+        assert empty_stats["p95_upper_bound_ms"] is None and empty_stats["latency_samples"] == 0
         runtime._record_upstream_result(group, server, success=True, latency_ms=10, rcode=dns.rcode.NOERROR)
         runtime._record_upstream_result(group, server, success=True, latency_ms=30, rcode=dns.rcode.SERVFAIL)
         runtime._record_upstream_result(group, server, success=False, latency_ms=50, error="Timeout")
@@ -615,6 +617,7 @@ def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
         assert counters_after["servfails"] - counters_before["servfails"] == 1
         assert stats["last_rcode"] == "" and stats["last_error"] == "Timeout"
         assert stats["last_latency_ms"] == 50 and stats["average_latency_ms"] == 30
+        assert stats["p95_upper_bound_ms"] == 50 and stats["latency_samples"] == 3
         assert stats["consecutive_failures"] == 1 and stats["cooldown_remaining_seconds"] > 0
         history = stats["latency_history"]
         assert len(history) == 1 and history[0]["samples"] == 3
@@ -624,6 +627,9 @@ def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
             runtime._upstream_server_failures[key] = (1, time.monotonic() - 1)
         expired_stats = runtime.upstream_stats([group])[0]
         assert expired_stats["consecutive_failures"] == 1 and expired_stats["cooldown_remaining_seconds"] == 0
+        runtime._record_upstream_result(group, server, success=True, latency_ms=6000, rcode=dns.rcode.NOERROR)
+        overflow_stats = runtime.upstream_stats([group])[0]
+        assert overflow_stats["p95_upper_bound_ms"] is None and overflow_stats["latency_samples"] == 4
 
         dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS = 0.001
         dns_runtime.UPSTREAM_LATENCY_HISTORY_BUCKETS = 8
@@ -1721,6 +1727,7 @@ def main() -> None:
     assert 'id="uSourceAddress"' in console_html and "source_address:String(form.get('source_address')" in console_html
     assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
+    assert "p95_upper_bound_ms" in console_html and "latency_samples" in console_html and "本次启动暂无 P95 样本" in console_html
     assert "renderUpstreamTrend" in console_html and "latency_history" in console_html and "最近 5 分钟趋势" in console_html
     assert 'id="overviewQueryP95"' in console_html and 'id="overviewUpstreamMean"' in console_html
     assert 'id="overviewUpstreamP95"' in console_html and "formatP95(upstreamDurationStats[transport])" in console_html

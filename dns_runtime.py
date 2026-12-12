@@ -994,6 +994,7 @@ class DnsRuntime:
                 "recent_latency_ms": round(float(latency), 2),
                 "last_latency_at": now_monotonic - age,
                 "latency_history": [],
+                "latency_bucket_counts": [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1),
             }))
         with self._lock:
             for key, stats in restored:
@@ -1914,6 +1915,7 @@ class DnsRuntime:
                         "recent_latency_ms": None,
                         "last_latency_at": None,
                         "latency_history": [],
+                        "latency_bucket_counts": [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1),
                     }
                     self._upstream_server_stats[key] = stats
                 else:
@@ -1926,6 +1928,13 @@ class DnsRuntime:
                 stats["last_error"] = str(error or "")[:64]
                 if latency_ms is not None:
                     latency_ms = max(0.0, float(latency_ms))
+                    bucket_counts = stats.get("latency_bucket_counts")
+                    if bucket_counts is None:
+                        bucket_counts = [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1)
+                        stats["latency_bucket_counts"] = bucket_counts
+                    latency_seconds = latency_ms / 1000
+                    bucket_index = bisect.bisect_left(DNS_QUERY_DURATION_BUCKETS, latency_seconds)
+                    bucket_counts[bucket_index] += 1
                     count = stats["attempts"]
                     previous_average = stats["average_latency_ms"] or 0.0
                     stats["average_latency_ms"] = round(previous_average + (latency_ms - previous_average) / count, 2)
@@ -1974,7 +1983,11 @@ class DnsRuntime:
             groups = list(self._query_config()["groups"].values())
         with self._lock:
             stats_by_server = {
-                key: {**value, "latency_history": [list(bucket) for bucket in value.get("latency_history", [])]}
+                key: {
+                    **value,
+                    "latency_history": [list(bucket) for bucket in value.get("latency_history", [])],
+                    "latency_bucket_counts": list(value.get("latency_bucket_counts", [0] * (len(DNS_QUERY_DURATION_BUCKETS) + 1))),
+                }
                 for key, value in self._upstream_server_stats.items()
             }
             failures_by_server = dict(self._upstream_server_failures)
@@ -1997,6 +2010,18 @@ class DnsRuntime:
                     for bucket in stats.get("latency_history", [])
                     if now - bucket[0] <= UPSTREAM_LATENCY_HISTORY_BUCKET_SECONDS * UPSTREAM_LATENCY_HISTORY_BUCKETS
                 ]
+                latency_bucket_counts = stats.get("latency_bucket_counts", [])
+                latency_samples = sum(latency_bucket_counts)
+                p95_upper_bound_ms = None
+                if latency_samples:
+                    p95_rank = math.ceil(latency_samples * 0.95)
+                    cumulative_samples = 0
+                    for index, bucket_count in enumerate(latency_bucket_counts):
+                        cumulative_samples += bucket_count
+                        if cumulative_samples >= p95_rank:
+                            if index < len(DNS_QUERY_DURATION_BUCKETS):
+                                p95_upper_bound_ms = DNS_QUERY_DURATION_BUCKETS[index] * 1000
+                            break
                 result.append({
                     "group_name": group["name"],
                     "transport": group.get("transport", "udp"),
@@ -2010,6 +2035,8 @@ class DnsRuntime:
                     "last_error": stats.get("last_error", ""),
                     "last_latency_ms": stats.get("last_latency_ms"),
                     "average_latency_ms": stats.get("average_latency_ms"),
+                    "p95_upper_bound_ms": p95_upper_bound_ms,
+                    "latency_samples": latency_samples,
                     "latency_history": latency_history,
                     "consecutive_failures": failure[0] if failure else 0,
                     "cooldown_remaining_seconds": round(cooldown_remaining, 2),
