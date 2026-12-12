@@ -982,8 +982,14 @@ def _verify_idle_tcp_and_dot_connections_do_not_block_queries() -> None:
         response = dns.query.tcp(query, "127.0.0.1", port=runtime.port, timeout=3)
         assert response.answer[0][0].address == "192.0.2.44"
         assert time.monotonic() - started < 2
-        assert runtime.tcp_server.stats()["active"] == 0
-        assert runtime.tcp_server.stats()["queued"] == 0
+        deadline = time.monotonic() + 2
+        tcp_stats = runtime.tcp_server.stats()
+        while tcp_stats["in_flight"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+            tcp_stats = runtime.tcp_server.stats()
+        assert tcp_stats["in_flight"] == 0
+        assert tcp_stats["active"] == 0
+        assert tcp_stats["queued"] == 0
 
         with socket.create_connection(("127.0.0.1", runtime.port), timeout=3) as connection:
             connection.settimeout(3)
