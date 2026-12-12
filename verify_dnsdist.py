@@ -147,6 +147,15 @@ def _artifact() -> dict:
                 "ttl_seconds": 60,
             },
             {
+                "id": 10,
+                "name": "engine-smoke-client-specific-policy",
+                "status": "启用",
+                "priority": 120,
+                "match": {"client_cidr": "127.0.0.2/32", "domain": "source-policy.test", "domain_mode": "exact"},
+                "decision": {"type": "return_a", "address": "192.0.2.57"},
+                "ttl_seconds": 60,
+            },
+            {
                 "id": 3,
                 "name": "engine-smoke-ipv6-cidr",
                 "status": "启用",
@@ -163,12 +172,12 @@ def _addresses(response: dns.message.Message, rdtype: int) -> list[str]:
     return [rdata.address for rrset in response.answer for rdata in rrset if rrset.rdtype == rdtype]
 
 
-def _query(name: str, port: int, tcp: bool, rdtype: int = dns.rdatatype.A) -> list[str]:
+def _query(name: str, port: int, tcp: bool, rdtype: int = dns.rdatatype.A, source: str | None = None) -> list[str]:
     query = dns.message.make_query(name, rdtype)
     if tcp:
-        response = dns.query.tcp(query, "127.0.0.1", port=port, timeout=2)
+        response = dns.query.tcp(query, "127.0.0.1", port=port, timeout=2, source=source)
     else:
-        response = dns.query.udp(query, "127.0.0.1", port=port, timeout=2)
+        response = dns.query.udp(query, "127.0.0.1", port=port, timeout=2, source=source)
     return _addresses(response, rdtype)
 
 
@@ -380,6 +389,22 @@ def main() -> None:
         config_path = Path(temp_dir) / "dnsdist.conf"
         console_config_path = Path(temp_dir) / "dnsdist-console.conf"
         log_path = Path(temp_dir) / "dnsdist.log"
+        query_log_path = Path(temp_dir) / "query.log"
+        response_log_path = Path(temp_dir) / "response.log"
+        cache_hit_log_path = Path(temp_dir) / "cache-hit.log"
+        self_answer_log_path = Path(temp_dir) / "self-answer.log"
+        policy_marker = "-- Generated policy fragment for dnsdist; review before loading."
+        query_log_rule = f'addAction(AllRule(), LogAction({json.dumps(str(query_log_path))}, false, true, false, true, true))\n'
+        if policy_marker not in config:
+            raise RuntimeError("dnsdist config did not contain the policy insertion point for query logging")
+        config = config.replace(policy_marker, query_log_rule + policy_marker, 1)
+        config += (
+            f'\nlocal dns_alternative_packet_cache = newPacketCache(1000)\n'
+            f'getPool(""):setCache(dns_alternative_packet_cache)\n'
+            f'addResponseAction(AllRule(), LogResponseAction({json.dumps(str(response_log_path))}, true, false, true, true))\n'
+            f'addCacheHitResponseAction(AllRule(), LogResponseAction({json.dumps(str(cache_hit_log_path))}, true, false, true, true))\n'
+            f'addSelfAnsweredResponseAction(AllRule(), LogResponseAction({json.dumps(str(self_answer_log_path))}, true, false, true, true))\n'
+        )
         config_path.write_text(config, encoding="utf-8")
         console_config_path.write_text(
             f"setKey({json.dumps(console_key)})\ncontrolSocket({json.dumps(console_address)})\n",
@@ -408,7 +433,7 @@ def main() -> None:
             if args.recursor:
                 for name, qname, answer, extra_names in (
                     ("smoke-pool", "api.forward.test", "203.0.113.11", ()),
-                    ("default", "fallback.test", "203.0.113.99", ("explicit-default.test",)),
+                    ("default", "fallback.test", "203.0.113.99", ("explicit-default.test", "source-policy.test", "cache-log.test")),
                 ):
                     original_port = backends[name].rsplit(":", 1)[1]
                     port = template_ports[original_port]
@@ -469,6 +494,43 @@ def main() -> None:
                 if set(balanced_aaaa) != {"2001:db8::71", "2001:db8::72"}:
                     transport = "TCP" if tcp else "UDP"
                     raise AssertionError(f"{transport} AAAA pool returned unexpected targets: {balanced_aaaa}")
+
+            if _query("source-policy.test", listener_port, False, source="127.0.0.1") != ["203.0.113.99"]:
+                raise AssertionError("default client did not receive the default-upstream answer")
+            if _query("source-policy.test", listener_port, False, source="127.0.0.2") != ["192.0.2.57"]:
+                raise AssertionError("client-specific dnsdist policy did not match the actual source address")
+            if _query("cache-log.test", listener_port, False, source="127.0.0.2") != ["203.0.113.99"]:
+                raise AssertionError("cache logging miss query returned an unexpected answer")
+            if _query("cache-log.test", listener_port, False, source="127.0.0.2") != ["203.0.113.99"]:
+                raise AssertionError("cache logging hit query returned an unexpected answer")
+
+            def _wait_for_log_records(path: Path, qname: str, count: int) -> str:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if path.exists():
+                        contents = path.read_text(encoding="utf-8", errors="replace")
+                        if contents.count(qname) >= count:
+                            return contents
+                    time.sleep(0.05)
+                contents = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+                raise AssertionError(f"dnsdist log {path.name} has fewer than {count} records for {qname}:\n{contents}")
+
+            query_records = _wait_for_log_records(query_log_path, "cache-log.test", 2)
+            source_policy_records = _wait_for_log_records(query_log_path, "source-policy.test", 2)
+            _wait_for_log_records(response_log_path, "cache-log.test", 1)
+            cache_hit_records = _wait_for_log_records(cache_hit_log_path, "cache-log.test", 1)
+            self_answer_records = _wait_for_log_records(self_answer_log_path, "source-policy.test", 1)
+            cache_query_lines = [line for line in query_records.splitlines() if "cache-log.test" in line]
+            source_policy_lines = [line for line in source_policy_records.splitlines() if "source-policy.test" in line]
+            if len(cache_query_lines) != 2 or any("127.0.0.2" not in line for line in cache_query_lines):
+                raise AssertionError(f"query logging did not retain each request and its actual client address:\n{query_records}")
+            if len(source_policy_lines) != 2 or not any("127.0.0.1" in line for line in source_policy_lines) or not any("127.0.0.2" in line for line in source_policy_lines):
+                raise AssertionError(f"query logs did not preserve both client source addresses:\n{source_policy_records}")
+            if cache_hit_records.count("cache-log.test") != 1:
+                raise AssertionError(f"cache-hit response was not logged exactly once:\n{cache_hit_records}")
+            if self_answer_records.count("source-policy.test") != 1:
+                raise AssertionError(f"self-answered policy response was not logged exactly once:\n{self_answer_records}")
+            print("dnsdist query and response logs (cache miss/hit, self-answer, client source policy): PASS")
             backend_type = "real Recursor" if args.recursor else "mock upstream"
             print(f"dnsdist runtime smoke ({backend_type}; fixed A/AAAA, A/AAAA address pools, named pool, default pool, block rules including suffix apex; UDP/TCP): PASS")
 
