@@ -873,7 +873,7 @@
         const response = await fetch('/api/upstreams/test', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(currentUpstreamPayload())});
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || '上游测试失败');
-        resultEl.textContent = result.results.map(item => {
+        const details = result.results.map(item => {
           const state = item.ok ? '解析正常' : item.successful_samples > 0 ? '部分成功' : item.reachable ? `已连接，DNS 返回 ${item.rcode}` : '连接失败';
           const detail = item.error ? ` · ${item.error}` : '';
           const samples = `${Number(item.successful_samples || 0)}/${Number(item.sample_count || result.sample_count || 1)} 次成功`;
@@ -881,6 +881,7 @@
           const slowest = item.slowest_latency_ms == null ? '最慢 —' : `最慢 ${Number(item.slowest_latency_ms)} ms`;
           return `${item.server}：${state} · ${samples} · ${median} · ${slowest} · ${item.answer_count} 条应答${detail}`;
         }).join('\n');
+        resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count)}\n\n${details}`;
       } catch (testError) {
         resultEl.textContent = '';
         error.textContent = testError.message;
@@ -888,6 +889,24 @@
     }
     function editUpstream(name) { openUpstreamModal(name); }
     function closeUpstreamModal() { document.getElementById('upstreamModal').close(); }
+    function upstreamTestRecommendation(results, sampleCount) {
+      const ranked = (Array.isArray(results) ? results : []).filter(item =>
+        Number(item.successful_samples) > 0 && item.median_latency_ms != null && Number.isFinite(Number(item.median_latency_ms))
+      ).sort((a, b) => {
+        const aTotal = Number(a.sample_count || sampleCount || 1);
+        const bTotal = Number(b.sample_count || sampleCount || 1);
+        const reliability = Number(b.successful_samples) / bTotal - Number(a.successful_samples) / aTotal;
+        return reliability || Number(a.median_latency_ms) - Number(b.median_latency_ms);
+      });
+      if (!ranked.length) return '没有成功解析的上游样本，暂不建议调整顺序。';
+      const best = ranked[0];
+      const total = Number(best.sample_count || sampleCount || 1);
+      const successful = Number(best.successful_samples || 0);
+      const latency = Number(best.median_latency_ms).toFixed(1);
+      return successful === total
+        ? `建议优先使用 ${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）。`
+        : `本次相对较优：${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）；建议复测后再调整。`;
+    }
     function renderLiveState() {
       const runtime = state.dns_runtime || {};
       const running = Boolean(runtime.running);
