@@ -1638,6 +1638,9 @@ def _verify_upstream_source_parameters(runtime: DnsRuntime) -> None:
     assert DnsRuntime._cache_key(cached_server_group, cache_query) == cache_key
     same_query_new_id = dns.message.make_query("MiXeD.cache.example.test", "A")
     same_query_new_id.id = (cache_query.id + 1) % 65536
+    reparsed_fields = DnsRuntime._simple_query_fields(same_query_new_id.to_wire())
+    assert reparsed_fields is not None and reparsed_fields[0] == same_query_new_id.id
+    assert reparsed_fields[1:] == simple_fields[1:]
     assert DnsRuntime._cache_key(cache_group, same_query_new_id) == cache_key
     assert DnsRuntime._cache_key(cache_group, dns.message.make_query("mixed.cache.example.test", "A")) != cache_key
     binary_name = dns.name.Name((b"\xff", b"cache", b"example", b"test", b""))

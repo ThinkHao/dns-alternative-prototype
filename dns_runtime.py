@@ -53,6 +53,11 @@ def _parse_client_ip(client_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
 
 
 @lru_cache(maxsize=4096)
+def _proxy_source_ip_text(source_address: bytes) -> str:
+    return str(ipaddress.ip_address(source_address))
+
+
+@lru_cache(maxsize=4096)
 def _recursion_allowed_for_client(
     recursion_allow_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
     client_ip: str,
@@ -118,6 +123,80 @@ _RUNTIME_REGISTRY_LOCK = threading.Lock()
 _RUNTIME_REGISTRY: dict[str, weakref.WeakSet] = {}
 
 
+def _parse_simple_query_body_fields(wire_body: bytes) -> tuple | None:
+    if len(wire_body) < 15:
+        return None
+    flags, question_count, answer_count, authority_count, additional_count = struct.unpack_from("!5H", wire_body)
+    if (
+        flags & 0x8000
+        or flags & 0x7800
+        or flags & ~DNS_SIMPLE_QUERY_FLAGS
+        or question_count != 1
+        or answer_count
+        or authority_count
+        or additional_count > 1
+    ):
+        return None
+
+    offset = 10
+    labels = []
+    name_length = 1
+    terminated = False
+    while offset < len(wire_body):
+        label_length = wire_body[offset]
+        offset += 1
+        if label_length == 0:
+            terminated = True
+            break
+        if label_length & 0xC0 or label_length > 63 or offset + label_length > len(wire_body):
+            return None
+        label = wire_body[offset:offset + label_length]
+        if DNS_SIMPLE_QUERY_LABEL_RE.fullmatch(label) is None:
+            return None
+        labels.append(label)
+        name_length += label_length + 1
+        if name_length > 255:
+            return None
+        offset += label_length
+    if not terminated or offset + 4 > len(wire_body):
+        return None
+
+    rdtype, rdclass = struct.unpack_from("!HH", wire_body, offset)
+    offset += 4
+    if rdtype in (dns.rdatatype.AXFR, dns.rdatatype.IXFR) or rdclass != dns.rdataclass.IN:
+        return None
+
+    edns = -1
+    payload = 0
+    ednsflags = 0
+    if additional_count == 0:
+        if offset != len(wire_body):
+            return None
+    else:
+        if len(wire_body) - offset != 11 or wire_body[offset] != 0:
+            return None
+        opt_type, payload, opt_ttl, option_length = struct.unpack_from("!HHIH", wire_body, offset + 1)
+        extended_rcode = (opt_ttl >> 24) & 0xFF
+        edns = (opt_ttl >> 16) & 0xFF
+        ednsflags = opt_ttl & 0xFFFF
+        if opt_type != dns.rdatatype.OPT or option_length != 0 or extended_rcode or edns or ednsflags:
+            return None
+
+    qname = b".".join(labels).decode("ascii")
+    return flags, tuple(labels) + (b"",), qname, rdtype, rdclass, edns, payload, ednsflags
+
+
+@lru_cache(maxsize=4096)
+def _cached_simple_query_body_fields(wire_body: bytes) -> tuple | None:
+    return _parse_simple_query_body_fields(wire_body)
+
+
+def _simple_query_body_fields(wire_body: bytes) -> tuple | None:
+    if len(wire_body) > 510:
+        return _parse_simple_query_body_fields(wire_body)
+    return _cached_simple_query_body_fields(wire_body)
+
+
 class _InFlightDNSQuery:
     __slots__ = ("event", "response_wire", "completed_at")
 
@@ -150,7 +229,7 @@ def parse_proxy_v2_header(payload: bytes, expected_protocol: int, trusted_peer_i
     if header_length < address_length:
         raise ValueError("PROXY v2 头长度无效。")
     source_length = 4 if family == 0x1 else 16
-    source_ip = str(ipaddress.ip_address(payload[16:16 + source_length]))
+    source_ip = _proxy_source_ip_text(payload[16:16 + source_length])
     return source_ip, payload[16 + header_length:]
 
 
@@ -2702,64 +2781,9 @@ class DnsRuntime:
     def _simple_query_fields(wire: bytes) -> tuple | None:
         if len(wire) < 17:
             return None
-        query_id, flags, question_count, answer_count, authority_count, additional_count = struct.unpack_from("!6H", wire)
-        if (
-            flags & 0x8000
-            or flags & 0x7800
-            or flags & ~DNS_SIMPLE_QUERY_FLAGS
-            or question_count != 1
-            or answer_count
-            or authority_count
-            or additional_count > 1
-        ):
-            return None
-
-        offset = 12
-        labels = []
-        name_length = 1
-        terminated = False
-        while offset < len(wire):
-            label_length = wire[offset]
-            offset += 1
-            if label_length == 0:
-                terminated = True
-                break
-            if label_length & 0xC0 or label_length > 63 or offset + label_length > len(wire):
-                return None
-            label = wire[offset:offset + label_length]
-            if DNS_SIMPLE_QUERY_LABEL_RE.fullmatch(label) is None:
-                return None
-            labels.append(label)
-            name_length += label_length + 1
-            if name_length > 255:
-                return None
-            offset += label_length
-        if not terminated or offset + 4 > len(wire):
-            return None
-
-        rdtype, rdclass = struct.unpack_from("!HH", wire, offset)
-        offset += 4
-        if rdtype in (dns.rdatatype.AXFR, dns.rdatatype.IXFR) or rdclass != dns.rdataclass.IN:
-            return None
-
-        edns = -1
-        payload = 0
-        ednsflags = 0
-        if additional_count == 0:
-            if offset != len(wire):
-                return None
-        else:
-            if len(wire) - offset != 11 or wire[offset] != 0:
-                return None
-            opt_type, payload, opt_ttl, option_length = struct.unpack_from("!HHIH", wire, offset + 1)
-            extended_rcode = (opt_ttl >> 24) & 0xFF
-            edns = (opt_ttl >> 16) & 0xFF
-            ednsflags = opt_ttl & 0xFFFF
-            if opt_type != dns.rdatatype.OPT or option_length != 0 or extended_rcode or edns or ednsflags:
-                return None
-
-        qname = b".".join(labels).decode("ascii")
-        return query_id, flags, tuple(labels) + (b"",), qname, rdtype, rdclass, edns, payload, ednsflags
+        query_id = struct.unpack_from("!H", wire)[0]
+        fields = _simple_query_body_fields(wire[2:])
+        return (query_id, *fields) if fields is not None else None
 
     @staticmethod
     def _simple_query_message(fields: tuple) -> dns.message.Message:
