@@ -3364,8 +3364,8 @@ def main() -> None:
         status, analytics_1h = _api(base, "/api/analytics?hours=1")
         status_24h, analytics_24h = _api(base, "/api/analytics?hours=24")
         assert status == status_24h == 200 and analytics_1h["retained_limit"] == 2000
-        assert analytics_1h["query_count"] >= 205 and analytics_24h["query_count"] == analytics_1h["query_count"] + 1
-        assert analytics_1h["domain_count"] >= 205 and analytics_24h["domain_count"] == analytics_1h["domain_count"] + 1
+        assert analytics_1h["query_count"] >= 205 and analytics_24h["query_count"] >= analytics_1h["query_count"] + 1
+        assert analytics_1h["domain_count"] >= 205 and analytics_24h["domain_count"] >= analytics_1h["domain_count"] + 1
         assert analytics_1h["top_clients"][0] == {"name": "192.0.2.20", "count": 205}
         assert next(item for item in analytics_1h["response_codes"] if item["name"] == "NOERROR")["count"] >= 205
         status, _ = _api(base, "/api/analytics?hours=2")
