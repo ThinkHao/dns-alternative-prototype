@@ -1754,10 +1754,11 @@ def main() -> None:
     assert "p95_upper_bound_seconds" in console_html and "updateOverviewPerformance" in console_html
     assert "正在测试每台上游的随机子域 probe-*.example.com. A（7 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
     assert 'id="uTestDomain"' in console_html and 'id="uTestType"' in console_html and "会将此域名发送给组内每台上游" in console_html
-    assert "domain_consistency" in console_html and "业务域名校验条件已变化" in console_html and "业务域名答案" in console_html
-    assert "答案一致性" in console_html and "mismatched_samples" in console_html and "difference_fields" in console_html and "Additional" in console_html and "已禁用自动测速排序" in console_html
+    assert "domain_consistency" in console_html and "业务域名校验条件已变化" in console_html and "拆分上游组" in console_html
+    assert "答案一致性" in console_html and "mismatched_samples" in console_html and "difference_fields" in console_html and "Additional" in console_html and "已禁用“按测速结果调整输入顺序”" in console_html
     assert "function upstreamTestRecommendation" in console_html and "建议优先使用" in console_html and "建议复测后再调整" in console_html
     assert "function upstreamConsistencyExplanation" in console_html and "Answer 为空，NODATA" in console_html and "请填写实际域名进行对照测试" in console_html
+    assert "运行时仍会优先尝试近期延迟较低的上游" in console_html and "测速排序只调整输入配置顺序" in console_html and "按域名分流" in console_html
     assert "function upstreamDomainScopedRecommendation" in console_html and "仅包含此服务器的上游组" in console_html
     assert 'id="applyUpstreamTestOrderButton"' in console_html and "function applyUpstreamTestOrder" in console_html
     assert "未成功的地址保留在末尾作为回退" in console_html and "invalidateUpstreamTestOrder" in console_html

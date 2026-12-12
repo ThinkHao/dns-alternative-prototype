@@ -992,7 +992,7 @@
           mismatched_samples: consistencyChecks.reduce((total, item) => total + Number(item.mismatched_samples || 0), 0),
           unavailable_samples: consistencyChecks.reduce((total, item) => total + Number(item.unavailable_samples || 0), 0),
         };
-        const consistencyExplanation = upstreamConsistencyExplanation(consistency);
+        const consistencyExplanation = upstreamConsistencyExplanation(consistency, domainConsistency);
         const domainScopedRecommendation = upstreamDomainScopedRecommendation(domainConsistency, consistency);
         resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count, combinedConsistency)}${consistencyExplanation ? `\n\n${consistencyExplanation}` : ''}${domainScopedRecommendation ? `\n\n${domainScopedRecommendation}` : ''}\n${consistencySummary}${domainSummary ? `\n${domainSummary}` : ''}\n\n${details}${domainDetailsBlock}${mismatchDetails ? `\n\n${mismatchDetails}` : ''}`;
         const consistencyVerified = consistencyChecks.every(item => !Number(item.mismatched_samples || 0) && !Number(item.unavailable_samples || 0));
@@ -1006,7 +1006,7 @@
         } else if (!parametersUnchanged) {
           resultEl.textContent += '\n\n测速期间业务域名校验条件已变化；请重新测速后再按建议排序。';
         } else if (!consistencyVerified) {
-          resultEl.textContent += '\n\n上游应答不一致或样本不足，已禁用自动测速排序；请先核对各上游的解析策略或业务域名答案。';
+          resultEl.textContent += '\n\n已禁用“按测速结果调整输入顺序”。注意：这只禁用手动测速排序；运行时仍会按近期延迟优先尝试可用上游，并在超时或 SERVFAIL 时回退。若上游使用不同内网、过滤或通配符策略，请拆分上游组，再用解析策略按域名分流。';
         }
       } catch (testError) {
         resultEl.textContent = '';
@@ -1044,16 +1044,18 @@
         ? `建议优先使用 ${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）。`
         : `本次相对较优：${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）；建议复测后再调整。`;
     }
-    function upstreamConsistencyExplanation(consistency) {
-      const mismatches = Array.isArray(consistency?.mismatches) ? consistency.mismatches : [];
+    function upstreamConsistencyExplanation(...consistencyChecks) {
+      const mismatches = consistencyChecks.flatMap(consistency => Array.isArray(consistency?.mismatches) ? consistency.mismatches : []);
+      if (!mismatches.length) return '';
       const negativeResponseDiffers = mismatches.some(sample => {
         const responses = Array.isArray(sample.responses) ? sample.responses : [];
         return responses.some(item => item.rcode === 'NXDOMAIN') &&
           responses.some(item => item.rcode === 'NOERROR' && Number(item.answer_count || 0) === 0);
       });
+      const runtimeNote = '运行时仍会优先尝试近期延迟较低的上游；超时或 SERVFAIL 时才回退。测速排序只调整输入配置顺序，不能锁定每次查询所用的上游。若上游承载不同内网、过滤或通配符策略，请拆分上游组并用解析策略按域名分流。';
       return negativeResponseDiffers
-        ? '诊断：同名查询出现 NXDOMAIN 与 NOERROR（Answer 为空，NODATA）两种响应。两边都没有返回所查记录，但对域名是否存在的判断不同；请核对通配符、过滤规则或上游解析策略。要按业务域名选择线路，请填写实际域名进行对照测试。'
-        : '';
+        ? `诊断：同名查询出现 NXDOMAIN 与 NOERROR（Answer 为空，NODATA）两种响应。两边都没有返回所查记录，但对域名是否存在的判断不同；请核对通配符、过滤规则或上游解析策略。要按业务域名选择线路，请填写实际域名进行对照测试。\n${runtimeNote}`
+        : runtimeNote;
     }
     function upstreamDomainScopedRecommendation(domainConsistency, probeConsistency) {
       const probeNeedsReview = Number(probeConsistency?.mismatched_samples || 0) > 0 || Number(probeConsistency?.unavailable_samples || 0) > 0;
