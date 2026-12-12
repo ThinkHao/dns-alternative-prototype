@@ -2715,7 +2715,7 @@ class DnsRuntime:
 
         rdtype, rdclass = struct.unpack_from("!HH", wire, offset)
         offset += 4
-        if rdtype not in (dns.rdatatype.A, dns.rdatatype.AAAA) or rdclass != dns.rdataclass.IN:
+        if rdtype in (dns.rdatatype.AXFR, dns.rdatatype.IXFR) or rdclass != dns.rdataclass.IN:
             return None
 
         edns = -1
@@ -3007,7 +3007,7 @@ class DnsRuntime:
         if fields is None:
             return None, None
         query_id, flags, name_labels, qname, rdtype, _rdclass, edns, payload, ednsflags = fields
-        qtype = "A" if rdtype == dns.rdatatype.A else "AAAA"
+        qtype = dns.rdatatype.to_text(rdtype)
         config = config if config is not None else self._query_config()
         matching_policies = []
         if config["exact_policies"] or config["suffix_policies"] or (

@@ -1607,7 +1607,13 @@ def _verify_upstream_source_parameters(runtime: DnsRuntime) -> None:
     additional_query.additional.append(dns.rrset.from_text("glue.cache.example.test.", 30, "IN", "A", "192.0.2.1"))
     assert DnsRuntime._cache_key(cache_group, additional_query) is None
     assert DnsRuntime._simple_query_fields(additional_query.to_wire()) is None
-    assert DnsRuntime._simple_query_fields(dns.message.make_query("cache.example.test", "TXT").to_wire()) is None
+    for qtype in ("TXT", "MX", "HTTPS", "SVCB"):
+        generic_query = dns.message.make_query("cache.example.test", qtype)
+        generic_fields = DnsRuntime._simple_query_fields(generic_query.to_wire())
+        assert generic_fields is not None and generic_fields[4] == generic_query.question[0].rdtype
+        assert DnsRuntime._simple_query_message(generic_fields).to_wire() == generic_query.to_wire()
+    for qtype in ("AXFR", "IXFR"):
+        assert DnsRuntime._simple_query_fields(dns.message.make_query("cache.example.test", qtype).to_wire()) is None
 
 
 def _verify_log_batch_deadline_race() -> None:
@@ -2418,9 +2424,23 @@ def main() -> None:
         assert cache_first.answer[0][0].address == cache_second.answer[0][0].address == "203.0.113.8"
         assert cache_second.id == cache_second_query.id
         assert cache_second.answer[0].ttl <= cache_first.answer[0].ttl - 1
+        default_group = runtime._get_group()
+        https_cache_query = dns.message.make_query("cache-https.example.test", "HTTPS")
+        https_cache_response = dns.message.make_response(https_cache_query)
+        https_cache_response.answer.append(dns.rrset.from_text(
+            "cache-https.example.test.", 30, "IN", "HTTPS", '1 . alpn="h2"',
+        ))
+        https_cache_key = runtime._cache_key(default_group, https_cache_query)
+        assert https_cache_key is not None
+        runtime._cache_store(https_cache_key, https_cache_response)
+        udp_dispatch_before_https_cache_hit = runtime.worker_dispatch_wait_stats()["udp"]["count"]
+        https_cache_answer = dns.query.udp(https_cache_query, "127.0.0.1", port=runtime.port, timeout=2)
+        assert https_cache_answer.id == https_cache_query.id
+        assert https_cache_answer.answer[0].rdtype == dns.rdatatype.HTTPS
+        assert str(https_cache_answer.answer[0][0]) == '1 . alpn="h2"'
+        assert runtime.worker_dispatch_wait_stats()["udp"]["count"] == udp_dispatch_before_https_cache_hit
         cache_stats = runtime.info()
         assert cache_stats["cache_hits"] >= 1 and cache_stats["cache_misses"] >= 1 and cache_stats["cache_entries"] >= 1
-        default_group = runtime._get_group()
         assert default_group["_cache_server_key"] == tuple(
             (item["address"], item["port"], item.get("bootstrap_address", ""))
             for item in default_group["servers"]
