@@ -1,6 +1,6 @@
 # 域衡 DNS 替代品
 
-当前正式版为 [v1.0.95](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.95)。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
+当前正式版为 [v1.0.96](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.96)。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
 
 ## 功能范围
 
@@ -15,7 +15,7 @@
 - 上游可使用标准 DNS（UDP，截断时回退 TCP）、DNS-over-TLS 或 DNS-over-HTTPS；加密上游均验证 TLS 证书，DoT 主机名可配置，DoH 可为每个端点指定 bootstrap IP。DoT/DoH 组可选择信任加密上游的 DNSSEC AD 验证标记：本机发送 AD 请求信号，并且只在客户端请求 AD/DO、未设置 CD 时回传上游 AD；明文上游的 AD 始终清除。该选项信任上游验证，不代表本机执行完整 DNSSEC 验签，遵循 [RFC 3655](https://www.rfc-editor.org/rfc/rfc3655.html) 和 [RFC 6840](https://www.rfc-editor.org/rfc/rfc6840.html) 的 AD 位信任与请求语义。
 - DoT 上游转发会在 DNS 工作线程内复用经证书与主机名校验的 TLS 连接；每个线程最多缓存 4 条，空闲 30 秒后关闭，连接异常时自动重连并重试当前查询。
 - DoH 上游转发会在 DNS 工作线程内复用经证书校验的 HTTP/TLS client；每个线程最多缓存 4 个，空闲 30 秒后关闭，并保留源 IP 绑定和 bootstrap IP 设置。
-- 保存上游组前可从控制台并行测试每个端点，以 `example.com. A` 检查 DNS 响应、RCODE 与延迟；测试不会保存配置。DoH/DoT 测试沿用实际转发时的证书校验，查询结果只反映该测试时刻和探测域名。
+- 保存上游组前可从控制台并行测试每个端点，以随机子域检查 DNS 响应、RCODE 与延迟；也可选填业务域名并指定 A/AAAA，对照各上游的实际答案。业务域名会发送给组内每台上游；测试不会保存配置或计入运行时转发统计。DoH/DoT 测试沿用实际转发时的证书校验，结果只反映测试时刻和探测域名。
 - 客户端可通过 `/dns-query` 使用 DNS-over-HTTPS，支持 RFC 8484 GET/POST；HTTPS 由同机反向代理终止，转发客户端地址后仍按递归 CIDR 策略检查。
 - DNS 使用 UDP/TCP，DNS/TCP 持久连接可连续处理多个查询；可选启用客户端 DNS-over-TLS（TLS 1.2 或更新版本，符合 [RFC 7858](https://www.rfc-editor.org/rfc/rfc7858.html) 与 [RFC 8310](https://www.rfc-editor.org/rfc/rfc8310.html) 的基础传输要求），由部署方提供证书和私钥，未配置时不启动 DoT 监听。DNS/TCP 与 DoT 均支持持久连接和多个连续查询；查询日志由后台批量写入，日志与统计读取会等待积压队列写完，默认保留最近 2000 条并按 100 条分页。`DNS_ALT_QUERY_LOG_LIMIT=0` 可关闭自动清理并保留完整历史；无上限会持续占用数据盘，需由部署方监控磁盘并制定备份/清理策略。进程异常退出时尚未落盘的查询日志可能丢失，不影响已保存的 DNS 配置。查询分析支持 1/6/24 小时时间窗、热门域名与客户端、响应码和拦截数；全历史保留模式会通过时间索引筛出所选窗口的数据。
 - 上游转发缓存正、负响应：正答遵守响应 RR TTL，NXDOMAIN/NODATA 负答按 SOA TTL 与 SOA.MINIMUM 的较小值过期；负答必须包含 SOA，且不缓存 SERVFAIL 或无 SOA 依据的负答。同一缓存键的并发未命中会合并为一次上游请求，等待请求会收到各自的 DNS ID 和递减后的 TTL。容量最多 4096 条，缓存位于单进程内，重启后清空。
@@ -343,7 +343,7 @@ sh ./run.sh
 - `POST /api/zones/{id}/records`：新增权威记录；`PUT /api/zones/{id}/records/{record_id}` 编辑记录；`POST /api/zones/{id}/records/{record_id}/delete` 删除记录。新增和编辑均校验区域内名称、记录值和类型冲突；内容变更会备份区域快照并递增 SOA serial，相同内容的重复保存不会递增 serial。
 - `POST /api/zones/{id}/enable|disable|delete`：启停或删除权威区域。
 - `POST /api/upstreams`、`POST /api/upstreams/{name}/delete`：维护上游组。
-- `POST /api/upstreams/test`：不保存配置，向组内所有上游发送相同的 3 个随机子域查询以避开缓存，返回有效 DNS 响应次数、RCODE 和中位/最慢延迟；多上游时还比较 Answer、Authority、Additional、AA/AD/TC/RA 标志（忽略 TTL），展示差异或不可比样本；发现不一致时控制台禁用自动测速排序。NOERROR（含无 A 记录的 NODATA）和 NXDOMAIN 均视为有效响应。
+- `POST /api/upstreams/test`：不保存配置，向组内所有上游发送相同的 3 个随机子域查询以避开缓存，返回有效 DNS 响应次数、RCODE 和中位/最慢延迟；多上游时还比较 Answer、Authority、Additional、AA/AD/TC/RA 标志（忽略 TTL），展示差异或不可比样本。可附加 `test_domain` 与 `test_type`（仅 A/AAAA）比较指定业务域名；发现随机探测或业务答案不一致时，控制台禁用自动测速排序。手动测试不计入运行时转发统计。NOERROR（含 NODATA）和 NXDOMAIN 均视为有效响应。
 - `POST /api/preview`：结构校验、JSON 与 dnsdist 配置预览。
 - `POST /api/apply`：校验并把待发布策略应用到本机 DNS。
 - `POST /api/rollback`：恢复指定快照，提交 `{ "revision_id": 1 }`。
@@ -439,7 +439,7 @@ python benchmark_dns.py --server 172.20.19.113 --port 53 --protocol udp --querie
 
 脚本逐协议输出 JSON，包括成功数、RCODE、QPS、P50/P95/P99 和最大延迟。`--metrics-url` 可在同一结果中附加 DNS 查询、handler、worker 调度、上游等待直方图增量、上游结果计数、缓存计数及队列水位；采集请求直接访问该 URL，不使用系统代理设置。worker 调度指标只统计进入 worker 池的查询；UDP、DNS/TCP 与 DoT 的直接缓存命中会被排除。HTTPS 默认使用系统证书信任校验；遇到自签证书时，`--metrics-ca` 可仅为本次采集追加指定 CA，系统信任库不变，主机名仍须与证书匹配。仅在临时测试且接受中间人风险时，`--metrics-insecure` 可只对指标请求跳过证书和主机名校验，不能与 `--metrics-ca` 同时使用。服务端指标窗口包含预热请求，也可能包含同时发生的其他客户端流量；均值由 Prometheus 直方图 sum/count 增量计算；P95 是桶上界，不是精确分位数，worker 调度计数在复用 TCP 时也不等于 DNS 查询数。`--edns` 会附加一个无选项的 EDNS0 OPT 记录和 1232 字节 payload，用于测量常见 EDNS 客户端路径。TCP 的 `--tcp-connection new` 会将每次建连时间计入查询延迟；`reuse` 会由每个 worker 并行建立并复用一条连接，准备阶段的建连与预热不计入查询耗时，避免串行预建连接造成空闲等待。UDP 的 `--udp-socket new` 每次查询创建 socket，`reuse` 则由每个 worker 复用一个 UDP socket。对照 `new` 与 `reuse` 可估计客户端连接或 socket 创建的影响，服务端仍按真实链路处理请求。上游耗时按传输类型聚合，不带域名、客户端或上游地址标签。`--unique-names` 为每个请求生成不同的随机子域名，减少缓存命中，用于近似观察上游未命中路径。示例中的 `example.com` 应替换为你控制的测试域名；请求会进入真实 DNS 链路并写入查询日志，确认测试范围后再限制请求量，只在测试实例运行。
 
-当前正式版为 [v1.0.95](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.95)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.95` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像；GitHub Release 同时附带两种架构的压缩离线镜像及 SHA256 校验文件，工作流会在上传前回载镜像并核对架构。`compose.offline.yml` 可让已导入的镜像在无网络时直接启动。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 候选离线镜像包及 SHA256 文件，供预发布验证。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
+当前正式版为 [v1.0.96](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.96)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.96` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像；GitHub Release 同时附带两种架构的压缩离线镜像及 SHA256 校验文件，工作流会在上传前回载镜像并核对架构。`compose.offline.yml` 可让已导入的镜像在无网络时直接启动。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 候选离线镜像包及 SHA256 文件，供预发布验证。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
 ## 产品参考
 

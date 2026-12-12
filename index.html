@@ -343,6 +343,8 @@
           <div class="field" id="uTlsServerNameField"><label for="uTlsServerName">TLS 证书主机名（DoT）</label><input id="uTlsServerName" name="tls_server_name" maxlength="253" placeholder="可选，例如 dns.google"><span class="section-meta">启用证书链和主机名校验；留空时用服务器 IP 校验</span></div>
           <div class="field full" id="uTrustDnssecField" style="display:none"><label><input id="uTrustDnssecAd" name="trust_dnssec_ad" type="checkbox"> 信任此加密上游返回的 DNSSEC AD 验证标记</label><span class="section-meta">仅接受证书校验通过的 DoT/DoH 上游；验证由上游完成。本机不做完整 DNSSEC 验签。客户端须请求 AD 或 DO；CD 请求不会被标记为可信。</span></div>
           <div class="field full"><label><input id="uDefault" name="is_default" type="checkbox"> 设为未命中时的默认回退组</label></div>
+          <div class="field"><label for="uTestDomain">业务域名一致性校验（可选）</label><input id="uTestDomain" maxlength="253" autocomplete="off" spellcheck="false" placeholder="例如 www.example.com"><span class="section-meta">会将此域名发送给组内每台上游；用于比较实际业务答案。</span></div>
+          <div class="field"><label for="uTestType">校验记录类型</label><select id="uTestType"><option value="A">A（IPv4）</option><option value="AAAA">AAAA（IPv6）</option></select><span class="section-meta">测速仍使用随机名称绕过缓存；此项只校验答案一致性。</span></div>
         </div>
         <div class="form-error" id="upstreamError" role="alert"></div>
         <div id="upstreamTestResult" class="section-meta" role="status" style="white-space:pre-line;line-height:1.6"></div>
@@ -897,8 +899,8 @@
       lastUpstreamTest = null;
       document.getElementById('applyUpstreamTestOrderButton').disabled = true;
     }
-    function invalidateUpstreamTestOrder() {
-      if (lastUpstreamTest) document.getElementById('upstreamTestResult').textContent += '\n\n配置已变化，请重新测速后再排序。';
+    function invalidateUpstreamTestOrder(reason = '配置已变化') {
+      if (lastUpstreamTest) document.getElementById('upstreamTestResult').textContent += `\n\n${reason}，请重新测速后再排序。`;
       resetUpstreamTestOrder();
     }
     function formatUpstreamTestServer(server, transport) {
@@ -910,6 +912,10 @@
     }
     function applyUpstreamTestOrder() {
       if (!lastUpstreamTest) return;
+      if (lastUpstreamTest.testDomain !== document.getElementById('uTestDomain').value.trim() || lastUpstreamTest.testType !== document.getElementById('uTestType').value) {
+        invalidateUpstreamTestOrder('业务域名校验条件已变化');
+        return;
+      }
       const ranked = rankUpstreamTestResults(lastUpstreamTest.results, lastUpstreamTest.sampleCount);
       if (!ranked.length || lastUpstreamTest.servers.length !== lastUpstreamTest.results.length) return;
       const ordered = ranked.map(entry => entry.index);
@@ -928,11 +934,16 @@
       if (!window.apiConnected) { error.textContent = '请使用 run.ps1 启动本机 API 后测试上游。'; return; }
       button.disabled = true;
       resetUpstreamTestOrder();
-      resultEl.textContent = '正在对每台上游测试同一批随机子域 probe-*.example.com. A（3 次）…';
+      const testDomain = document.getElementById('uTestDomain').value.trim();
+      const testType = document.getElementById('uTestType').value;
+      const testedParameters = JSON.stringify({domain:testDomain,type:testType});
+      resultEl.textContent = `正在测试每台上游的随机子域 probe-*.example.com. A（3 次）${testDomain ? `，并校验 ${testDomain} ${testType} 答案一致性` : ''}…`;
       try {
         const testedPayload = currentUpstreamPayload();
         const testedForm = JSON.stringify(testedPayload);
-        const response = await fetch('/api/upstreams/test', {method:'POST', headers:{'Content-Type':'application/json'}, body:testedForm});
+        const testPayload = {...testedPayload};
+        if (testDomain) { testPayload.test_domain = testDomain; testPayload.test_type = testType; }
+        const response = await fetch('/api/upstreams/test', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(testPayload)});
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || '上游测试失败');
         const details = result.results.map(item => {
@@ -945,9 +956,21 @@
         }).join('\n');
         const consistency = result.consistency || {};
         const consistencySummary = consistency.applicable
-          ? `答案一致性 ${Number(consistency.consistent_samples || 0)}/${Number(consistency.checked_samples || 0)} 个可比样本${Number(consistency.unavailable_samples || 0) ? ` · ${Number(consistency.unavailable_samples)} 个样本无法比较` : ''}`
+          ? `随机探测答案一致性 ${Number(consistency.consistent_samples || 0)}/${Number(consistency.checked_samples || 0)} 个可比样本${Number(consistency.unavailable_samples || 0) ? ` · ${Number(consistency.unavailable_samples)} 个样本无法比较` : ''}`
           : '单上游组，无组内一致性对照';
-        const mismatchDetails = (consistency.mismatches || []).map(sample => {
+        const domainConsistency = result.domain_consistency;
+        const domainSummary = domainConsistency
+          ? domainConsistency.applicable
+            ? `${domainConsistency.query} 答案一致性 ${Number(domainConsistency.consistent_samples || 0)}/${Number(domainConsistency.checked_samples || 0)} 个可比样本${Number(domainConsistency.unavailable_samples || 0) ? ` · ${Number(domainConsistency.unavailable_samples)} 个样本无法比较` : ''}`
+            : `${domainConsistency.query} · 单上游组，无组内一致性对照`
+          : '';
+        const domainDetails = (domainConsistency?.results || []).map(item => {
+          const status = item.ok ? item.rcode : `失败${item.error ? ` · ${item.error}` : ''}`;
+          const latency = item.latency_ms == null ? '延迟 —' : `${Number(item.latency_ms).toFixed(1)} ms`;
+          const answer = item.answer_sample?.length ? ` · ${item.answer_sample.join(', ')}` : ` · ${Number(item.answer_count || 0)} 条 Answer`;
+          return `${item.server}：${status} · ${latency}${answer}`;
+        }).join('\n');
+        const mismatchDetails = [...(consistency.mismatches || []), ...(domainConsistency?.mismatches || [])].map(sample => {
           const responses = sample.responses.map(item => {
             const sections = [
               ['Answer', item.answer_sample],
@@ -961,15 +984,26 @@
           const fields = sample.difference_fields?.length ? ` [${sample.difference_fields.join('、')}]` : '';
           return `响应差异${fields} ${sample.query}：${responses}`;
         }).join('\n');
-        resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count, consistency)}\n${consistencySummary}\n\n${details}${mismatchDetails ? `\n\n${mismatchDetails}` : ''}`;
-        const consistencyVerified = !consistency.applicable || (!Number(consistency.mismatched_samples || 0) && !Number(consistency.unavailable_samples || 0));
-        if (JSON.stringify(currentUpstreamPayload()) === testedForm && consistencyVerified && testedPayload.servers.length > 1 && result.results.length === testedPayload.servers.length && rankUpstreamTestResults(result.results, result.sample_count).length) {
-          lastUpstreamTest = {transport:testedPayload.transport,servers:testedPayload.servers,results:result.results,sampleCount:result.sample_count};
+        const domainDetailsBlock = domainDetails ? `\n\n业务域名校验\n${domainSummary}\n${domainDetails}` : '';
+        const consistencyChecks = [consistency, domainConsistency].filter(item => item?.applicable);
+        const combinedConsistency = {
+          applicable: consistencyChecks.length > 0,
+          mismatched_samples: consistencyChecks.reduce((total, item) => total + Number(item.mismatched_samples || 0), 0),
+          unavailable_samples: consistencyChecks.reduce((total, item) => total + Number(item.unavailable_samples || 0), 0),
+        };
+        resultEl.textContent = `${upstreamTestRecommendation(result.results, result.sample_count, combinedConsistency)}\n${consistencySummary}${domainSummary ? `\n${domainSummary}` : ''}\n\n${details}${domainDetailsBlock}${mismatchDetails ? `\n\n${mismatchDetails}` : ''}`;
+        const consistencyVerified = consistencyChecks.every(item => !Number(item.mismatched_samples || 0) && !Number(item.unavailable_samples || 0));
+        const configUnchanged = JSON.stringify(currentUpstreamPayload()) === testedForm;
+        const parametersUnchanged = JSON.stringify({domain:document.getElementById('uTestDomain').value.trim(),type:document.getElementById('uTestType').value}) === testedParameters;
+        if (configUnchanged && parametersUnchanged && consistencyVerified && testedPayload.servers.length > 1 && result.results.length === testedPayload.servers.length && rankUpstreamTestResults(result.results, result.sample_count).length) {
+          lastUpstreamTest = {transport:testedPayload.transport,servers:testedPayload.servers,results:result.results,sampleCount:result.sample_count,testDomain,testType};
           document.getElementById('applyUpstreamTestOrderButton').disabled = false;
-        } else if (JSON.stringify(currentUpstreamPayload()) !== testedForm) {
+        } else if (!configUnchanged) {
           resultEl.textContent += '\n\n测速期间配置已变化；请重新测速后再按建议排序。';
+        } else if (!parametersUnchanged) {
+          resultEl.textContent += '\n\n测速期间业务域名校验条件已变化；请重新测速后再按建议排序。';
         } else if (!consistencyVerified) {
-          resultEl.textContent += '\n\n上游应答不一致或样本不足，已禁用自动测速排序；请先核对各上游的解析策略。';
+          resultEl.textContent += '\n\n上游应答不一致或样本不足，已禁用自动测速排序；请先核对各上游的解析策略或业务域名答案。';
         }
       } catch (testError) {
         resultEl.textContent = '';
@@ -1626,8 +1660,9 @@
     document.getElementById('pTarget').addEventListener('input', syncActionFields);
     document.getElementById('recordType').addEventListener('change', syncRecordValueHelp);
     document.getElementById('uTransport').addEventListener('change', syncUpstreamFields);
-    document.getElementById('upstreamForm').addEventListener('input', invalidateUpstreamTestOrder);
-    document.getElementById('upstreamForm').addEventListener('change', invalidateUpstreamTestOrder);
+    const handleUpstreamInput = event => invalidateUpstreamTestOrder(['uTestDomain', 'uTestType'].includes(event.target.id) ? '业务域名校验条件已变化' : '配置已变化');
+    document.getElementById('upstreamForm').addEventListener('input', handleUpstreamInput);
+    document.getElementById('upstreamForm').addEventListener('change', handleUpstreamInput);
     document.getElementById('upstreamForm').addEventListener('submit', async event => {
       event.preventDefault();
       const error = document.getElementById('upstreamError');

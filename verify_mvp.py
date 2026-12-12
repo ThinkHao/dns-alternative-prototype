@@ -1735,7 +1735,9 @@ def main() -> None:
     assert 'id="overviewCacheHitRate"' in console_html and 'runtime.cache_hits' in console_html and 'runtime.cache_misses' in console_html
     assert "cacheHits / cacheLookups * 100" in console_html and "尚无上游响应缓存样本" in console_html
     assert "p95_upper_bound_seconds" in console_html and "updateOverviewPerformance" in console_html
-    assert "测试同一批随机子域 probe-*.example.com. A（3 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
+    assert "正在测试每台上游的随机子域 probe-*.example.com. A（3 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
+    assert 'id="uTestDomain"' in console_html and 'id="uTestType"' in console_html and "会将此域名发送给组内每台上游" in console_html
+    assert "domain_consistency" in console_html and "业务域名校验条件已变化" in console_html and "业务域名答案" in console_html
     assert "答案一致性" in console_html and "mismatched_samples" in console_html and "difference_fields" in console_html and "Additional" in console_html and "已禁用自动测速排序" in console_html
     assert "function upstreamTestRecommendation" in console_html and "建议优先使用" in console_html and "建议复测后再调整" in console_html
     assert 'id="applyUpstreamTestOrderButton"' in console_html and "function applyUpstreamTestOrder" in console_html
@@ -1997,6 +1999,36 @@ def main() -> None:
         assert probe_result["answer_count"] == 1 and probe_result["sample_count"] == 3 and probe_result["successful_samples"] == 3
         assert probe_result["latency_ms"] >= 0 and probe_result["median_latency_ms"] == probe_result["latency_ms"]
         assert probe_result["slowest_latency_ms"] >= probe_result["median_latency_ms"] and not probe_result["error"]
+
+        domain_test_queries = []
+
+        def domain_consistency_probe(query, _group, endpoint):
+            qname = query.question[0].name.to_text()
+            qtype = dns.rdatatype.to_text(query.question[0].rdtype)
+            response = dns.message.make_response(query)
+            if qname == "www.example.com.":
+                domain_test_queries.append((qname, qtype, endpoint["address"]))
+                answer = "2001:db8::1" if endpoint["address"] == "198.51.100.61" else "2001:db8::2"
+                response.answer.append(dns.rrset.from_text(qname, 60, "IN", "AAAA", answer))
+            return response
+
+        domain_test_payload = {
+            "name": "business-domain-probe",
+            "servers": ["198.51.100.61", "198.51.100.62"],
+            "test_domain": "www.example.com",
+            "test_type": "AAAA",
+        }
+        with patch.object(runtime, "_query_upstream", side_effect=domain_consistency_probe):
+            status, domain_test = _api(base, "/api/upstreams/test", domain_test_payload)
+        assert status == 200 and domain_test["domain_consistency"]["query"] == "www.example.com. AAAA"
+        assert domain_test["domain_consistency"]["status"] == "inconsistent"
+        assert domain_test["domain_consistency"]["mismatches"][0]["difference_fields"] == ["Answer"]
+        assert sorted(domain_test_queries) == [
+            ("www.example.com.", "AAAA", "198.51.100.61"),
+            ("www.example.com.", "AAAA", "198.51.100.62"),
+        ]
+        assert _api(base, "/api/upstreams/test", {**domain_test_payload, "test_domain": "bad..example"})[0] == 400
+        assert _api(base, "/api/upstreams/test", {**domain_test_payload, "test_type": "MX"})[0] == 400
 
         compared_names = {"198.51.100.61": [], "198.51.100.62": []}
 

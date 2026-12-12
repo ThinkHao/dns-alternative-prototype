@@ -2371,7 +2371,17 @@ class DnsRuntime:
             return response
         return last_servfail
 
-    def test_upstream_group(self, group: dict) -> dict:
+    def test_upstream_group(self, group: dict, test_domain: str | None = None, test_type: str = "A") -> dict:
+        if test_type not in {"A", "AAAA"}:
+            raise ValueError("真实域名一致性测试仅支持 A 或 AAAA 记录。")
+        domain_name = None
+        if test_domain is not None:
+            if not isinstance(test_domain, str) or not test_domain.strip():
+                raise ValueError("真实域名不能为空。")
+            try:
+                domain_name = dns.name.from_text(test_domain.strip(), origin=dns.name.root)
+            except dns.exception.DNSException as exc:
+                raise ValueError("真实域名格式不正确。") from exc
         probe_qnames = tuple(f"probe-{secrets.token_hex(6)}.example.com." for _ in range(UPSTREAM_CONNECTIVITY_TEST_SAMPLES))
         semantic_flag_mask = dns.flags.AA | dns.flags.AD | dns.flags.TC | dns.flags.RA
         semantic_flag_names = (
@@ -2505,12 +2515,103 @@ class DnsRuntime:
             "unavailable_samples": unavailable_samples,
             "mismatches": mismatches,
         }
+        domain_consistency = None
+        if domain_name is not None:
+            domain_query = f"{domain_name.to_text()} {test_type}"
+
+            def check_domain(server: dict) -> tuple[dict, dict | None]:
+                label = server["address"] if group["transport"] == "doh" else f'{server["address"]}:{server["port"]}'
+                query = dns.message.make_query(domain_name, test_type)
+                started = time.monotonic()
+                try:
+                    response = self._query_upstream(query, group, server)
+                    rcode = dns.rcode.to_text(response.rcode())
+                    observation = {
+                        "signature": signature(response),
+                        "rcode": rcode,
+                        "flags": [name for bit, name in semantic_flag_names if response.flags & bit],
+                        "answer_count": sum(len(rrset) for rrset in response.answer),
+                        "answer_sample": section_sample(response.answer),
+                        "authority_sample": section_sample(response.authority),
+                        "additional_sample": section_sample(response.additional),
+                    }
+                    latency_ms = (time.monotonic() - started) * 1000
+                    return ({
+                        "server": label,
+                        "ok": response.rcode() in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN),
+                        "rcode": rcode,
+                        "latency_ms": round(latency_ms, 2),
+                        "answer_count": observation["answer_count"],
+                        "answer_sample": observation["answer_sample"],
+                        "authority_sample": observation["authority_sample"],
+                        "additional_sample": observation["additional_sample"],
+                        "flags": observation["flags"],
+                    }, observation)
+                except UPSTREAM_QUERY_ERRORS as exc:
+                    latency_ms = (time.monotonic() - started) * 1000
+                    return ({
+                        "server": label,
+                        "ok": False,
+                        "rcode": "",
+                        "latency_ms": round(latency_ms, 2),
+                        "answer_count": 0,
+                        "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                    }, None)
+
+            with ThreadPoolExecutor(max_workers=min(len(group["servers"]), 8)) as pool:
+                checked_domain_results = list(pool.map(check_domain, group["servers"]))
+            domain_results = [result for result, _observation in checked_domain_results]
+            domain_observations = [observation for _result, observation in checked_domain_results]
+            domain_mismatches = []
+            domain_checked_samples = 0
+            domain_unavailable_samples = 0
+            if len(domain_results) > 1:
+                if any(not result["ok"] for result in domain_results) or any(observation is None for observation in domain_observations):
+                    domain_unavailable_samples = 1
+                else:
+                    domain_checked_samples = 1
+                    signatures = [observation["signature"] for observation in domain_observations]
+                    if len(set(signatures)) > 1:
+                        reference = signatures[0]
+                        difference_fields = [
+                            field
+                            for index, field in enumerate(("响应码", "标志位", "Answer", "Authority", "Additional"))
+                            if any(candidate[index] != reference[index] for candidate in signatures[1:])
+                        ]
+                        domain_mismatches.append({
+                            "query": domain_query,
+                            "difference_fields": difference_fields,
+                            "responses": [
+                                {
+                                    "server": result["server"],
+                                    "rcode": observation["rcode"],
+                                    "flags": observation["flags"],
+                                    "answer_count": observation["answer_count"],
+                                    "answer_sample": observation["answer_sample"],
+                                    "authority_sample": observation["authority_sample"],
+                                    "additional_sample": observation["additional_sample"],
+                                }
+                                for result, observation in checked_domain_results
+                            ],
+                        })
+            domain_consistency = {
+                "query": domain_query,
+                "applicable": len(domain_results) > 1,
+                "status": "single_upstream" if len(domain_results) < 2 else "inconsistent" if domain_mismatches else "incomplete" if domain_unavailable_samples else "consistent",
+                "checked_samples": domain_checked_samples,
+                "consistent_samples": domain_checked_samples - len(domain_mismatches),
+                "mismatched_samples": len(domain_mismatches),
+                "unavailable_samples": domain_unavailable_samples,
+                "mismatches": domain_mismatches,
+                "results": domain_results,
+            }
         return {
             "query": "probe-*.example.com. A",
             "sample_count": UPSTREAM_CONNECTIVITY_TEST_SAMPLES,
             "transport": group["transport"],
             "ok": all(result["ok"] for result in results),
             "consistency": consistency,
+            "domain_consistency": domain_consistency,
             "results": results,
         }
 

@@ -2002,7 +2002,14 @@ class Handler(SimpleHTTPRequestHandler):
                 if not isinstance(payload, dict):
                     raise ValueError("上游测试配置必须是 JSON 对象。")
                 upstream = normalize_upstream(payload)
-                return self.send_json(200, RUNTIME.test_upstream_group(upstream))
+                raw_test_domain = payload.get("test_domain")
+                if raw_test_domain is not None and not isinstance(raw_test_domain, str):
+                    raise ValueError("真实域名必须是文本。")
+                test_domain = normalize_zone_name(raw_test_domain) + "." if raw_test_domain and raw_test_domain.strip() else None
+                test_type = str(payload.get("test_type", "A")).strip().upper()
+                if test_type not in {"A", "AAAA"}:
+                    raise ValueError("真实域名一致性测试仅支持 A 或 AAAA 记录。")
+                return self.send_json(200, RUNTIME.test_upstream_group(upstream, test_domain, test_type))
             if path == "/api/upstreams":
                 return self.save_upstream(payload)
             if path == "/api/preview":
