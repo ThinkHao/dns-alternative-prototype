@@ -1672,6 +1672,12 @@ def main() -> None:
     assert "window.apiConnectionError = describeApiFailure(endpoint, error);\n        clearAuthenticatedState();" in console_html
     assert 'id="serviceStatusBadge"' in console_html and "renderServiceStatusBadge" in console_html
     assert "DNS 服务运行中" in console_html and "需要管理员登录" in console_html
+    assert 'id="runtimeStateLabel" data-state="connecting"' in console_html
+    assert "function managementApiStatus()" in console_html and "function renderConnectionIndicators()" in console_html
+    assert "管理 API 响应超时" in console_html and "管理 API 返回错误" in console_html and "管理 API 连接失败" in console_html
+    assert "点击右上角“管理员登录”后查看 DNS 状态、策略和查询日志。" in console_html
+    assert '.state-label[data-state="online"]' in console_html and '.state-label[data-state="error"]' in console_html
+    assert '<strong id="overviewDataLabel">正在连接管理 API</strong>' in console_html
     assert "本机 MVP" not in console_html and "DNS 只监听回环地址" not in console_html and "演示操作员" not in console_html
     assert "document.getElementById('clock').textContent = new Date().toLocaleString" in console_html
     assert 'id="uSourceAddress"' in console_html and "source_address:String(form.get('source_address')" in console_html
