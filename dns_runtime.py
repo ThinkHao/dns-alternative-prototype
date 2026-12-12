@@ -1048,6 +1048,8 @@ class DnsRuntime:
             "transports": ["udp", "tcp"] + (["dot"] if self.dot_server else []),
             "query_count": self._query_count,
         }
+        result["query_duration_stats"] = self.query_duration_stats()
+        result["upstream_query_duration_stats"] = self.upstream_query_duration_stats()
         result.update({f"udp_{key}": value for key, value in self.udp_server.stats().items()})
         result.update({f"tcp_{key}": value for key, value in self.tcp_server.stats().items()})
         if self.dot_server:
@@ -1138,10 +1140,23 @@ class DnsRuntime:
                     count += bucket_count
                     cumulative.append(count)
                 count += bins[-1]
+                def percentile_upper_bound(fraction: float) -> float | None:
+                    if count == 0:
+                        return None
+                    rank = math.ceil(count * fraction)
+                    return next((
+                        DNS_QUERY_DURATION_BUCKETS[index]
+                        for index, cumulative_count in enumerate(cumulative)
+                        if cumulative_count >= rank
+                    ), None)
+
                 stats[transport] = {
                     "buckets": cumulative,
                     "count": count,
                     "sum": sums_by_transport[transport],
+                    "mean_seconds": sums_by_transport[transport] / count if count else None,
+                    "p50_upper_bound_seconds": percentile_upper_bound(0.50),
+                    "p95_upper_bound_seconds": percentile_upper_bound(0.95),
                 }
             return stats
 

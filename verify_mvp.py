@@ -376,6 +376,21 @@ def _verify_adaptive_timeout_for_known_fast_upstream(runtime: DnsRuntime) -> Non
             runtime._server_offsets.pop(slow_group["name"], None)
 
 
+def _verify_duration_summaries(runtime: DnsRuntime) -> None:
+    lock = threading.Lock()
+    bins = {"udp": [0] * (len(dns_runtime.DNS_QUERY_DURATION_BUCKETS) + 1)}
+    sums = {"udp": 0.0}
+    for duration in (0.0005, 0.004, 0.02, 0.04, 0.2):
+        runtime._record_duration(lock, bins, sums, "udp", duration)
+    stats = runtime._duration_stats(lock, bins, sums)["udp"]
+    assert stats["count"] == 5 and abs(stats["mean_seconds"] - 0.0529) < 1e-9
+    assert stats["p50_upper_bound_seconds"] == 0.025
+    assert stats["p95_upper_bound_seconds"] == 0.25
+    runtime._record_duration(lock, bins, sums, "udp", 6.0)
+    overflow = runtime._duration_stats(lock, bins, sums)["udp"]
+    assert overflow["count"] == 6 and overflow["p95_upper_bound_seconds"] is None
+
+
 def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
     fast = {"address": "198.51.100.12", "port": 53}
     slow = {"address": "198.51.100.13", "port": 53}
@@ -1688,6 +1703,8 @@ def main() -> None:
     assert "出口线路标签" in console_html and "转发策略会继承此标签" in console_html
     assert "state.upstream_stats" in console_html and "真实转发状态" in console_html
     assert "renderUpstreamTrend" in console_html and "latency_history" in console_html and "最近 5 分钟趋势" in console_html
+    assert 'id="overviewQueryP95"' in console_html and 'id="overviewUpstreamMean"' in console_html
+    assert "p95_upper_bound_seconds" in console_html and "updateOverviewPerformance" in console_html
     assert "测试同一批随机子域 probe-*.example.com. A（3 次）" in console_html and "median_latency_ms" in console_html and "successful_samples" in console_html
     assert "答案一致性" in console_html and "mismatched_samples" in console_html and "difference_fields" in console_html and "Additional" in console_html and "已禁用自动测速排序" in console_html
     assert "function upstreamTestRecommendation" in console_html and "建议优先使用" in console_html and "建议复测后再调整" in console_html
@@ -1790,11 +1807,14 @@ def main() -> None:
     _verify_upstream_server_cooldown(runtime)
     _verify_adaptive_timeout_for_known_fast_upstream(runtime)
     _verify_upstream_latency_order(runtime)
+    _verify_duration_summaries(runtime)
     _verify_upstream_latency_restart_hints(runtime)
     _verify_upstream_fastest_first_and_fallback(runtime)
     _verify_upstream_servfail_fallback(runtime)
     _verify_upstream_runtime_stats(runtime)
     assert runtime.info()["transports"] == ["udp", "tcp"]
+    runtime_duration_stats = runtime.info()["query_duration_stats"]["udp"]
+    assert "p50_upper_bound_seconds" in runtime_duration_stats and "p95_upper_bound_seconds" in runtime_duration_stats
     transfer_keyring_lookups: list[bool] = []
     original_transfer_keyring = runtime._transfer_tsig_keyring
 

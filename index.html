@@ -213,6 +213,8 @@
               <div class="preview-line"><span>服务状态</span><strong id="overviewListenerStatus">等待 API</strong></div>
               <div class="preview-line"><span>本次启动已处理查询</span><strong id="overviewQueryCount">—</strong></div>
               <div class="preview-line"><span>当前上游缓存条目</span><strong id="overviewCacheEntries">—</strong></div>
+              <div class="preview-line"><span title="本机 DNS 收到请求到生成响应的耗时，包含上游等待，不含客户端网络；P95 使用直方图桶上界估算。">本机 DNS 查询 P95（本次启动）</span><strong id="overviewQueryP95">—</strong></div>
+              <div class="preview-line"><span title="仅统计转发到 DNS 上游的等待时间，不含缓存命中。">上游等待均值（本次启动）</span><strong id="overviewUpstreamMean">—</strong></div>
             </div>
           </section>
           <section class="section">
@@ -701,7 +703,7 @@
       document.getElementById('runtimeStatus').textContent = statusText;
       document.getElementById('overviewDataLabel').textContent = window.apiConnected ? '本机实时数据' : apiStatus.title;
       document.getElementById('overviewDataNote').textContent = window.apiConnected
-        ? 'QPS 根据本机 DNS 进程计数计算；请求列表来自本机查询日志。'
+        ? 'QPS 和耗时来自本机 DNS 进程；请求列表来自本机查询日志。'
         : apiStatus.detail;
       renderServiceStatusBadge(apiStatus);
     }
@@ -730,6 +732,7 @@
       document.getElementById('overviewListener').textContent = runtime.endpoint || (authNeedsLogin ? '登录后显示' : '—');
       document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? apiUnavailable : running ? '运行中' : '已停止';
       document.getElementById('overviewCacheEntries').textContent = window.apiConnected ? Number(runtime.cache_entries || 0).toLocaleString('zh-CN') : '—';
+      updateOverviewPerformance(runtime, window.apiConnected, running);
       document.getElementById('clearCacheButton').disabled = !window.apiConnected || !running;
       document.getElementById('overviewDnsTransports').textContent = window.apiConnected && runtime.transports?.length ? runtime.transports.map(value => value.toUpperCase()).join(' / ') : '—';
       document.getElementById('overviewQueryCount').textContent = window.apiConnected ? Number(runtime.query_count || 0).toLocaleString('zh-CN') : '—';
@@ -995,6 +998,48 @@
         ? `建议优先使用 ${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）。`
         : `本次相对较优：${best.server}（${successful}/${total} 次成功，中位 ${latency} ms）；建议复测后再调整。`;
     }
+    function updateOverviewPerformance(runtime, apiConnected, running) {
+      const queryElement = document.getElementById('overviewQueryP95');
+      const upstreamElement = document.getElementById('overviewUpstreamMean');
+      if (!apiConnected || !running) {
+        const status = apiConnected ? 'DNS 服务未运行' : 'API 未连接';
+        queryElement.textContent = status;
+        upstreamElement.textContent = status;
+        queryElement.title = '';
+        upstreamElement.title = '';
+        return;
+      }
+
+      const queryStats = runtime.query_duration_stats || {};
+      const formatP95 = stats => {
+        if (!Number(stats?.count)) return null;
+        const bound = stats.p95_upper_bound_seconds;
+        if (bound == null) return '> 5 s';
+        const milliseconds = Number(bound) * 1000;
+        return `≤ ${milliseconds >= 1 ? milliseconds.toFixed(milliseconds % 1 ? 1 : 0) : milliseconds.toFixed(2)} ms`;
+      };
+      const queryParts = ['udp', 'tcp'].map(transport => {
+        const value = formatP95(queryStats[transport]);
+        return value ? `${transport.toUpperCase()} ${value}` : '';
+      }).filter(Boolean);
+      queryElement.textContent = queryParts.length ? queryParts.join(' · ') : '暂无样本';
+      queryElement.title = ['udp', 'tcp'].map(transport => {
+        const count = Number(queryStats[transport]?.count || 0);
+        return `${transport.toUpperCase()} ${count.toLocaleString('zh-CN')} 次`;
+      }).join('；') + '。P95 为本次启动以来的桶上界估算。';
+
+      const upstreamStats = Object.values(runtime.upstream_query_duration_stats || {});
+      const upstreamCount = upstreamStats.reduce((total, stats) => total + Number(stats.count || 0), 0);
+      const upstreamSum = upstreamStats.reduce((total, stats) => total + Number(stats.sum || 0), 0);
+      if (!upstreamCount) {
+        upstreamElement.textContent = '暂无转发样本';
+        upstreamElement.title = '缓存命中和本机权威响应不计入上游等待。';
+        return;
+      }
+      const meanMilliseconds = upstreamSum / upstreamCount * 1000;
+      upstreamElement.textContent = `${meanMilliseconds >= 10 ? meanMilliseconds.toFixed(0) : meanMilliseconds.toFixed(1)} ms`;
+      upstreamElement.title = `${upstreamCount.toLocaleString('zh-CN')} 次上游请求的加权平均等待时间。`;
+    }
     function renderLiveState() {
       const runtime = state.dns_runtime || {};
       const running = Boolean(runtime.running);
@@ -1011,6 +1056,7 @@
         document.getElementById('overviewListener').textContent = runtime.endpoint || (authNeedsLogin ? '登录后显示' : '—');
         document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? apiUnavailable : running ? '运行中' : '已停止';
         document.getElementById('overviewCacheEntries').textContent = window.apiConnected ? Number(runtime.cache_entries || 0).toLocaleString('zh-CN') : '—';
+        updateOverviewPerformance(runtime, window.apiConnected, running);
         document.getElementById('clearCacheButton').disabled = !window.apiConnected || !running;
         document.getElementById('overviewDnsTransports').textContent = window.apiConnected && runtime.transports?.length ? runtime.transports.map(value => value.toUpperCase()).join(' / ') : '—';
         document.getElementById('overviewQueryCount').textContent = window.apiConnected ? Number(runtime.query_count || 0).toLocaleString('zh-CN') : '—';
