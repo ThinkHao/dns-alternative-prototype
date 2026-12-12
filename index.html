@@ -213,6 +213,7 @@
               <div class="preview-line"><span>服务状态</span><strong id="overviewListenerStatus">等待 API</strong></div>
               <div class="preview-line"><span>本次启动已处理查询</span><strong id="overviewQueryCount">—</strong></div>
               <div class="preview-line"><span>当前上游缓存条目</span><strong id="overviewCacheEntries">—</strong></div>
+              <div class="preview-line"><span title="命中率 = 命中 ÷ (命中 + 未命中)；仅统计本次启动以来的上游响应缓存，不含权威缓存。">上游响应缓存命中率（本次启动）</span><strong id="overviewCacheHitRate">—</strong></div>
               <div class="preview-line"><span title="本机 DNS 收到请求到生成响应的耗时，包含上游等待，不含客户端网络；P95 使用直方图桶上界估算。">本机 DNS 查询 P95（本次启动）</span><strong id="overviewQueryP95">—</strong></div>
               <div class="preview-line"><span title="仅统计转发到 DNS 上游的等待时间，不含缓存命中。">上游等待均值（本次启动）</span><strong id="overviewUpstreamMean">—</strong></div>
             </div>
@@ -1002,14 +1003,27 @@
     function updateOverviewPerformance(runtime, apiConnected, running) {
       const queryElement = document.getElementById('overviewQueryP95');
       const upstreamElement = document.getElementById('overviewUpstreamMean');
+      const cacheHitElement = document.getElementById('overviewCacheHitRate');
       if (!apiConnected || !running) {
         const status = apiConnected ? 'DNS 服务未运行' : 'API 未连接';
         queryElement.textContent = status;
         upstreamElement.textContent = status;
+        cacheHitElement.textContent = status;
         queryElement.title = '';
         upstreamElement.title = '';
+        cacheHitElement.title = '';
         return;
       }
+
+      const cacheHits = Math.max(0, Number(runtime.cache_hits || 0));
+      const cacheMisses = Math.max(0, Number(runtime.cache_misses || 0));
+      const cacheLookups = cacheHits + cacheMisses;
+      cacheHitElement.textContent = cacheLookups
+        ? `${(cacheHits / cacheLookups * 100).toFixed(1)}%`
+        : '暂无样本';
+      cacheHitElement.title = cacheLookups
+        ? `${cacheHits.toLocaleString('zh-CN')} 次命中，${cacheMisses.toLocaleString('zh-CN')} 次未命中；统计本次启动以来的上游响应缓存。`
+        : '尚无上游响应缓存样本。';
 
       const queryStats = runtime.query_duration_stats || {};
       const formatP95 = stats => {
