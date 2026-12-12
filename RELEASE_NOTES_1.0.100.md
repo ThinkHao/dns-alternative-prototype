@@ -9,3 +9,5 @@
 
 - `verify_mvp.py` 覆盖常见记录类型的轻量解析、AXFR/IXFR 回退，以及 HTTPS 缓存命中响应和 worker 派发计数。
 - `verify_benchmark_dns.py` 覆盖 DNS 基准工具、TCP 连接复用及缓存命中时的 worker 派发指标。
+- 测试机 `172.20.19.113` 实测：UDP、4 并发、1000 次请求、预热 12 次，HTTPS 热缓存从 1.0.99 的 675 QPS / p95 9.38 ms 提升到 1.0.100 的 1800 QPS / p95 3.52 ms；同条件 A 记录控制组为 1804 QPS / p95 3.00 ms。
+- DNS/TCP 复用连接下 HTTPS 热缓存达到 1407 QPS / p95 3.91 ms；UDP、TCP 测试均 1000 次成功，缓存命中时无 worker 派发，队列保持为空。
