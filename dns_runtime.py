@@ -1795,24 +1795,34 @@ class DnsRuntime:
                 failure = self._upstream_server_failures.get(key)
                 if failure and failure[0] > 0 and failure[1] <= now:
                     # Recovery probes must not delay a recently successful endpoint.
-                    return (5, 0.0)
+                    return (6, 0.0)
                 stats = self._upstream_server_stats.get(key)
                 if not stats:
-                    return (0, 0.0)
+                    return (2 if has_fresh_successful_endpoint else 0, 0.0)
                 latency = stats.get("recent_latency_ms")
                 observed_at = stats.get("last_latency_at")
                 if latency is None or observed_at is None:
-                    return (0, 0.0)
+                    return (2 if has_fresh_successful_endpoint else 0, 0.0)
                 stale = now - observed_at >= UPSTREAM_LATENCY_STALE_SECONDS
                 servfail = stats.get("last_rcode") == dns.rcode.to_text(dns.rcode.SERVFAIL)
                 if stale:
                     # Retain historical latency so a known-slow endpoint does not
                     # jump ahead of a recently successful one after samples expire.
-                    return (4 if servfail else 3, float(latency))
+                    return (5 if servfail else 4, float(latency))
                 if servfail:
-                    return (2, float(latency))
+                    return (3, float(latency))
                 return (1, float(latency))
 
+            has_fresh_successful_endpoint = any(
+                (stats := self._upstream_server_stats.get(self._upstream_server_key(group, server)))
+                and stats.get("recent_latency_ms") is not None
+                and stats.get("last_latency_at") is not None
+                and now - stats["last_latency_at"] < UPSTREAM_LATENCY_STALE_SECONDS
+                and stats.get("last_rcode") != dns.rcode.to_text(dns.rcode.SERVFAIL)
+                and not stats.get("last_error")
+                and not self._upstream_server_failures.get(self._upstream_server_key(group, server))
+                for server in available
+            )
             available.sort(key=latency_order)
             if available:
                 return available + cooling_down

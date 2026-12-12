@@ -392,7 +392,7 @@ def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
     for offset in range(3):
         with runtime._lock:
             runtime._server_offsets[group["name"]] = offset
-        assert runtime._ordered_servers(group) == [unobserved, fast, slow]
+        assert runtime._ordered_servers(group) == [fast, slow, unobserved]
 
     runtime._record_upstream_result(group, unobserved, success=True, latency_ms=30, rcode=dns.rcode.NOERROR)
     for offset in range(3):
@@ -637,7 +637,8 @@ def _verify_upstream_runtime_stats(runtime: DnsRuntime) -> None:
 def _verify_upstream_latency_restart_hints(runtime: DnsRuntime) -> None:
     fast = {"address": "198.51.100.31", "port": 53}
     slow = {"address": "198.51.100.32", "port": 53}
-    group = {"name": "latency-restart-verify", "transport": "udp", "servers": [slow, fast]}
+    unobserved = {"address": "198.51.100.33", "port": 53}
+    group = {"name": "latency-restart-verify", "transport": "udp", "servers": [slow, fast, unobserved]}
     keys = [runtime._upstream_server_key(group, server) for server in group["servers"]]
     original_path = runtime._upstream_stats_path
     original_dirty = runtime._upstream_stats_dirty
@@ -661,7 +662,7 @@ def _verify_upstream_latency_restart_hints(runtime: DnsRuntime) -> None:
                     runtime._upstream_server_stats.pop(key, None)
                 runtime._upstream_stats_dirty = False
             runtime._load_upstream_server_stats()
-            assert runtime._ordered_servers(group) == [fast, slow], "fresh latency hints should survive restart and retain fastest-first order"
+            assert runtime._ordered_servers(group) == [fast, slow, unobserved], "restored healthy endpoints should precede an unobserved fallback"
             saved = json.loads(runtime._upstream_stats_path.read_text(encoding="utf-8"))
             for entry in saved["entries"]:
                 entry["observed_at"] = time.time() - dns_runtime.UPSTREAM_LATENCY_STALE_SECONDS - 1
