@@ -438,6 +438,17 @@ def main() -> int:
             }
             print(json.dumps(metadata, ensure_ascii=False), flush=True)
 
+            def print_measurement(workload: str, concurrency: int, item: dict) -> None:
+                report = {"workload": workload, "concurrency": concurrency, **item}
+                client_cpu = report.get("client_cpu")
+                if client_cpu and args.client_cpus:
+                    report["client_cpu_quota_cores"] = args.client_cpus
+                    report["client_cpu_quota_fraction"] = round(
+                        client_cpu["average_cores"] / args.client_cpus,
+                        3,
+                    )
+                print(json.dumps(report, ensure_ascii=False), flush=True)
+
             if args.wait_for_external_client:
                 print("隔离 DNS 链路已就绪；外部客户端完成后按回车清理副本。", flush=True)
                 sys.stdin.readline()
@@ -447,13 +458,13 @@ def main() -> int:
                         image, staged_script, dns_host, args.dns_port, args.api_port, concurrency,
                         args.queries, args.warmup, args.client_cpus, args.name, args.timeout,
                     ):
-                        print(json.dumps({"workload": "hot", "concurrency": concurrency, **item}, ensure_ascii=False), flush=True)
+                        print_measurement("hot", concurrency, item)
                 if args.cold_queries:
                     for item in run_benchmark(
                         image, staged_script, dns_host, args.dns_port, args.api_port, args.cold_concurrency,
                         args.cold_queries, 0, args.client_cpus, args.name, args.timeout, unique_names=True,
                     ):
-                        print(json.dumps({"workload": "cold", "concurrency": args.cold_concurrency, **item}, ensure_ascii=False), flush=True)
+                        print_measurement("cold", args.cold_concurrency, item)
         finally:
             cleanup(container_name, container_created, work_dir, dnsdist_process, dnsdist_config, dnsdist_log)
         print(json.dumps({"cleanup": "isolated container and temporary database removed"}, ensure_ascii=False), flush=True)

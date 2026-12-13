@@ -461,6 +461,8 @@ python benchmark_dns.py --server 172.20.19.113 --port 53 --protocol udp --querie
 
 在 Rocky/Podman 测试机上对容器内 Python DNS runtime 后端做并发基准，使用 `deploy/podman/isolated_benchmark.py`。默认直接模式不经过 dnsdist，用于比较应用后端版本；完整入口测量见下方 `--full-path` 模式。工具以 SQLite 在线备份创建独立数据库，使用同一应用镜像启动副本；默认只绑定回环地址，也可将 DNS 绑定到显式指定的私有测试网卡地址。API 始终只监听回环，且不会接管或访问正式 53 端口。完成后自动删除容器和临时数据。需要 root、Podman，以及仓库中的 `benchmark_dns.py`：
 
+同机容器模式的每条结果会同时报告 `client_cpu.average_cores`、客户端 CPU 配额和配额使用比例。配额使用比例接近 `1.0` 时，压测客户端可能限制测得的吞吐；外部客户端模式则使用 `benchmark_dns.py` 报告的进程 CPU 用量。
+
 ```sh
 sudo python3 deploy/podman/isolated_benchmark.py \
   --queries 20000 --warmup 128 \
