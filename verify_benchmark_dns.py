@@ -7,6 +7,7 @@ import json
 import importlib.util
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -105,6 +106,54 @@ def metrics_payload(tcp_query_count: int, cache_hits: int, upstream_results: dic
     return "\n".join(lines) + "\n"
 
 
+def verify_static_suffix_match_reuse(runtime: DnsRuntime) -> None:
+    db = sqlite3.connect(server.DB_PATH)
+    try:
+        db.execute(
+            "INSERT INTO policies(name,domain,network,line,priority,action_type,target,ttl,schedule_json,expires_on,status,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("benchmark suffix", "*.bench.example.test", "127.0.0.0/8", "bench", 999, "answer", "192.0.2.44", 30, "", "", "启用", "2026-12-14T00:00:00+08:00"),
+        )
+        db.commit()
+    finally:
+        db.close()
+    runtime.invalidate_query_config()
+    assert not runtime._query_config()["has_dynamic_policies"]
+    runtime._active_blocklists()
+
+    calls = [0]
+    calls_lock = threading.Lock()
+    original_match = runtime._matching_policies
+
+    def counted_match(*args, **kwargs):
+        with calls_lock:
+            calls[0] += 1
+        return original_match(*args, **kwargs)
+
+    runtime._matching_policies = counted_match
+    try:
+        for protocol in ("udp", "tcp"):
+            for index in range(3):
+                query = dns.message.make_query(f"{protocol}-{index}.bench.example.test", "A")
+                if protocol == "udp":
+                    response = dns.query.udp(query, "127.0.0.1", port=runtime.port, timeout=2)
+                else:
+                    response = dns.query.tcp(query, "127.0.0.1", port=runtime.port, timeout=2)
+                assert response.answer[0][0].address == "192.0.2.44"
+        assert calls[0] == 6, f"static suffix policy matched {calls[0]} times for 6 unique DNS queries"
+    finally:
+        runtime._matching_policies = original_match
+        db = sqlite3.connect(server.DB_PATH)
+        try:
+            db.execute("DELETE FROM policies WHERE name=?", ("benchmark suffix",))
+            db.commit()
+        finally:
+            db.close()
+        runtime.invalidate_query_config()
+        runtime._query_config()
+        runtime._active_blocklists()
+
+
 def main() -> None:
     verify_isolated_dnsdist_path_config()
     original_db_path = server.DB_PATH
@@ -126,7 +175,6 @@ def main() -> None:
                 response.answer.append(dns.rrset.from_text(query.question[0].name, 30, "IN", "A", "192.0.2.10"))
             return response.to_wire()
 
-        runtime.answer = answer
         runtime.start()
 
         class MetricsHandler(BaseHTTPRequestHandler):
@@ -169,6 +217,8 @@ def main() -> None:
         tls_metrics_thread = threading.Thread(target=tls_metrics_server.serve_forever, daemon=True)
         tls_metrics_thread.start()
         try:
+            verify_static_suffix_match_reuse(runtime)
+            runtime.answer = answer
             result = subprocess.run(
                 [
                     sys.executable,

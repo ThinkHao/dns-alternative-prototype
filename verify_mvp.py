@@ -1324,7 +1324,7 @@ def _verify_proxy_protocol_v2() -> None:
 
         fast_path_clients: list[str] = []
 
-        def answer_proxy_cache_hit(wire: bytes, client_ip: str, _transport: str, *, fields=None):
+        def answer_proxy_cache_hit(wire: bytes, client_ip: str, _transport: str, *, fields=None, prepared_matches=None):
             if client_ip != "198.51.100.43":
                 return None
             fast_path_clients.append(client_ip)

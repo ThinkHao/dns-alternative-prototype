@@ -332,6 +332,7 @@ class _BoundedRequestMixIn:
                 wire, sock = request
                 client_ip = client_address[0]
                 prepared_request = None
+                prepared_matches = []
                 cached = None
                 with self._stats_lock:
                     self._active_requests += 1
@@ -342,7 +343,9 @@ class _BoundedRequestMixIn:
                             prepared_request = (wire, sock, client_ip)
                         fields = runtime._simple_query_fields(wire)
                         if fields is not None:
-                            cached = runtime.answer_cache_hit(wire, client_ip, "udp", fields=fields)
+                            cached = runtime.answer_cache_hit(
+                                wire, client_ip, "udp", fields=fields, prepared_matches=prepared_matches,
+                            )
                     except (ValueError, OSError):
                         pass
                     except Exception:
@@ -352,6 +355,8 @@ class _BoundedRequestMixIn:
                         self._active_requests -= 1
                 if prepared_request is not None:
                     request = prepared_request
+                if prepared_matches and prepared_matches[0]:
+                    request = (wire, sock, client_ip, prepared_matches[0])
                 if cached is not None:
                     response, handler_started = cached
                     try:
@@ -599,7 +604,10 @@ class _AsyncDNSStreamServer:
                 self._backpressure_wait_seconds += time.monotonic() - queued_at
         return False
 
-    def _process_dns_query(self, wire: bytes, client_ip: str, queued_at: float) -> tuple[list[bytes], float]:
+    def _process_dns_query(
+        self, wire: bytes, client_ip: str, queued_at: float,
+        prepared_matching_policies: tuple[dict, list[dict], list[dict], tuple] | None = None,
+    ) -> tuple[list[bytes], float]:
         with self._stats_lock:
             self._active_requests += 1
         try:
@@ -608,7 +616,13 @@ class _AsyncDNSStreamServer:
             transfer_started = handler_started
             responses = self.runtime.authoritative_transfer(wire, client_ip)
             if responses is None:
-                response = self.runtime.answer(wire, client_ip, transport=self.transport)
+                if prepared_matching_policies:
+                    response = self.runtime.answer(
+                        wire, client_ip, transport=self.transport,
+                        prepared_matching_policies=prepared_matching_policies,
+                    )
+                else:
+                    response = self.runtime.answer(wire, client_ip, transport=self.transport)
                 responses = [response] if response else []
             else:
                 self.runtime._record_query_duration(self.transport, time.monotonic() - transfer_started)
@@ -676,14 +690,18 @@ class _AsyncDNSStreamServer:
                 try:
                     with self._stats_lock:
                         self._active_requests += 1
+                    prepared_matches = []
                     try:
-                        cached = self.runtime.answer_cache_hit(wire, client_ip, self.transport)
+                        cached = self.runtime.answer_cache_hit(
+                            wire, client_ip, self.transport, prepared_matches=prepared_matches,
+                        )
                     finally:
                         with self._stats_lock:
                             self._active_requests -= 1
                     if cached is None:
                         future = asyncio.get_running_loop().run_in_executor(
-                            self._executor, self._process_dns_query, wire, client_ip, queued_at
+                            self._executor, self._process_dns_query, wire, client_ip, queued_at,
+                            prepared_matches[0] if prepared_matches else None,
                         )
                         responses, handler_started = await future
                     else:
@@ -794,7 +812,10 @@ class _TLSServer(_TCPServer):
 class _UDPHandler(socketserver.BaseRequestHandler):
     def handle(self):
         handler_started = time.monotonic()
-        if len(self.request) == 3:
+        prepared_matching_policies = None
+        if len(self.request) == 4:
+            wire, sock, client_ip, prepared_matching_policies = self.request
+        elif len(self.request) == 3:
             wire, sock, client_ip = self.request
         else:
             wire, sock = self.request
@@ -804,7 +825,13 @@ class _UDPHandler(socketserver.BaseRequestHandler):
                 client_ip, wire = parse_proxy_v2_header(wire, 0x2, client_ip)
             except ValueError:
                 return
-        response = self.server.runtime.answer(wire, client_ip, transport="udp")
+        if prepared_matching_policies:
+            response = self.server.runtime.answer(
+                wire, client_ip, transport="udp",
+                prepared_matching_policies=prepared_matching_policies,
+            )
+        else:
+            response = self.server.runtime.answer(wire, client_ip, transport="udp")
         if response:
             sock.sendto(response, self.client_address)
         self.server.runtime._record_handler_duration("udp", time.monotonic() - handler_started)
@@ -1504,6 +1531,7 @@ class DnsRuntime:
                 index.setdefault(root, []).append((row, network, suffix_policy, root))
             cached = {
                 "policies": policies,
+                "has_dynamic_policies": any(row["schedule_json"] or row["expires_on"] for row in policies),
                 "exact_policies": exact_policies,
                 "suffix_policies": suffix_policies,
                 "exact_policy_network_indexes": self._build_policy_network_indexes(exact_policies),
@@ -3312,14 +3340,20 @@ class DnsRuntime:
                 self._query_log_write_errors += len(batch)
             print(f"DNS query log batch write failed: {exc}", flush=True)
 
-    def answer(self, wire: bytes, client_ip: str, transport: str = "udp") -> bytes | None:
+    def answer(
+        self, wire: bytes, client_ip: str, transport: str = "udp",
+        *, prepared_matching_policies: tuple[dict, list[dict], list[dict], tuple] | None = None,
+    ) -> bytes | None:
         started = time.monotonic()
         try:
-            return self._answer(wire, client_ip)
+            return self._answer(wire, client_ip, prepared_matching_policies=prepared_matching_policies)
         finally:
             self._record_query_duration(transport, time.monotonic() - started)
 
-    def answer_cache_hit(self, wire: bytes, client_ip: str, transport: str, *, fields: tuple | None = None) -> tuple[bytes, float] | None:
+    def answer_cache_hit(
+        self, wire: bytes, client_ip: str, transport: str, *, fields: tuple | None = None,
+        prepared_matches: list | None = None,
+    ) -> tuple[bytes, float] | None:
         started = time.monotonic()
         config = self._query_config_snapshot[1]
         blocklists_loaded, active_blocklists = self._blocklist_cache_snapshot
@@ -3339,6 +3373,11 @@ class DnsRuntime:
             allow_shared_policy_response=True,
         )
         if cached is None:
+            if (
+                prepared_matches is not None and _matching_policies and not active_blocklists
+                and not config.get("has_dynamic_policies", True)
+            ):
+                prepared_matches.append((config, _matching_policies, active_blocklists, fields))
             return None
         self._record_query_duration(transport, time.monotonic() - started)
         return cached, started
@@ -3410,19 +3449,32 @@ class DnsRuntime:
                 while len(shared_cache) > DNS_POLICY_RESPONSE_CACHE_MAX_ENTRIES:
                     shared_cache.popitem(last=False)
 
-    def _answer(self, wire: bytes, client_ip: str) -> bytes | None:
+    def _answer(
+        self, wire: bytes, client_ip: str, *,
+        prepared_matching_policies: tuple[dict, list[dict], list[dict], tuple] | None = None,
+    ) -> bytes | None:
         started = time.monotonic()
         flight = None
         flight_key = None
         flight_owner = False
         flight_response_wire = None
         matching_policies = None
+        prepared_fields = None
         try:
-            fields = self._simple_query_fields(wire)
+            if prepared_matching_policies is not None:
+                config, _matches, blocklists, prepared_fields = prepared_matching_policies
+                if not (
+                    self._query_config_snapshot[1] is config
+                    and self._blocklist_cache_snapshot[1] is blocklists
+                    and not blocklists
+                ):
+                    prepared_matching_policies = None
+            fields = prepared_fields if prepared_fields is not None else self._simple_query_fields(wire)
             if fields is not None:
-                cached, matching_policies = self._answer_simple_cache_hit(wire, client_ip, started, fields)
-                if cached is not None:
-                    return cached
+                if prepared_matching_policies is None:
+                    cached, matching_policies = self._answer_simple_cache_hit(wire, client_ip, started, fields)
+                    if cached is not None:
+                        return cached
                 query = self._simple_query_message(fields)
             else:
                 query = dns.message.from_wire(wire)
@@ -3444,7 +3496,9 @@ class DnsRuntime:
                 self._log(client_ip, qname, qtype, "区域传送需 TCP", "UDP/DNS 消息", "REFUSED", (time.monotonic() - started) * 1000)
                 return response.to_wire()
             policy = None
-            if matching_policies is None:
+            if prepared_matching_policies is not None:
+                matching_policies = prepared_matching_policies[1]
+            elif matching_policies is None:
                 matching_policies = self._matching_policies(client_ip, qname, qtype)
             for candidate in matching_policies:
                 if candidate["action_type"] == "answer_pool":
