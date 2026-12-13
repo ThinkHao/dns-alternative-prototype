@@ -1981,6 +1981,11 @@ def _verify_static_policy_response_cache() -> None:
     cached, _matching = runtime._answer_simple_cache_hit(
         query.to_wire(), "127.0.0.1", time.monotonic(), fields, config=config, active_blocklists=[],
     )
+    assert cached is None
+    cached, _matching = runtime._answer_simple_cache_hit(
+        query.to_wire(), "127.0.0.1", time.monotonic(), fields, config=config, active_blocklists=[],
+        allow_shared_policy_response=True,
+    )
     response = dns.message.from_wire(cached)
     assert response.id == query.id
     assert response.answer[0][0].address == "192.0.2.44"
