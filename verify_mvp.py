@@ -1866,6 +1866,92 @@ def _verify_policy_matching_skips_clock_without_temporal_rules() -> None:
     assert [match["id"] for match in matches] == [policy["id"]]
 
 
+def _verify_policy_matching_result_cache() -> None:
+    runtime = object.__new__(DnsRuntime)
+    runtime._policy_match_cache_local = threading.local()
+    calls = [0]
+    returned_matches = [{"id": 1, "action_type": "answer"}]
+
+    def matching(*_args, **_kwargs):
+        calls[0] += 1
+        return returned_matches
+
+    runtime._matching_policies = matching
+    config = {"has_dynamic_policies": False}
+    blocklists = []
+    first = runtime._cached_matching_policies(
+        "127.0.0.1", "Api.Example.test.", "A", config=config, active_blocklists=blocklists,
+    )
+    second = runtime._cached_matching_policies(
+        "127.0.0.1", "api.example.test", "A", config=config, active_blocklists=blocklists,
+    )
+    assert first is second and calls[0] == 1
+
+    changed_config = {"has_dynamic_policies": False}
+    runtime._cached_matching_policies(
+        "127.0.0.1", "api.example.test", "A", config=changed_config, active_blocklists=blocklists,
+    )
+    changed_blocklists = []
+    runtime._cached_matching_policies(
+        "127.0.0.1", "api.example.test", "A", config=changed_config, active_blocklists=changed_blocklists,
+    )
+    assert calls[0] == 3
+
+    current_blocklists = [[]]
+    runtime._active_blocklists = lambda: current_blocklists[0]
+    implicit_blocklist_config = {"has_dynamic_policies": False}
+    runtime._cached_matching_policies(
+        "127.0.0.1", "api.example.test", "A", config=implicit_blocklist_config, active_blocklists=None,
+    )
+    current_blocklists[0] = [{"id": 1, "domains": {"example.test"}}]
+    runtime._cached_matching_policies(
+        "127.0.0.1", "api.example.test", "A", config=implicit_blocklist_config, active_blocklists=None,
+    )
+    assert calls[0] == 5
+
+    dynamic_config = {"has_dynamic_policies": True}
+    runtime._cached_matching_policies(
+        "127.0.0.1", "api.example.test", "A", config=dynamic_config, active_blocklists=changed_blocklists,
+    )
+    runtime._cached_matching_policies(
+        "127.0.0.1", "api.example.test", "A", config=dynamic_config, active_blocklists=changed_blocklists,
+    )
+    assert calls[0] == 7
+
+    returned_matches = [{"id": 2, "action_type": "answer_pool"}]
+    pool_config = {"has_dynamic_policies": False}
+    runtime._cached_matching_policies(
+        "127.0.0.1", "api.example.test", "A", config=pool_config, active_blocklists=changed_blocklists,
+    )
+    runtime._cached_matching_policies(
+        "127.0.0.1", "api.example.test", "A", config=pool_config, active_blocklists=changed_blocklists,
+    )
+    assert calls[0] == 9
+
+    returned_matches = [{"id": index, "action_type": "answer"} for index in range(
+        dns_runtime.DNS_POLICY_MATCH_CACHE_MAX_MATCHES + 1
+    )]
+    large_config = {"has_dynamic_policies": False}
+    runtime._cached_matching_policies(
+        "127.0.0.1", "api.example.test", "A", config=large_config, active_blocklists=changed_blocklists,
+    )
+    runtime._cached_matching_policies(
+        "127.0.0.1", "api.example.test", "A", config=large_config, active_blocklists=changed_blocklists,
+    )
+    assert calls[0] == 11
+
+    returned_matches = [{"id": 3, "action_type": "answer"}]
+    bounded_config = {"has_dynamic_policies": False}
+    for index in range(dns_runtime.DNS_POLICY_MATCH_CACHE_MAX_ENTRIES + 1):
+        runtime._cached_matching_policies(
+            "127.0.0.1", f"node-{index}.example.test", "A",
+            config=bounded_config, active_blocklists=changed_blocklists,
+        )
+    cache = runtime._policy_match_cache_local.matches
+    assert len(cache) == dns_runtime.DNS_POLICY_MATCH_CACHE_MAX_ENTRIES
+    assert ("127.0.0.1", "node-0.example.test", "A") not in cache
+
+
 def _verify_policy_network_prefix_index() -> None:
     suffix_entries = []
     exact_entries = []
@@ -1939,7 +2025,16 @@ def _verify_static_policy_response_cache() -> None:
     config = {"exact_policies": {domain: entries}, "suffix_policies": {}}
     runtime = object.__new__(DnsRuntime)
     runtime._query_config = lambda: config
-    runtime._active_blocklists = lambda: []
+    active_blocklists = []
+    runtime._active_blocklists = lambda: active_blocklists
+    matching_calls = [0]
+    original_matching_policies = runtime._matching_policies
+
+    def counted_matching_policies(*args, **kwargs):
+        matching_calls[0] += 1
+        return original_matching_policies(*args, **kwargs)
+
+    runtime._matching_policies = counted_matching_policies
     runtime._policy_response_cache_shared = OrderedDict()
     runtime._policy_response_cache_shared_lock = threading.Lock()
     logged_queries = []
@@ -1966,6 +2061,7 @@ def _verify_static_policy_response_cache() -> None:
         assert response.edns == (0 if edns else -1)
         assert response.payload == (8192 if edns else 0)
     assert len(logged_queries) == len(cases)
+    assert matching_calls[0] == 1
 
     cache = runtime._policy_response_cache()
     assert len(cache) == 4
@@ -2009,6 +2105,7 @@ def main() -> None:
     _verify_log_batch_deadline_race()
     _verify_query_log_batch_size()
     _verify_policy_matching_skips_clock_without_temporal_rules()
+    _verify_policy_matching_result_cache()
     _verify_policy_network_prefix_index()
     _verify_static_policy_response_cache()
     _verify_legacy_migration()

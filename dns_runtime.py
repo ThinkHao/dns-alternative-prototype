@@ -103,6 +103,8 @@ DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
 POLICY_NETWORK_INDEX_THRESHOLD = 16
 DNS_POLICY_RESPONSE_CACHE_MAX_ENTRIES = 128
+DNS_POLICY_MATCH_CACHE_MAX_ENTRIES = 128
+DNS_POLICY_MATCH_CACHE_MAX_MATCHES = 16
 DOT_UPSTREAM_CONNECTION_CACHE_SIZE = 4
 DOT_UPSTREAM_CONNECTION_IDLE_SECONDS = 30.0
 DOH_UPSTREAM_CLIENT_CACHE_SIZE = 4
@@ -1009,6 +1011,7 @@ class DnsRuntime:
         self._query_log_dropped = 0
         self._response_cache: OrderedDict[tuple, tuple[bytes, tuple[int, ...], float, float]] = OrderedDict()
         self._policy_response_cache_local = threading.local()
+        self._policy_match_cache_local = threading.local()
         self._policy_response_cache_shared: OrderedDict = OrderedDict()
         self._policy_response_cache_shared_lock = threading.Lock()
         self._authoritative_cache_lock = threading.Lock()
@@ -1684,6 +1687,59 @@ class DnsRuntime:
                 })
         candidates.sort(key=lambda row: (-row["priority"], -row["prefix"], -int(row["exact"]), -row["domain_length"], row["id"]))
         return candidates
+
+    def _cached_matching_policies(
+        self,
+        client_ip: str,
+        qname: str,
+        qtype: str,
+        *,
+        config: dict,
+        active_blocklists: list[dict] | None,
+    ) -> list[dict]:
+        active_blocklists = active_blocklists if active_blocklists is not None else self._active_blocklists()
+        cache_local = getattr(self, "_policy_match_cache_local", None)
+        if cache_local is None:
+            cache_local = threading.local()
+            self._policy_match_cache_local = cache_local
+        cache = getattr(cache_local, "matches", None)
+        if cache is None:
+            cache = OrderedDict()
+            cache_local.matches = cache
+        if (
+            getattr(cache_local, "config", None) is not config
+            or getattr(cache_local, "active_blocklists", None) is not active_blocklists
+        ):
+            cache.clear()
+            cache_local.config = config
+            cache_local.active_blocklists = active_blocklists
+
+        if config.get("has_dynamic_policies"):
+            return self._matching_policies(
+                client_ip, qname, qtype, config=config, active_blocklists=active_blocklists,
+            )
+
+        cache_qname = qname.rstrip(".")
+        if not cache_qname.isascii():
+            cache_qname = cache_qname.encode("idna").decode("ascii")
+        cache_key = (client_ip, cache_qname.lower(), qtype)
+        cached = cache.get(cache_key)
+        if cached is not None:
+            cache.move_to_end(cache_key)
+            return cached
+
+        matches = self._matching_policies(
+            client_ip, qname, qtype, config=config, active_blocklists=active_blocklists,
+        )
+        if (
+            len(matches) <= DNS_POLICY_MATCH_CACHE_MAX_MATCHES
+            and all(policy.get("action_type") != "answer_pool" for policy in matches)
+        ):
+            cache[cache_key] = matches
+            cache.move_to_end(cache_key)
+            while len(cache) > DNS_POLICY_MATCH_CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
+        return matches
 
     def _active_blocklists(self) -> list[dict]:
         loaded, cached = self._blocklist_cache_snapshot
@@ -3185,11 +3241,10 @@ class DnsRuntime:
         query_id, flags, name_labels, qname, rdtype, _rdclass, edns, payload, ednsflags = fields
         qtype = dns.rdatatype.to_text(rdtype)
         config = config if config is not None else self._query_config()
+        active_blocklists = active_blocklists if active_blocklists is not None else self._active_blocklists()
         matching_policies = []
-        if config["exact_policies"] or config["suffix_policies"] or (
-            active_blocklists if active_blocklists is not None else self._active_blocklists()
-        ):
-            matching_policies = self._matching_policies(
+        if config["exact_policies"] or config["suffix_policies"] or active_blocklists:
+            matching_policies = self._cached_matching_policies(
                 client_ip, qname, qtype, config=config, active_blocklists=active_blocklists,
             )
             if matching_policies:
