@@ -132,6 +132,28 @@ def now_text() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def query_log_timestamp(row: sqlite3.Row) -> str:
+    try:
+        epoch = row["created_at_epoch"]
+    except (IndexError, KeyError):
+        epoch = None
+    if epoch is not None:
+        try:
+            epoch_value = float(epoch)
+            if epoch_value > 0:
+                return datetime.fromtimestamp(epoch_value, timezone.utc).astimezone().isoformat(timespec="seconds")
+        except (OverflowError, OSError, TypeError, ValueError):
+            pass
+    text = str(row["created_at"] or "")
+    try:
+        created_at = datetime.fromisoformat(text)
+    except ValueError:
+        return text
+    if created_at.tzinfo is None:
+        created_at = created_at.astimezone()
+    return created_at.isoformat(timespec="seconds")
+
+
 def csv_safe_cell(value: object) -> str:
     text = str(value if value is not None else "").replace("\x00", "")
     if text.lstrip().startswith(("=", "+", "-", "@")):
@@ -784,7 +806,7 @@ def read_state() -> dict:
             for row in db.execute("SELECT * FROM domain_blocklists ORDER BY name")
         ]
         logs = [
-            [row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]]
+            [query_log_timestamp(row), row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]]
             for row in db.execute("SELECT * FROM query_logs ORDER BY id DESC LIMIT 200")
         ]
     dns_runtime = RUNTIME.info() if RUNTIME else {"running": False, "host": DNS_HOST, "port": DNS_PORT, "endpoint": dns_endpoint(), "transports": [], "query_count": 0}
@@ -795,7 +817,7 @@ def read_state() -> dict:
 def read_live_state() -> dict:
     with connect() as db:
         logs = [
-            [row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]]
+            [query_log_timestamp(row), row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]]
             for row in db.execute("SELECT * FROM query_logs ORDER BY id DESC LIMIT 5")
         ]
     dns_runtime = RUNTIME.info() if RUNTIME else {"running": False, "host": DNS_HOST, "port": DNS_PORT, "endpoint": dns_endpoint(), "transports": [], "query_count": 0}
@@ -1910,11 +1932,15 @@ class Handler(SimpleHTTPRequestHandler):
             output.truncate(0)
             with connect() as db:
                 cursor = db.execute(
-                    f"SELECT created_at,client_ip,qname,qtype,rcode,target,latency_ms,action FROM query_logs{where} ORDER BY id DESC",
+                    f"SELECT created_at,created_at_epoch,client_ip,qname,qtype,rcode,target,latency_ms,action FROM query_logs{where} ORDER BY id DESC",
                     values,
                 )
                 while rows := cursor.fetchmany(1000):
-                    writer.writerows([[csv_safe_cell(item) for item in row] for row in rows])
+                    writer.writerows([
+                        [csv_safe_cell(query_log_timestamp(row))]
+                        + [csv_safe_cell(row[key]) for key in ("client_ip", "qname", "qtype", "rcode", "target", "latency_ms", "action")]
+                        for row in rows
+                    ])
                     self.wfile.write(output.getvalue().encode("utf-8"))
                     output.seek(0)
                     output.truncate(0)
@@ -1941,7 +1967,7 @@ class Handler(SimpleHTTPRequestHandler):
             with connect() as db:
                 total = db.execute(f"SELECT COUNT(*) FROM query_logs{where}", values).fetchone()[0]
                 rows = db.execute(f"SELECT * FROM query_logs{where} ORDER BY id DESC LIMIT 100 OFFSET ?", (*values, offset)).fetchall()
-            logs = [[row["created_at"], row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]] for row in rows]
+            logs = [[query_log_timestamp(row), row["client_ip"], row["qname"], row["qtype"], row["rcode"], row["target"], f'{row["latency_ms"]:.2f} ms', row["action"]] for row in rows]
             return self.send_json(200, {"logs": logs, "total": total, "page": page, "page_size": 100, "retained_limit": QUERY_LOG_RETENTION_LIMIT})
         if path == "/api/analytics":
             try:
