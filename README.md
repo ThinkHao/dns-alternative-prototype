@@ -464,11 +464,14 @@ python benchmark_dns.py --server 172.20.19.113 --port 53 --protocol udp --querie
 
 同机容器模式的每条结果会同时报告 `client_cpu.average_cores`、客户端 CPU 配额和配额使用比例。配额使用比例接近 `1.0` 时，压测客户端可能限制测得的吞吐；外部客户端模式则使用 `benchmark_dns.py` 报告的进程 CPU 用量。
 
+压测副本默认使用 64 个 UDP worker 和 128 个 TCP/DoT worker。可通过 `--udp-workers`、`--stream-workers` 在 1–512 范围内设置；启动元数据会回读实际 worker 数。每次运行只测试一组配置，重复运行即可对比 worker 数量。
+
 ```sh
 sudo python3 deploy/podman/isolated_benchmark.py \
   --queries 20000 --warmup 128 \
   --concurrency 8 --concurrency 32 \
-  --server-cpus 1.5 --client-cpus 1.5
+  --server-cpus 1.5 --client-cpus 1.5 \
+  --udp-workers 8 --stream-workers 8
 ```
 
 默认只测热查询；可用 `--cold-queries 1000 --cold-concurrency 8` 增加冷查询样本，这会向配置的上游发送唯一测试域名。不要对承载真实客户端的正式 53 端口运行压力测试：查询日志有留存上限，压测可能轮换掉较早日志。

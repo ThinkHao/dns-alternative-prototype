@@ -64,6 +64,13 @@ def positive_float(value: str) -> float:
     return number
 
 
+def worker_count(value: str) -> int:
+    number = positive_int(value)
+    if number > 512:
+        raise argparse.ArgumentTypeError("worker 数必须为 1 至 512。")
+    return number
+
+
 def validate_ports(dns_host: str, dns_port: int, api_port: int, backend_port: Optional[int] = None) -> None:
     ports = [dns_port, api_port] + ([backend_port] if backend_port is not None else [])
     if any(not 1024 <= port <= 65535 for port in ports) or len(set(ports)) != len(ports):
@@ -395,7 +402,7 @@ def backup_database(source_path: Path, target_path: Path) -> None:
     os.chown(target_path, CONTAINER_UID, CONTAINER_UID)
 
 
-def wait_for_api(port: int, dns_host: str, dns_port: int, expected_version: Optional[str], timeout: float = 30) -> None:
+def wait_for_api(port: int, dns_host: str, dns_port: int, expected_version: Optional[str], timeout: float = 30) -> dict:
     opener = build_opener(ProxyHandler({}))
     url = f"http://127.0.0.1:{port}/api/health"
     deadline = time.monotonic() + timeout
@@ -412,7 +419,7 @@ def wait_for_api(port: int, dns_host: str, dns_port: int, expected_version: Opti
                 raise BenchmarkError("隔离 DNS listener 未绑定预期地址和端口。")
             if expected_version and health.get("version") != expected_version:
                 raise BenchmarkError(f"隔离副本版本 {health.get('version')} 与源镜像版本不一致。")
-            return
+            return runtime
         except Exception as exc:
             last_error = str(exc) or exc.__class__.__name__
         time.sleep(0.25)
@@ -513,6 +520,8 @@ def main() -> int:
     parser.add_argument("--concurrency", type=positive_int, action="append", help="可重复；默认比较 8 和 32")
     parser.add_argument("--client-cpus", type=positive_float, default=1.5)
     parser.add_argument("--server-cpus", type=positive_float, default=1.5)
+    parser.add_argument("--udp-workers", type=worker_count, default=64, help="隔离 runtime 的 UDP worker 数；范围 1–512")
+    parser.add_argument("--stream-workers", type=worker_count, default=128, help="隔离 runtime 的 TCP/DoT worker 数；范围 1–512")
     parser.add_argument("--name", default="example.com")
     parser.add_argument("--timeout", type=positive_float, default=3.0)
     parser.add_argument("--cold-queries", type=int, default=0, help="可选的唯一名称冷查询数；0 表示不访问上游")
@@ -566,7 +575,8 @@ def main() -> int:
                 "--env", f"DNS_ALT_DNS_PORT={backend_port if args.full_path else args.dns_port}",
                 "--env", "DNS_ALT_DB_PATH=/data/benchmark.sqlite3",
                 "--env", "DNS_ALT_QUERY_LOG_LIMIT=2000",
-                "--env", "DNS_ALT_STREAM_WORKERS=128",
+                "--env", f"DNS_ALT_STREAM_WORKERS={args.stream_workers}",
+                "--env", f"DNS_ALT_UDP_WORKERS={args.udp_workers}",
                 "--env", "DNS_ALT_UDP_RCVBUF=4194304",
             ]
             if args.full_path:
@@ -580,7 +590,7 @@ def main() -> int:
             run(podman_run)
             runtime_host = "127.0.0.1" if args.full_path else dns_host
             runtime_port = backend_port if args.full_path else args.dns_port
-            wait_for_api(args.api_port, runtime_host, runtime_port, version_from_image(image))
+            runtime_info = wait_for_api(args.api_port, runtime_host, runtime_port, version_from_image(image))
             if args.full_path:
                 metrics_port = reserve_loopback_port({args.dns_port, args.api_port, backend_port})
                 dnsdist_process, dnsdist_config, dnsdist_log = start_dnsdist(
@@ -605,6 +615,8 @@ def main() -> int:
                 "client_mode": "external" if args.wait_for_external_client else "same-host container",
                 "client_cpus": None if args.wait_for_external_client else args.client_cpus,
                 "server_cpus": args.server_cpus,
+                "udp_workers": runtime_info.get("udp_workers"),
+                "stream_workers": runtime_info.get("tcp_workers"),
                 "dnsdist_cpu_quota": "host default" if args.full_path else None,
                 "dnsdist_metrics_listener": f"127.0.0.1:{metrics_port}" if metrics_port else None,
                 "source_database_modified": False,
