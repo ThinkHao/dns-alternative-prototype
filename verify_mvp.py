@@ -1865,6 +1865,65 @@ def _verify_policy_matching_skips_clock_without_temporal_rules() -> None:
     assert [match["id"] for match in matches] == [policy["id"]]
 
 
+def _verify_policy_network_prefix_index() -> None:
+    suffix_entries = []
+    exact_entries = []
+
+    def add_entry(
+        entries,
+        policy_id: int,
+        network: str,
+        *,
+        suffix: bool,
+        priority: int = 100,
+        action_type: str = "block_nxdomain",
+        target: str = "test",
+    ) -> None:
+        root = "example.test" if suffix else "api.example.test"
+        row = {
+            "id": policy_id, "name": f"policy-{policy_id}", "domain": root, "line": f"policy-{policy_id}",
+            "schedule_json": "", "expires_on": "", "action_type": action_type, "target": target,
+            "priority": priority, "ttl": 60,
+        }
+        entries.append((row, ipaddress.ip_network(network), suffix, root))
+
+    for index in range(18):
+        network = f"198.18.{index // 256}.{index % 256}/32"
+        add_entry(suffix_entries, index + 1, network, suffix=True)
+        add_entry(exact_entries, index + 101, network, suffix=False)
+    add_entry(suffix_entries, 50, "192.0.2.0/24", suffix=True, priority=150, action_type="answer", target="192.0.2.50")
+    add_entry(suffix_entries, 51, "2001:db8::/32", suffix=True, priority=120)
+    add_entry(exact_entries, 150, "192.0.2.0/24", suffix=False, priority=250, action_type="answer", target="192.0.2.150")
+    add_entry(exact_entries, 151, "2001:db8::/32", suffix=False, priority=220)
+
+    config = {
+        "exact_policies": {"api.example.test": exact_entries},
+        "suffix_policies": {"example.test": suffix_entries},
+        "exact_policy_network_indexes": DnsRuntime._build_policy_network_indexes({"api.example.test": exact_entries}),
+        "suffix_policy_network_indexes": DnsRuntime._build_policy_network_indexes({"example.test": suffix_entries}),
+    }
+    assert config["exact_policy_network_indexes"]
+    assert config["suffix_policy_network_indexes"]
+    runtime = object.__new__(DnsRuntime)
+    runtime._query_config = lambda: config
+    runtime._active_blocklists = lambda: []
+    runtime._simple_query_fields = lambda _wire: None
+    runtime._log = lambda *_args: None
+
+    legacy_config = {"exact_policies": config["exact_policies"], "suffix_policies": config["suffix_policies"]}
+    for client_ip in ("192.0.2.20", "::ffff:192.0.2.20", "203.0.113.8"):
+        for qname in ("www.example.test", "api.example.test"):
+            indexed = DnsRuntime._matching_policies(runtime, client_ip, qname, "A", config=config)
+            legacy = DnsRuntime._matching_policies(runtime, client_ip, qname, "A", config=legacy_config)
+            assert [row["id"] for row in indexed] == [row["id"] for row in legacy]
+    assert [row["id"] for row in DnsRuntime._matching_policies(runtime, "::ffff:192.0.2.20", "api.example.test", "A", config=config)] == [150, 50]
+    for qname, expected_address in (("www.example.test", "192.0.2.50"), ("api.example.test", "192.0.2.150")):
+        query = dns.message.make_query(qname, "A")
+        response_wire = DnsRuntime._answer(runtime, query.to_wire(), "192.0.2.20")
+        response = dns.message.from_wire(response_wire)
+        assert response.answer[0][0].address == expected_address
+
+
 def main() -> None:
     # The verifier only calls loopback services; inherited workstation proxies
     # must not intercept requests to its temporary local HTTP servers.
@@ -1875,6 +1934,7 @@ def main() -> None:
     _verify_log_batch_deadline_race()
     _verify_query_log_batch_size()
     _verify_policy_matching_skips_clock_without_temporal_rules()
+    _verify_policy_network_prefix_index()
     _verify_legacy_migration()
     _verify_query_log_retention()
     _verify_query_log_queue_overflow_is_nonblocking()

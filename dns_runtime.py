@@ -101,6 +101,7 @@ DEFAULT_RECURSION_ALLOW_CIDRS = (
 )
 DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
+POLICY_NETWORK_INDEX_THRESHOLD = 16
 DOT_UPSTREAM_CONNECTION_CACHE_SIZE = 4
 DOT_UPSTREAM_CONNECTION_IDLE_SECONDS = 30.0
 DOH_UPSTREAM_CLIENT_CACHE_SIZE = 4
@@ -1501,6 +1502,8 @@ class DnsRuntime:
                 "policies": policies,
                 "exact_policies": exact_policies,
                 "suffix_policies": suffix_policies,
+                "exact_policy_network_indexes": self._build_policy_network_indexes(exact_policies),
+                "suffix_policy_network_indexes": self._build_policy_network_indexes(suffix_policies),
                 "zones": zones,
                 "zones_by_name": {zone["name"].lower(): zone for zone in zones},
                 "groups": groups,
@@ -1508,6 +1511,27 @@ class DnsRuntime:
             }
             self._query_config_snapshot = (time.monotonic(), cached)
             return cached
+
+    @staticmethod
+    def _build_policy_network_indexes(
+        policies_by_domain: dict[str, list[tuple]],
+    ) -> dict[str, dict]:
+        indexes = {}
+        for domain, entries in policies_by_domain.items():
+            if len(entries) < POLICY_NETWORK_INDEX_THRESHOLD:
+                continue
+            networks_by_family = {}
+            for entry in entries:
+                network = entry[1]
+                prefix_length = network.prefixlen
+                mask = ((1 << prefix_length) - 1) << (network.max_prefixlen - prefix_length) if prefix_length else 0
+                by_prefix = networks_by_family.setdefault(network.version, {})
+                by_prefix.setdefault(mask, {}).setdefault(int(network.network_address), []).append(entry)
+            indexes[domain] = {
+                version: tuple((mask, network_map) for mask, network_map in by_prefix.items())
+                for version, by_prefix in networks_by_family.items()
+            }
+        return indexes
 
     @staticmethod
     def _schedule_is_active(schedule_json: str, now: datetime) -> bool:
@@ -1557,17 +1581,24 @@ class DnsRuntime:
             qname = qname.encode("idna").decode("ascii")
         qname = qname.lower()
         local_now = now
-        candidates = []
         config = config if config is not None else self._query_config()
         exact_policies = config["exact_policies"]
         suffix_policies = config["suffix_policies"]
-        matching_policies = list(exact_policies.get(qname, ()))
+        policy_groups = []
+        exact_entries = exact_policies.get(qname, ())
+        if exact_entries:
+            exact_indexes = config.get("exact_policy_network_indexes", {})
+            policy_groups.append((exact_entries, exact_indexes.get(qname)))
         if suffix_policies:
             labels = qname.split(".")
+            suffix_indexes = config.get("suffix_policy_network_indexes", {})
             for index in range(1, len(labels)):
-                matching_policies.extend(suffix_policies.get(".".join(labels[index:]), ()))
+                root = ".".join(labels[index:])
+                entries = suffix_policies.get(root, ())
+                if entries:
+                    policy_groups.append((entries, suffix_indexes.get(root)))
         active_blocklists = active_blocklists if active_blocklists is not None else self._active_blocklists()
-        if not matching_policies and not active_blocklists:
+        if not policy_groups and not active_blocklists:
             return []
         try:
             client = _parse_client_ip(client_ip)
@@ -1576,7 +1607,17 @@ class DnsRuntime:
         client_addresses = [client]
         if isinstance(client, ipaddress.IPv6Address) and client.ipv4_mapped:
             client_addresses.append(client.ipv4_mapped)
-        for row, network, suffix_policy, root in matching_policies:
+        matching_policy_entries = []
+        for entries, network_index in policy_groups:
+            if network_index is None:
+                matching_policy_entries.extend((entry, False) for entry in entries)
+                continue
+            for address in client_addresses:
+                for mask, network_map in network_index.get(address.version, ()):
+                    matching_policy_entries.extend((entry, True) for entry in network_map.get(int(address) & mask, ()))
+
+        candidates = []
+        for (row, network, suffix_policy, root), network_matched in matching_policy_entries:
             if row["schedule_json"] or row["expires_on"]:
                 if local_now is None:
                     local_now = datetime.now().astimezone()
@@ -1584,7 +1625,7 @@ class DnsRuntime:
                     continue
                 if row["expires_on"] and row["expires_on"] < local_now.date().isoformat():
                     continue
-            if not any(address.version == network.version and address in network for address in client_addresses):
+            if not network_matched and not any(address.version == network.version and address in network for address in client_addresses):
                 continue
             if row["action_type"] in {"answer", "answer_aaaa", "answer_pool"}:
                 pool_aaaa = row["action_type"] == "answer_pool" and ":" in row["target"].split(",", 1)[0]
