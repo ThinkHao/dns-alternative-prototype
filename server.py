@@ -36,7 +36,13 @@ import dns.rdatatype
 import dns.zone
 
 from dnsdist_compiler import compile_fragment, compile_lab_config
-from dns_runtime import DNS_QUERY_DURATION_BUCKETS, DNS_QUERY_DURATION_TRANSPORTS, DNS_UPSTREAM_QUERY_TRANSPORTS, TCP_WORKER_COUNT
+from dns_runtime import (
+    DNS_QUERY_DURATION_BUCKETS,
+    DNS_QUERY_DURATION_TRANSPORTS,
+    DNS_UPSTREAM_QUERY_TRANSPORTS,
+    TCP_WORKER_COUNT,
+    UDP_SOCKET_RECEIVE_BUFFER_DEFAULT_BYTES,
+)
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -66,6 +72,19 @@ def _configured_dns_stream_workers(value: str | None) -> int:
 
 
 DNS_STREAM_WORKERS = _configured_dns_stream_workers(os.environ.get("DNS_ALT_STREAM_WORKERS"))
+
+
+def _configured_dns_udp_receive_buffer(value: str | None) -> int:
+    try:
+        size = int(value) if value and value.strip() else UDP_SOCKET_RECEIVE_BUFFER_DEFAULT_BYTES
+    except ValueError as exc:
+        raise ValueError("DNS_ALT_UDP_RCVBUF 必须为 0 至 67108864 字节的整数。") from exc
+    if not 0 <= size <= 64 * 1024 * 1024:
+        raise ValueError("DNS_ALT_UDP_RCVBUF 必须为 0 至 67108864 字节的整数。")
+    return size
+
+
+DNS_UDP_RECEIVE_BUFFER_BYTES = _configured_dns_udp_receive_buffer(os.environ.get("DNS_ALT_UDP_RCVBUF"))
 try:
     QUERY_LOG_RETENTION_LIMIT = int(os.environ.get("DNS_ALT_QUERY_LOG_LIMIT", "2000"))
 except ValueError as exc:
@@ -894,6 +913,12 @@ def prometheus_metrics() -> str:
         "# HELP dns_alternative_dns_queries_total DNS queries handled since process start.",
         "# TYPE dns_alternative_dns_queries_total counter",
         f'dns_alternative_dns_queries_total {int(runtime.get("query_count", 0))}',
+        "# HELP dns_alternative_dns_udp_socket_receive_buffer_requested_bytes Requested UDP socket receive buffer size.",
+        "# TYPE dns_alternative_dns_udp_socket_receive_buffer_requested_bytes gauge",
+        f'dns_alternative_dns_udp_socket_receive_buffer_requested_bytes {int(runtime.get("udp_receive_buffer_requested_bytes", 0))}',
+        "# HELP dns_alternative_dns_udp_socket_receive_buffer_effective_bytes Effective UDP socket receive buffer size reported by the operating system.",
+        "# TYPE dns_alternative_dns_udp_socket_receive_buffer_effective_bytes gauge",
+        f'dns_alternative_dns_udp_socket_receive_buffer_effective_bytes {int(runtime.get("udp_receive_buffer_effective_bytes", 0))}',
         "# HELP dns_alternative_dns_query_duration_seconds DNS query processing time inside the server.",
         "# TYPE dns_alternative_dns_query_duration_seconds histogram",
         *duration_lines,
@@ -2546,6 +2571,7 @@ def main() -> None:
             proxy_protocol=DNS_PROXY_PROTOCOL,
             query_log_retention_limit=QUERY_LOG_RETENTION_LIMIT,
             stream_worker_count=DNS_STREAM_WORKERS,
+            udp_socket_receive_buffer_bytes=DNS_UDP_RECEIVE_BUFFER_BYTES,
         )
         RUNTIME.start()
     except Exception:

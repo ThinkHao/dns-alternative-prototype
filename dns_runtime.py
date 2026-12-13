@@ -106,6 +106,7 @@ DNS_QUERY_LOG_BATCH_SIZE = 256
 DNS_QUERY_LOG_INSERT_CHUNK_SIZE = 100
 UDP_WORKER_COUNT = 32
 UDP_QUEUE_SIZE = 256
+UDP_SOCKET_RECEIVE_BUFFER_DEFAULT_BYTES = 4 * 1024 * 1024
 TCP_WORKER_COUNT = 128
 TCP_QUEUE_SIZE = 128
 TCP_CONNECTION_LIMIT = 1024
@@ -718,8 +719,24 @@ class _UDPServer(_BoundedRequestMixIn, _AddressFamilyMixin, socketserver.UDPServ
     worker_thread_prefix = "dns-runtime-udp"
     allow_reuse_address = False
 
-    def __init__(self, server_address, RequestHandlerClass, worker_count: int = UDP_WORKER_COUNT, queue_size: int = UDP_QUEUE_SIZE):
+    def __init__(self, server_address, RequestHandlerClass, worker_count: int = UDP_WORKER_COUNT, queue_size: int = UDP_QUEUE_SIZE, receive_buffer_bytes: int = UDP_SOCKET_RECEIVE_BUFFER_DEFAULT_BYTES):
         super().__init__(server_address, RequestHandlerClass, worker_count, queue_size)
+        self.receive_buffer_requested_bytes = receive_buffer_bytes
+        self.receive_buffer_warning = ""
+        try:
+            if receive_buffer_bytes:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer_bytes)
+            self.receive_buffer_effective_bytes = self.socket.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        except OSError as exc:
+            self.receive_buffer_effective_bytes = 0
+            self.receive_buffer_warning = str(exc)
+            LOGGER.warning("Unable to configure UDP socket receive buffer: %s", exc)
+        if receive_buffer_bytes and self.receive_buffer_effective_bytes < receive_buffer_bytes:
+            self.receive_buffer_warning = (
+                f"requested {receive_buffer_bytes} bytes, operating system provided "
+                f"{self.receive_buffer_effective_bytes} bytes"
+            )
+            LOGGER.warning("UDP socket receive buffer is below requested size: %s", self.receive_buffer_warning)
 
 
 class _TCPServer(_BoundedRequestMixIn, _AddressFamilyMixin, socketserver.TCPServer):
@@ -835,7 +852,7 @@ class _TCPHandler(socketserver.StreamRequestHandler):
 
 
 class DnsRuntime:
-    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5, recursion_allow_cidrs: tuple[str, ...] = DEFAULT_RECURSION_ALLOW_CIDRS, dot_host: str | None = None, dot_port: int = 8853, dot_cert_file: str = "", dot_key_file: str = "", proxy_protocol: bool = False, query_log_retention_limit: int = 2000, stream_worker_count: int = TCP_WORKER_COUNT):
+    def __init__(self, db_path: Path, host: str = "127.0.0.1", port: int = 15300, timeout: float = 1.5, recursion_allow_cidrs: tuple[str, ...] = DEFAULT_RECURSION_ALLOW_CIDRS, dot_host: str | None = None, dot_port: int = 8853, dot_cert_file: str = "", dot_key_file: str = "", proxy_protocol: bool = False, query_log_retention_limit: int = 2000, stream_worker_count: int = TCP_WORKER_COUNT, udp_socket_receive_buffer_bytes: int = UDP_SOCKET_RECEIVE_BUFFER_DEFAULT_BYTES):
         self.db_path = Path(db_path)
         self.host = host
         self.port = port
@@ -853,6 +870,8 @@ class DnsRuntime:
             raise ValueError("查询日志留存上限必须为非负整数。")
         if not 1 <= stream_worker_count <= 512:
             raise ValueError("TCP/DoT 查询工作线程数必须为 1 至 512。")
+        if not 0 <= udp_socket_receive_buffer_bytes <= 64 * 1024 * 1024:
+            raise ValueError("UDP socket 接收缓冲区必须为 0 至 67108864 字节；0 表示使用操作系统默认值。")
         self.query_log_retention_limit = query_log_retention_limit
         self.stream_worker_count = stream_worker_count
         if proxy_protocol:
@@ -889,7 +908,7 @@ class DnsRuntime:
             udp_server = None
             tcp_server = None
             try:
-                udp_server = _UDPServer((host, port), _UDPHandler)
+                udp_server = _UDPServer((host, port), _UDPHandler, receive_buffer_bytes=udp_socket_receive_buffer_bytes)
                 chosen_port = int(udp_server.server_address[1])
                 tcp_server = _AsyncDNSStreamServer((host, chosen_port), worker_count=stream_worker_count)
             except OSError as exc:
@@ -1151,6 +1170,9 @@ class DnsRuntime:
             "proxy_protocol": self.proxy_protocol,
             "transports": ["udp", "tcp"] + (["dot"] if self.dot_server else []),
             "query_count": self._query_count,
+            "udp_receive_buffer_requested_bytes": self.udp_server.receive_buffer_requested_bytes,
+            "udp_receive_buffer_effective_bytes": self.udp_server.receive_buffer_effective_bytes,
+            "udp_receive_buffer_warning": self.udp_server.receive_buffer_warning,
         }
         result["query_duration_stats"] = self.query_duration_stats()
         result["upstream_query_duration_stats"] = self.upstream_query_duration_stats()

@@ -165,6 +165,8 @@ def _server_metrics_delta(before: dict, after: dict, protocol: str) -> dict:
         "gauges_after": {
             "query_log_queue_depth": _sample(after, "dns_alternative_query_log_queue_depth"),
             "worker_queue_depth": _sample(after, "dns_alternative_dns_worker_queue_depth", transport=transport),
+            "udp_socket_receive_buffer_requested_bytes": _sample(after, "dns_alternative_dns_udp_socket_receive_buffer_requested_bytes"),
+            "udp_socket_receive_buffer_effective_bytes": _sample(after, "dns_alternative_dns_udp_socket_receive_buffer_effective_bytes"),
         },
     }
 

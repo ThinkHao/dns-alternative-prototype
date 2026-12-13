@@ -63,6 +63,8 @@ def metrics_payload(tcp_query_count: int, cache_hits: int, upstream_results: dic
         f"dns_alternative_cache_coalesced_queries_total {coalesced_queries}",
         "dns_alternative_query_log_write_errors_total 0",
         "dns_alternative_query_log_queue_depth 0",
+        "dns_alternative_dns_udp_socket_receive_buffer_requested_bytes 4194304",
+        "dns_alternative_dns_udp_socket_receive_buffer_effective_bytes 524288",
         'dns_alternative_dns_worker_queue_depth{transport="tcp"} 0',
     ))
     upstream_results = upstream_results or {}
@@ -417,6 +419,8 @@ def main() -> None:
             "doh": {"attempts": 2, "responses": 1, "transport_errors": 1, "servfails": 0},
         }
         assert server_metrics["gauges_after"]["query_log_queue_depth"] == 0
+        assert server_metrics["gauges_after"]["udp_socket_receive_buffer_requested_bytes"] == 4194304
+        assert server_metrics["gauges_after"]["udp_socket_receive_buffer_effective_bytes"] == 524288
         assert untrusted_tls_result.returncode != 0
         assert "CERTIFICATE_VERIFY_FAILED" in untrusted_tls_result.stderr
         assert insecure_tls_result.returncode == 0, insecure_tls_result.stderr or insecure_tls_result.stdout

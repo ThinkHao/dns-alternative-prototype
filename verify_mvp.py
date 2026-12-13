@@ -913,6 +913,18 @@ def _verify_dns_stream_worker_count_configuration() -> None:
         else:
             raise AssertionError(f"invalid DNS_ALT_STREAM_WORKERS value accepted: {invalid}")
 
+    assert server._configured_dns_udp_receive_buffer(None) == dns_runtime.UDP_SOCKET_RECEIVE_BUFFER_DEFAULT_BYTES
+    assert server._configured_dns_udp_receive_buffer("") == dns_runtime.UDP_SOCKET_RECEIVE_BUFFER_DEFAULT_BYTES
+    assert server._configured_dns_udp_receive_buffer("0") == 0
+    assert server._configured_dns_udp_receive_buffer("1048576") == 1048576
+    for invalid in ("-1", str(64 * 1024 * 1024 + 1), "large"):
+        try:
+            server._configured_dns_udp_receive_buffer(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid DNS_ALT_UDP_RCVBUF value accepted: {invalid}")
+
     original_db_path = server.DB_PATH
     server.DB_PATH = Path(TEMP.name) / "stream-worker-override.sqlite3"
     runtime = None
@@ -927,10 +939,16 @@ def _verify_dns_stream_worker_count_configuration() -> None:
             dot_cert_file=str(APP_DIR / "testdata" / "dot-test-cert.pem"),
             dot_key_file=str(APP_DIR / "testdata" / "dot-test-key.pem"),
             stream_worker_count=3,
+            udp_socket_receive_buffer_bytes=1024 * 1024,
         )
         runtime.start()
         assert runtime.tcp_server.stats()["workers"] == 3
         assert runtime.dot_server.stats()["workers"] == 3
+        info = runtime.info()
+        assert info["udp_receive_buffer_requested_bytes"] == 1024 * 1024
+        assert info["udp_receive_buffer_effective_bytes"] == runtime.udp_server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        if info["udp_receive_buffer_effective_bytes"] < 1024 * 1024:
+            assert info["udp_receive_buffer_warning"]
     finally:
         if runtime:
             runtime.stop()
@@ -3451,6 +3469,8 @@ def main() -> None:
         assert 'dns_alternative_dns_transport_enabled{transport="tcp"} 1' in metrics
         assert 'dns_alternative_dns_transport_enabled{transport="dot"} 0' in metrics
         assert f"dns_alternative_dns_queries_total {runtime.info()['query_count']}" in metrics
+        assert f"dns_alternative_dns_udp_socket_receive_buffer_requested_bytes {runtime.info()['udp_receive_buffer_requested_bytes']}" in metrics
+        assert f"dns_alternative_dns_udp_socket_receive_buffer_effective_bytes {runtime.info()['udp_receive_buffer_effective_bytes']}" in metrics
         assert "# TYPE dns_alternative_dns_query_duration_seconds histogram" in metrics
         assert "# TYPE dns_alternative_upstream_query_duration_seconds histogram" in metrics
         upstream_result_counters = runtime.upstream_result_counters()
