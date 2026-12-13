@@ -1564,22 +1564,23 @@ class DnsRuntime:
                 if qtype != expected_qtype:
                     continue
             candidates.append({**dict(row), "prefix": network.prefixlen, "exact": not suffix_policy, "domain_length": len(root)})
-        for source in active_blocklists:
-            matching_networks = [network for network in source["networks"] if any(address.version == network.version and address in network for address in client_addresses)]
-            if not matching_networks:
-                continue
+        if active_blocklists:
             labels = qname.split(".")
             roots = [".".join(labels[index:]) for index in range(len(labels) - 1)]
-            matched_domain = next((root for root in roots if root in source["domains"]), None)
-            if matched_domain is None or (source["match_mode"] == "exact" and matched_domain != qname):
-                continue
-            candidates.append({
-                "id": -source["id"], "name": f"威胁域名库：{source['name']}", "domain": matched_domain,
-                "network": ", ".join(source["client_networks"]), "line": "威胁域名库", "priority": source["priority"],
-                "action_type": "block_nxdomain", "target": source["name"], "ttl": 30, "status": ACTIVE_STATUS,
-                "prefix": max(network.prefixlen for network in matching_networks), "exact": source["match_mode"] == "exact",
-                "domain_length": len(matched_domain), "_blocklist": True,
-            })
+            for source in active_blocklists:
+                matched_domain = next((root for root in roots if root in source["domains"]), None)
+                if matched_domain is None or (source["match_mode"] == "exact" and matched_domain != qname):
+                    continue
+                matching_networks = [network for network in source["networks"] if any(address.version == network.version and address in network for address in client_addresses)]
+                if not matching_networks:
+                    continue
+                candidates.append({
+                    "id": -source["id"], "name": f"威胁域名库：{source['name']}", "domain": matched_domain,
+                    "network": ", ".join(source["client_networks"]), "line": "威胁域名库", "priority": source["priority"],
+                    "action_type": "block_nxdomain", "target": source["name"], "ttl": 30, "status": ACTIVE_STATUS,
+                    "prefix": max(network.prefixlen for network in matching_networks), "exact": source["match_mode"] == "exact",
+                    "domain_length": len(matched_domain), "_blocklist": True,
+                })
         candidates.sort(key=lambda row: (-row["priority"], -row["prefix"], -int(row["exact"]), -row["domain_length"], row["id"]))
         return candidates
 
