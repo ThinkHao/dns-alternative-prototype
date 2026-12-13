@@ -457,7 +457,7 @@ python benchmark_dns.py --server 172.20.19.113 --port 53 --protocol udp --querie
 python benchmark_dns.py --server 172.20.19.113 --port 53 --protocol udp --queries 100 --concurrency 8 --warmup 1 --name example.com --type A --metrics-url https://172.20.19.113/metrics --metrics-insecure
 ```
 
-在 Rocky/Podman 测试机上对容器内 Python DNS runtime 后端做并发基准，使用 `deploy/podman/isolated_benchmark.py`。它不经过 dnsdist 前端，因此用于比较应用后端版本，不能代替完整的正式入口端到端测量。工具以 SQLite 在线备份创建独立数据库，使用同一应用镜像启动副本；DNS/API 只绑定 `127.0.0.1:15354/18765`，不会接管或访问正式 53 端口。服务端和客户端容器分别限制 CPU，完成后自动删除容器和临时数据。需要 root、Podman，以及仓库中的 `benchmark_dns.py`：
+在 Rocky/Podman 测试机上对容器内 Python DNS runtime 后端做并发基准，使用 `deploy/podman/isolated_benchmark.py`。默认直接模式不经过 dnsdist，用于比较应用后端版本；完整入口测量见下方 `--full-path` 模式。工具以 SQLite 在线备份创建独立数据库，使用同一应用镜像启动副本；默认只绑定回环地址，也可将 DNS 绑定到显式指定的私有测试网卡地址。API 始终只监听回环，且不会接管或访问正式 53 端口。完成后自动删除容器和临时数据。需要 root、Podman，以及仓库中的 `benchmark_dns.py`：
 
 ```sh
 sudo python3 deploy/podman/isolated_benchmark.py \
@@ -468,7 +468,27 @@ sudo python3 deploy/podman/isolated_benchmark.py \
 
 默认只测热查询；可用 `--cold-queries 1000 --cold-concurrency 8` 增加冷查询样本，这会向配置的上游发送唯一测试域名。不要对承载真实客户端的正式 53 端口运行压力测试：查询日志有留存上限，压测可能轮换掉较早日志。
 
-如需分离客户端和测试服务器，可在服务器启动副本并等待：
+如需测完整入口链路，可在服务器启动隔离的 dnsdist + PROXY v2 + DNS runtime 副本。客户端网段必须使用服务器实际看到的来源地址；前端 ACL 和后端递归白名单都会使用这些网段：
+
+```sh
+sudo python3 deploy/podman/isolated_benchmark.py \
+  --full-path --dns-host "$SERVER_IP" --dns-port 15354 --backend-port 15355 \
+  --api-port 18766 --server-cpus 2.5 --client-cidr "$CLIENT_CIDR" \
+  --wait-for-external-client
+```
+
+此模式的 dnsdist 以系统 `dnsdist` 用户运行，监听指定内网地址的高位端口；runtime 只监听回环后端端口。工具不修改防火墙。请在现有防火墙中仅允许测试客户端访问该高位 DNS 端口，并通过回环 SSH 隧道读取隔离 API：
+
+```sh
+ssh -N -L 28766:127.0.0.1:18766 root@"$SERVER_IP"
+python benchmark_dns.py --server "$SERVER_IP" --port 15354 --protocol both \
+  --queries 20000 --warmup 128 --concurrency 8 --udp-engine asyncio \
+  --tcp-connection reuse --metrics-url http://127.0.0.1:28766/metrics
+```
+
+客户端完成后，在服务器压测进程中按回车，脚本会停止隔离 dnsdist、删除副本和临时数据库。`--server-cpus` 限制 DNS runtime 容器；dnsdist 不单独限制 CPU，使用测试机默认 CPU 资源。
+
+如需只测 Python runtime（不经过 dnsdist），可用下面的直接模式：
 
 ```sh
 sudo python3 deploy/podman/isolated_benchmark.py \

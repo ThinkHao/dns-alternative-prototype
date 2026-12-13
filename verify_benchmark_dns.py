@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
 import ssl
@@ -23,12 +24,13 @@ from dns_runtime import DnsRuntime
 
 
 def available_dns_port() -> int:
-    for _ in range(128):
+    # Use a fixed high-port range below common OS ephemeral ranges. On Windows,
+    # ephemeral TCP ports can overlap UDP-excluded ranges and fail every paired bind.
+    for port in range(30_000, 30_128):
         tcp_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            tcp_socket.bind(("127.0.0.1", 0))
-            port = int(tcp_socket.getsockname()[1])
+            tcp_socket.bind(("127.0.0.1", port))
             udp_socket.bind(("127.0.0.1", port))
             return port
         except OSError:
@@ -37,6 +39,32 @@ def available_dns_port() -> int:
             tcp_socket.close()
             udp_socket.close()
     raise OSError("Unable to reserve a shared DNS UDP/TCP test port.")
+
+
+def verify_isolated_dnsdist_path_config() -> None:
+    path = Path(__file__).parent / "deploy" / "podman" / "isolated_benchmark.py"
+    spec = importlib.util.spec_from_file_location("isolated_dns_benchmark", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Unable to load the isolated DNS benchmark helper.")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    client_cidrs = helper.validate_client_cidrs(["172.20.19.1/32"], "172.20.19.113")
+    config = helper.render_dnsdist_config("172.20.19.113", client_cidrs, 15354, "127.0.0.1:15355")
+    assert 'setLocal("172.20.19.113:15354")' in config
+    assert '"172.20.19.1/32"' in config
+    assert 'address="127.0.0.1:15355", useProxyProtocol=true' in config
+    try:
+        helper.validate_client_cidrs([], "172.20.19.113")
+    except helper.BenchmarkError:
+        pass
+    else:
+        raise AssertionError("The full-path benchmark must require an explicit remote-client ACL.")
+    try:
+        helper.validate_client_cidrs(["8.8.8.8/32"], "172.20.19.113")
+    except helper.BenchmarkError:
+        pass
+    else:
+        raise AssertionError("The full-path benchmark must reject public client CIDRs.")
 
 
 def metrics_payload(tcp_query_count: int, cache_hits: int, upstream_results: dict | None = None, coalesced_queries: int = 0) -> str:
@@ -78,6 +106,7 @@ def metrics_payload(tcp_query_count: int, cache_hits: int, upstream_results: dic
 
 
 def main() -> None:
+    verify_isolated_dnsdist_path_config()
     original_db_path = server.DB_PATH
     with tempfile.TemporaryDirectory() as temp_dir:
         server.DB_PATH = Path(temp_dir) / "benchmark.sqlite3"
@@ -463,7 +492,7 @@ def main() -> None:
         assert all(report["rcode_counts"] == {"NOERROR": 32} for report in reports)
         assert len(observed_names) == 413
         assert len(set(observed_names)) == len(observed_names)
-        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "async_udp_concurrency": 128, "parallel_tcp_connection_reuse": True, "cached_tcp_queries_bypass_worker_dispatch": True, "insecure_metrics_tls": True}, ensure_ascii=False))
+        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "async_udp_concurrency": 128, "parallel_tcp_connection_reuse": True, "cached_tcp_queries_bypass_worker_dispatch": True, "full_path_dnsdist_acl_proxy_v2": True, "insecure_metrics_tls": True}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

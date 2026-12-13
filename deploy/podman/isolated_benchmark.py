@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -18,6 +19,9 @@ import tempfile
 import time
 from typing import Optional
 from urllib.request import ProxyHandler, Request, build_opener
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dnsdist"))
+from render_frontend_config import render_config as render_dnsdist_config
 
 
 OFFICIAL_IMAGE = re.compile(
@@ -60,14 +64,18 @@ def positive_float(value: str) -> float:
     return number
 
 
-def validate_ports(dns_host: str, dns_port: int, api_port: int) -> None:
-    if not 1024 <= dns_port <= 65535 or not 1024 <= api_port <= 65535 or dns_port == api_port:
-        raise BenchmarkError("DNS/API 隔离端口必须互不相同，并位于 1024–65535。")
-    for protocol, host, port in (
+def validate_ports(dns_host: str, dns_port: int, api_port: int, backend_port: Optional[int] = None) -> None:
+    ports = [dns_port, api_port] + ([backend_port] if backend_port is not None else [])
+    if any(not 1024 <= port <= 65535 for port in ports) or len(set(ports)) != len(ports):
+        raise BenchmarkError("隔离 DNS、后端和 API 端口必须互不相同，并位于 1024–65535。")
+    probes = [
         (socket.SOCK_STREAM, dns_host, dns_port),
         (socket.SOCK_DGRAM, dns_host, dns_port),
         (socket.SOCK_STREAM, "127.0.0.1", api_port),
-    ):
+    ]
+    if backend_port is not None:
+        probes.extend((protocol, "127.0.0.1", backend_port) for protocol in (socket.SOCK_STREAM, socket.SOCK_DGRAM))
+    for protocol, host, port in probes:
         with socket.socket(socket.AF_INET, protocol) as probe:
             try:
                 probe.bind((host, port))
@@ -96,6 +104,99 @@ def validate_dns_host(host: str) -> str:
     except OSError as exc:
         raise BenchmarkError(f"DNS 监听地址 {address} 不属于本机。") from exc
     return str(address)
+
+
+def validate_client_cidrs(values: list[str], dns_host: str) -> list[str]:
+    if not values:
+        if dns_host != "127.0.0.1":
+            raise BenchmarkError("完整链路的非回环监听必须通过 --client-cidr 指定测试客户端网段。")
+        values = ["127.0.0.1/32"]
+    networks = []
+    for value in values:
+        try:
+            network = ipaddress.ip_network(value, strict=False)
+        except ValueError as exc:
+            raise BenchmarkError(f"无效的测试客户端网段：{value}") from exc
+        if network.prefixlen == 0 or not (network.is_private or network.is_loopback):
+            raise BenchmarkError(f"测试客户端网段必须是具体的内网或回环网段：{value}")
+        if str(network) not in networks:
+            networks.append(str(network))
+    return networks
+
+
+def start_dnsdist(binary: str, listen_host: str, listen_port: int, backend_port: int, client_cidrs: list[str]) -> tuple[subprocess.Popen[bytes], Path, Path]:
+    config_fd, config_name = tempfile.mkstemp(prefix="dns-alternative-perf-dnsdist-", suffix=".conf", dir=str(TEMP_ROOT))
+    config_path = Path(config_name)
+    log_fd = None
+    log_path = None
+    try:
+        log_fd, log_name = tempfile.mkstemp(prefix="dns-alternative-perf-dnsdist-", suffix=".log", dir=str(TEMP_ROOT))
+        log_path = Path(log_name)
+        with os.fdopen(config_fd, "w", encoding="utf-8", newline="\n") as config_file:
+            config_file.write(render_dnsdist_config(
+                listen_host,
+                client_cidrs,
+                listen_port,
+                f"127.0.0.1:{backend_port}",
+            ))
+        os.chmod(config_path, 0o644)
+        os.close(log_fd)
+        os.chmod(log_path, 0o644)
+        run([binary, "--check-config", "--config", str(config_path)])
+        runuser = shutil.which("runuser")
+        if not runuser:
+            raise BenchmarkError("找不到 runuser；请安装 dnsdist 系统服务用户工具。")
+        command = [runuser, "-u", "dnsdist", "--", binary, "--supervised", "--disable-syslog", "--config", str(config_path)]
+        with log_path.open("wb") as log_file:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        return process, config_path, log_path
+    except Exception:
+        if log_fd is not None:
+            try:
+                os.close(log_fd)
+            except OSError:
+                pass
+        config_path.unlink(missing_ok=True)
+        if log_path is not None:
+            log_path.unlink(missing_ok=True)
+        raise
+
+
+def wait_for_dnsdist(process: subprocess.Popen[bytes], host: str, port: int, log_path: Path, timeout: float = 20) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            detail = log_path.read_text(encoding="utf-8", errors="replace")
+            raise BenchmarkError(f"隔离 dnsdist 未能启动：{detail[-2000:]}")
+        try:
+            with socket.create_connection((host, port), timeout=0.25):
+                return
+        except OSError:
+            time.sleep(0.1)
+    raise BenchmarkError(f"隔离 dnsdist 在 {timeout:g} 秒内未监听 {host}:{port}。")
+
+
+def stop_dnsdist(process: Optional[subprocess.Popen[bytes]]) -> None:
+    if process is None or process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=5)
 
 
 def source_image(container: str) -> str:
@@ -201,9 +302,24 @@ def run_benchmark(
     return measurements
 
 
-def cleanup(container_name: Optional[str], container_created: bool, work_dir: Optional[Path]) -> None:
+def cleanup(
+    container_name: Optional[str],
+    container_created: bool,
+    work_dir: Optional[Path],
+    dnsdist_process: Optional[subprocess.Popen[bytes]],
+    dnsdist_config: Optional[Path],
+    dnsdist_log: Optional[Path],
+) -> None:
+    stop_dnsdist(dnsdist_process)
     if container_created and container_name:
         run(["podman", "rm", "--force", container_name], check=False, timeout=30)
+    for path, suffix in ((dnsdist_config, ".conf"), (dnsdist_log, ".log")):
+        if path is None:
+            continue
+        resolved_path = path.resolve()
+        if resolved_path.parent != TEMP_ROOT.resolve() or not resolved_path.name.startswith("dns-alternative-perf-dnsdist-") or resolved_path.suffix != suffix:
+            raise BenchmarkError("拒绝删除压测目录以外的 dnsdist 临时文件。")
+        resolved_path.unlink(missing_ok=True)
     if work_dir is not None:
         resolved_root = TEMP_ROOT.resolve()
         resolved_dir = work_dir.resolve()
@@ -220,6 +336,10 @@ def main() -> int:
     parser.add_argument("--dns-host", default="127.0.0.1", help="本机 DNS 监听 IPv4；默认仅回环，可指定测试网卡地址供外部客户端访问")
     parser.add_argument("--dns-port", type=int, default=15354, help="隔离 DNS 端口")
     parser.add_argument("--api-port", type=int, default=18765, help="回环隔离 API 端口")
+    parser.add_argument("--full-path", action="store_true", help="启动隔离 dnsdist 前端并经 PROXY v2 转发到 DNS runtime")
+    parser.add_argument("--backend-port", type=int, default=15355, help="完整链路模式的回环 PROXY v2 后端端口")
+    parser.add_argument("--dnsdist", default="dnsdist", help="dnsdist 可执行文件路径")
+    parser.add_argument("--client-cidr", action="append", default=[], help="完整链路 dnsdist ACL 和后端递归白名单；可重复，建议指定压测客户端 /32")
     parser.add_argument("--queries", type=positive_int, default=20000)
     parser.add_argument("--warmup", type=int, default=128)
     parser.add_argument("--concurrency", type=positive_int, action="append", help="可重复；默认比较 8 和 32")
@@ -234,11 +354,18 @@ def main() -> int:
 
     if args.warmup < 0 or args.cold_queries < 0:
         parser.error("--warmup 和 --cold-queries 不能为负数。")
+    if args.client_cidr and not args.full_path:
+        parser.error("--client-cidr 只能与 --full-path 一起使用。")
     try:
         if hasattr(os, "geteuid") and os.geteuid() != 0:
             raise BenchmarkError("请以 root 运行，以便安全读取 SQLite 并启动隔离 Podman 容器。")
         dns_host = validate_dns_host(args.dns_host)
-        validate_ports(dns_host, args.dns_port, args.api_port)
+        backend_port = args.backend_port if args.full_path else None
+        validate_ports(dns_host, args.dns_port, args.api_port, backend_port)
+        client_cidrs = validate_client_cidrs(args.client_cidr, dns_host) if args.full_path else []
+        dnsdist_binary = shutil.which(args.dnsdist) if args.full_path else None
+        if args.full_path and not dnsdist_binary:
+            raise BenchmarkError(f"找不到 dnsdist 可执行文件：{args.dnsdist}")
         image = source_image(args.source_container)
         benchmark_script = args.benchmark_script or Path(__file__).resolve().parents[2] / "benchmark_dns.py"
         benchmark_script = benchmark_script.resolve()
@@ -248,6 +375,9 @@ def main() -> int:
         work_dir = Path(tempfile.mkdtemp(prefix="dns-alternative-perf-", dir=str(TEMP_ROOT))).resolve()
         container_name = f"dns-alt-perf-{os.getpid()}-{os.urandom(3).hex()}"
         container_created = False
+        dnsdist_process = None
+        dnsdist_config = None
+        dnsdist_log = None
         try:
             snapshot_path = work_dir / "benchmark.sqlite3"
             backup_database(args.source_db, snapshot_path)
@@ -264,34 +394,52 @@ def main() -> int:
                 "--volume", f"{work_dir}:/data:Z",
                 "--env", "DNS_ALT_API_HOST=127.0.0.1",
                 "--env", f"DNS_ALT_API_PORT={args.api_port}",
-                "--env", f"DNS_ALT_DNS_HOST={dns_host}",
-                "--env", f"DNS_ALT_DNS_PORT={args.dns_port}",
+                "--env", f"DNS_ALT_DNS_HOST={'127.0.0.1' if args.full_path else dns_host}",
+                "--env", f"DNS_ALT_DNS_PORT={backend_port if args.full_path else args.dns_port}",
                 "--env", "DNS_ALT_DB_PATH=/data/benchmark.sqlite3",
                 "--env", "DNS_ALT_QUERY_LOG_LIMIT=2000",
                 "--env", "DNS_ALT_STREAM_WORKERS=128",
                 "--env", "DNS_ALT_UDP_RCVBUF=4194304",
-                image, "python", "server.py",
             ]
+            if args.full_path:
+                recursion_cidrs = ["127.0.0.0/8", "::1/128", *client_cidrs]
+                podman_run.extend(("--env", "DNS_ALT_DNS_PROXY_PROTOCOL=true"))
+                podman_run.extend(("--env", f"DNS_ALT_RECURSION_ALLOW_CIDRS={','.join(recursion_cidrs)}"))
+            podman_run.extend((image, "python", "server.py"))
             if run(["podman", "container", "exists", container_name], check=False).returncode == 0:
                 raise BenchmarkError("隔离容器名称冲突，请重试。")
             container_created = True
             run(podman_run)
-            wait_for_api(args.api_port, dns_host, args.dns_port, version_from_image(image))
+            runtime_host = "127.0.0.1" if args.full_path else dns_host
+            runtime_port = backend_port if args.full_path else args.dns_port
+            wait_for_api(args.api_port, runtime_host, runtime_port, version_from_image(image))
+            if args.full_path:
+                dnsdist_process, dnsdist_config, dnsdist_log = start_dnsdist(
+                    dnsdist_binary,
+                    dns_host,
+                    args.dns_port,
+                    backend_port,
+                    client_cidrs,
+                )
+                wait_for_dnsdist(dnsdist_process, dns_host, args.dns_port, dnsdist_log)
             metadata = {
                 "kind": "isolated-dns-benchmark",
                 "image": image,
                 "dns_listener": f"{dns_host}:{args.dns_port}",
+                "backend_listener": f"127.0.0.1:{backend_port}" if args.full_path else None,
+                "path_mode": "dnsdist+PROXYv2" if args.full_path else "direct DNS runtime",
                 "api_listener": f"127.0.0.1:{args.api_port}",
                 "client_mode": "external" if args.wait_for_external_client else "same-host container",
                 "client_cpus": None if args.wait_for_external_client else args.client_cpus,
                 "server_cpus": args.server_cpus,
+                "dnsdist_cpu_quota": "host default" if args.full_path else None,
                 "source_database_modified": False,
                 "formal_port_53_used": False,
             }
             print(json.dumps(metadata, ensure_ascii=False), flush=True)
 
             if args.wait_for_external_client:
-                print("隔离 DNS 已就绪；外部客户端完成后按回车清理副本。", flush=True)
+                print("隔离 DNS 链路已就绪；外部客户端完成后按回车清理副本。", flush=True)
                 sys.stdin.readline()
             else:
                 for concurrency in args.concurrency or [8, 32]:
@@ -307,7 +455,7 @@ def main() -> int:
                     ):
                         print(json.dumps({"workload": "cold", "concurrency": args.cold_concurrency, **item}, ensure_ascii=False), flush=True)
         finally:
-            cleanup(container_name, container_created, work_dir)
+            cleanup(container_name, container_created, work_dir, dnsdist_process, dnsdist_config, dnsdist_log)
         print(json.dumps({"cleanup": "isolated container and temporary database removed"}, ensure_ascii=False), flush=True)
     except (BenchmarkError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(f"隔离 DNS 基准失败：{exc}", file=sys.stderr)
