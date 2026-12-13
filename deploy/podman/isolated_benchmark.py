@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a repeatable DNS benchmark against a loopback-only database clone."""
+"""Run repeatable DNS benchmarks against an isolated database clone."""
 
 from __future__ import annotations
 
@@ -60,15 +60,42 @@ def positive_float(value: str) -> float:
     return number
 
 
-def validate_ports(dns_port: int, api_port: int) -> None:
+def validate_ports(dns_host: str, dns_port: int, api_port: int) -> None:
     if not 1024 <= dns_port <= 65535 or not 1024 <= api_port <= 65535 or dns_port == api_port:
         raise BenchmarkError("DNS/API 隔离端口必须互不相同，并位于 1024–65535。")
-    for protocol, port in ((socket.SOCK_STREAM, dns_port), (socket.SOCK_DGRAM, dns_port), (socket.SOCK_STREAM, api_port)):
+    for protocol, host, port in (
+        (socket.SOCK_STREAM, dns_host, dns_port),
+        (socket.SOCK_DGRAM, dns_host, dns_port),
+        (socket.SOCK_STREAM, "127.0.0.1", api_port),
+    ):
         with socket.socket(socket.AF_INET, protocol) as probe:
             try:
-                probe.bind(("127.0.0.1", port))
+                probe.bind((host, port))
             except OSError as exc:
-                raise BenchmarkError(f"隔离端口 127.0.0.1:{port} 已被占用。") from exc
+                raise BenchmarkError(f"隔离端口 {host}:{port} 已被占用。") from exc
+
+
+def validate_dns_host(host: str) -> str:
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError as exc:
+        raise BenchmarkError("DNS 监听地址必须是本机 IPv4 地址。") from exc
+    if address.is_unspecified:
+        raise BenchmarkError("DNS 监听地址不能使用通配地址。")
+    private_networks = (
+        ipaddress.IPv4Network("10.0.0.0/8"),
+        ipaddress.IPv4Network("172.16.0.0/12"),
+        ipaddress.IPv4Network("192.168.0.0/16"),
+    )
+    loopback_address = ipaddress.IPv4Address("127.0.0.1")
+    if address != loopback_address and not any(address in network for network in private_networks):
+        raise BenchmarkError("DNS 监听地址只允许使用 127.0.0.1 或 RFC1918 私有地址。")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((str(address), 0))
+    except OSError as exc:
+        raise BenchmarkError(f"DNS 监听地址 {address} 不属于本机。") from exc
+    return str(address)
 
 
 def source_image(container: str) -> str:
@@ -99,7 +126,7 @@ def backup_database(source_path: Path, target_path: Path) -> None:
     os.chown(target_path, CONTAINER_UID, CONTAINER_UID)
 
 
-def wait_for_api(port: int, dns_port: int, expected_version: Optional[str], timeout: float = 30) -> None:
+def wait_for_api(port: int, dns_host: str, dns_port: int, expected_version: Optional[str], timeout: float = 30) -> None:
     opener = build_opener(ProxyHandler({}))
     url = f"http://127.0.0.1:{port}/api/health"
     deadline = time.monotonic() + timeout
@@ -112,8 +139,8 @@ def wait_for_api(port: int, dns_port: int, expected_version: Optional[str], time
             runtime = health.get("dns_runtime") if isinstance(health, dict) else None
             if not health.get("ok") or not isinstance(runtime, dict) or not runtime.get("running"):
                 raise BenchmarkError("隔离 DNS runtime 未运行。")
-            if runtime.get("host") != "127.0.0.1" or runtime.get("port") != dns_port:
-                raise BenchmarkError("隔离 DNS listener 未绑定预期的回环端口。")
+            if runtime.get("host") != dns_host or runtime.get("port") != dns_port:
+                raise BenchmarkError("隔离 DNS listener 未绑定预期地址和端口。")
             if expected_version and health.get("version") != expected_version:
                 raise BenchmarkError(f"隔离副本版本 {health.get('version')} 与源镜像版本不一致。")
             return
@@ -131,6 +158,7 @@ def version_from_image(image: str) -> Optional[str]:
 def run_benchmark(
     image: str,
     benchmark_script: Path,
+    dns_host: str,
     dns_port: int,
     api_port: int,
     concurrency: int,
@@ -147,7 +175,7 @@ def run_benchmark(
         "podman", "run", "--name", client_name, "--network", "host", "--cpus", str(client_cpus),
         "--volume", f"{benchmark_script}:/benchmark_dns.py:ro,Z",
         "--entrypoint", "python", image, "/benchmark_dns.py",
-        "--server", "127.0.0.1", "--port", str(dns_port), "--protocol", "both",
+        "--server", dns_host, "--port", str(dns_port), "--protocol", "both",
         "--udp-engine", "asyncio", "--tcp-connection", "reuse",
         "--queries", str(queries), "--concurrency", str(concurrency), "--warmup", str(warmup),
         "--name", name, "--timeout", str(timeout),
@@ -189,7 +217,8 @@ def main() -> int:
     parser.add_argument("--source-container", default="dns-alternative", help="正在运行的正式容器名称")
     parser.add_argument("--source-db", type=Path, default=DEFAULT_DB_PATH, help="在线 SQLite 数据库路径")
     parser.add_argument("--benchmark-script", type=Path, help="benchmark_dns.py 路径；默认从仓库根目录读取")
-    parser.add_argument("--dns-port", type=int, default=15354, help="回环隔离 DNS 端口")
+    parser.add_argument("--dns-host", default="127.0.0.1", help="本机 DNS 监听 IPv4；默认仅回环，可指定测试网卡地址供外部客户端访问")
+    parser.add_argument("--dns-port", type=int, default=15354, help="隔离 DNS 端口")
     parser.add_argument("--api-port", type=int, default=18765, help="回环隔离 API 端口")
     parser.add_argument("--queries", type=positive_int, default=20000)
     parser.add_argument("--warmup", type=int, default=128)
@@ -200,6 +229,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=positive_float, default=3.0)
     parser.add_argument("--cold-queries", type=int, default=0, help="可选的唯一名称冷查询数；0 表示不访问上游")
     parser.add_argument("--cold-concurrency", type=positive_int, default=8)
+    parser.add_argument("--wait-for-external-client", action="store_true", help="启动隔离 DNS 副本后等待外部客户端；回车后清理")
     args = parser.parse_args()
 
     if args.warmup < 0 or args.cold_queries < 0:
@@ -207,7 +237,8 @@ def main() -> int:
     try:
         if hasattr(os, "geteuid") and os.geteuid() != 0:
             raise BenchmarkError("请以 root 运行，以便安全读取 SQLite 并启动隔离 Podman 容器。")
-        validate_ports(args.dns_port, args.api_port)
+        dns_host = validate_dns_host(args.dns_host)
+        validate_ports(dns_host, args.dns_port, args.api_port)
         image = source_image(args.source_container)
         benchmark_script = args.benchmark_script or Path(__file__).resolve().parents[2] / "benchmark_dns.py"
         benchmark_script = benchmark_script.resolve()
@@ -233,7 +264,7 @@ def main() -> int:
                 "--volume", f"{work_dir}:/data:Z",
                 "--env", "DNS_ALT_API_HOST=127.0.0.1",
                 "--env", f"DNS_ALT_API_PORT={args.api_port}",
-                "--env", "DNS_ALT_DNS_HOST=127.0.0.1",
+                "--env", f"DNS_ALT_DNS_HOST={dns_host}",
                 "--env", f"DNS_ALT_DNS_PORT={args.dns_port}",
                 "--env", "DNS_ALT_DB_PATH=/data/benchmark.sqlite3",
                 "--env", "DNS_ALT_QUERY_LOG_LIMIT=2000",
@@ -245,31 +276,36 @@ def main() -> int:
                 raise BenchmarkError("隔离容器名称冲突，请重试。")
             container_created = True
             run(podman_run)
-            wait_for_api(args.api_port, args.dns_port, version_from_image(image))
+            wait_for_api(args.api_port, dns_host, args.dns_port, version_from_image(image))
             metadata = {
                 "kind": "isolated-dns-benchmark",
                 "image": image,
-                "dns_listener": f"127.0.0.1:{args.dns_port}",
+                "dns_listener": f"{dns_host}:{args.dns_port}",
                 "api_listener": f"127.0.0.1:{args.api_port}",
-                "client_cpus": args.client_cpus,
+                "client_mode": "external" if args.wait_for_external_client else "same-host container",
+                "client_cpus": None if args.wait_for_external_client else args.client_cpus,
                 "server_cpus": args.server_cpus,
                 "source_database_modified": False,
                 "formal_port_53_used": False,
             }
             print(json.dumps(metadata, ensure_ascii=False), flush=True)
 
-            for concurrency in args.concurrency or [8, 32]:
-                for item in run_benchmark(
-                    image, staged_script, args.dns_port, args.api_port, concurrency,
-                    args.queries, args.warmup, args.client_cpus, args.name, args.timeout,
-                ):
-                    print(json.dumps({"workload": "hot", "concurrency": concurrency, **item}, ensure_ascii=False), flush=True)
-            if args.cold_queries:
-                for item in run_benchmark(
-                    image, staged_script, args.dns_port, args.api_port, args.cold_concurrency,
-                    args.cold_queries, 0, args.client_cpus, args.name, args.timeout, unique_names=True,
-                ):
-                    print(json.dumps({"workload": "cold", "concurrency": args.cold_concurrency, **item}, ensure_ascii=False), flush=True)
+            if args.wait_for_external_client:
+                print("隔离 DNS 已就绪；外部客户端完成后按回车清理副本。", flush=True)
+                sys.stdin.readline()
+            else:
+                for concurrency in args.concurrency or [8, 32]:
+                    for item in run_benchmark(
+                        image, staged_script, dns_host, args.dns_port, args.api_port, concurrency,
+                        args.queries, args.warmup, args.client_cpus, args.name, args.timeout,
+                    ):
+                        print(json.dumps({"workload": "hot", "concurrency": concurrency, **item}, ensure_ascii=False), flush=True)
+                if args.cold_queries:
+                    for item in run_benchmark(
+                        image, staged_script, dns_host, args.dns_port, args.api_port, args.cold_concurrency,
+                        args.cold_queries, 0, args.client_cpus, args.name, args.timeout, unique_names=True,
+                    ):
+                        print(json.dumps({"workload": "cold", "concurrency": args.cold_concurrency, **item}, ensure_ascii=False), flush=True)
         finally:
             cleanup(container_name, container_created, work_dir)
         print(json.dumps({"cleanup": "isolated container and temporary database removed"}, ensure_ascii=False), flush=True)
