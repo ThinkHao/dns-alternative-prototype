@@ -453,7 +453,7 @@ def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
         runtime._server_offsets[cold_group["name"]] = 1
     assert runtime._ordered_servers(cold_group) == [cold_second, cold_first]
     runtime._record_upstream_result(cold_group, cold_first, success=True, latency_ms=40, rcode=dns.rcode.NOERROR)
-    assert runtime._ordered_servers(cold_group) == [cold_second, cold_first]
+    assert runtime._ordered_servers(cold_group) == [cold_first, cold_second]
     runtime._record_upstream_result(cold_group, cold_second, success=True, latency_ms=10, rcode=dns.rcode.NOERROR)
     assert runtime._ordered_servers(cold_group) == [cold_second, cold_first]
 
@@ -462,7 +462,7 @@ def _verify_upstream_latency_order(runtime: DnsRuntime) -> None:
     for offset in range(3):
         with runtime._lock:
             runtime._server_offsets[group["name"]] = offset
-        assert runtime._ordered_servers(group) == [unobserved, fast, slow]
+        assert runtime._ordered_servers(group) == [fast, slow, unobserved]
 
     runtime._record_upstream_result(group, unobserved, success=True, latency_ms=30, rcode=dns.rcode.NOERROR)
     for offset in range(3):
@@ -801,7 +801,7 @@ def _verify_upstream_latency_restart_hints(runtime: DnsRuntime) -> None:
                     runtime._upstream_server_stats.pop(key, None)
                 runtime._upstream_stats_dirty = False
             runtime._load_upstream_server_stats()
-            assert runtime._ordered_servers(group) == [unobserved, fast, slow], "unobserved endpoints should be sampled before latency ranking"
+            assert runtime._ordered_servers(group) == [fast, slow, unobserved], "persisted healthy latency hints should outrank unobserved endpoints after restart"
             saved = json.loads(runtime._upstream_stats_path.read_text(encoding="utf-8"))
             for entry in saved["entries"]:
                 entry["observed_at"] = time.time() - dns_runtime.UPSTREAM_LATENCY_STALE_SECONDS - 1
@@ -3718,7 +3718,7 @@ def main() -> None:
             "known_fast_udp_upstream_uses_bounded_first_failure_timeout": True,
             "failed_udp_upstream_recovery_probe_has_short_timeout": True,
             "upstream_priority_mode_preserves_config_order_and_fails_over": True,
-            "upstream_latency_mode_samples_unobserved_servers_before_ranking": True,
+            "upstream_latency_mode_prefers_recent_success_before_unobserved": True,
             "upstream_fastest_first_keeps_recovery_probes_as_fallback": True,
             "upstream_servfail_tries_alternate_servers": True,
             "upstream_observability_tracks_real_forwarding_and_is_bounded": True,

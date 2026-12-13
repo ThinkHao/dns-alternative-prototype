@@ -1976,11 +1976,12 @@ class DnsRuntime:
                     return (6, 0.0, rotation)
                 stats = self._upstream_server_stats.get(key)
                 if not stats:
-                    return (0, 0.0, rotation)
+                    # Prefer a recent known-good endpoint; unknown endpoints remain ahead of stale or failed ones.
+                    return (2, 0.0, rotation)
                 latency = stats.get("recent_latency_ms")
                 observed_at = stats.get("last_latency_at")
                 if latency is None or observed_at is None:
-                    return (0, 0.0, rotation)
+                    return (2, 0.0, rotation)
                 stale = now - observed_at >= UPSTREAM_LATENCY_STALE_SECONDS
                 servfail = stats.get("last_rcode") == dns.rcode.to_text(dns.rcode.SERVFAIL)
                 if stale:
