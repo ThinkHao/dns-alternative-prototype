@@ -334,6 +334,7 @@ def main() -> None:
                     "--server", "127.0.0.1",
                     "--port", str(runtime.port),
                     "--protocol", "both",
+                    "--tcp-connection", "reuse",
                     "--queries", "16",
                     "--concurrency", "4",
                     "--warmup", "2",

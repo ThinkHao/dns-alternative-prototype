@@ -14,6 +14,7 @@ import re
 import secrets
 import socket
 import ssl
+import struct
 import threading
 import time
 from urllib.error import URLError
@@ -23,6 +24,7 @@ from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 import dns.inet
 import dns.flags
 import dns.message
+import dns.name
 import dns.query
 import dns.rcode
 import dns.rdatatype
@@ -196,6 +198,42 @@ def _request(server: str, port: int, name: str, rdtype: int, protocol: str, time
         return (time.perf_counter() - started) * 1000, None, type(exc).__name__
 
 
+def _recv_exact(sock: socket.socket, size: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < size:
+        chunk = sock.recv(size - len(chunks))
+        if not chunk:
+            raise EOFError("connection closed before DNS response was complete")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+def _request_reused_tcp_socket(
+    sock: socket.socket,
+    name: str,
+    query_type: int,
+    query_id: int,
+    *,
+    edns: bool = False,
+) -> tuple[float, str | None, str | None]:
+    started = time.perf_counter()
+    try:
+        question = dns.name.from_text(name).to_wire() + struct.pack("!HH", query_type, 1)
+        additional = b"\x00" + struct.pack("!HHIH", 41, 1232, 0, 0) if edns else b""
+        wire = struct.pack("!HHHHHH", query_id, dns.flags.RD, 1, 0, 0, int(edns)) + question + additional
+        sock.sendall(struct.pack("!H", len(wire)) + wire)
+        response_length = int.from_bytes(_recv_exact(sock, 2), "big")
+        if response_length < 12:
+            raise ValueError("invalid DNS response length")
+        response = _recv_exact(sock, response_length)
+        response_id, response_flags = struct.unpack_from("!HH", response)
+        if response_id != query_id or not response_flags & 0x8000:
+            raise dns.query.BadResponse
+        return (time.perf_counter() - started) * 1000, dns.rcode.to_text(response_flags & 0x0F), None
+    except Exception as exc:
+        return (time.perf_counter() - started) * 1000, None, type(exc).__name__
+
+
 def _run_reused_tcp(args: argparse.Namespace, query_name, query_type: int) -> tuple[list[tuple[float, str | None, str | None]], int, float]:
     worker_count = min(args.concurrency, args.queries)
     start_time = [0.0]
@@ -206,22 +244,29 @@ def _run_reused_tcp(args: argparse.Namespace, query_name, query_type: int) -> tu
 
     def run_worker(worker_index: int) -> tuple[list[tuple[float, str | None, str | None]], int]:
         worker_samples: list[tuple[float, str | None, str | None]] = []
-        worker_warmup_failures = 0
+        warmup_failures = 0
         sock: socket.socket | None = None
         connection_error: OSError | None = None
         try:
             sock = socket.create_connection((args.server, args.port), timeout=args.timeout)
-            sock.setblocking(False)
+            sock.settimeout(args.timeout)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError as exc:
             connection_error = exc
 
         try:
             for index in range(worker_index, args.warmup, worker_count):
                 if sock is None:
-                    worker_warmup_failures += 1
+                    warmup_failures += 1
                     continue
-                sample = _request(args.server, args.port, query_name(index, warmup=True), query_type, "tcp", args.timeout, sock, edns=args.edns)
-                worker_warmup_failures += sample[2] is not None
+                sample = _request_reused_tcp_socket(
+                    sock,
+                    query_name(index, warmup=True),
+                    query_type,
+                    index & 0xFFFF,
+                    edns=args.edns,
+                )
+                warmup_failures += sample[2] is not None
 
             ready_barrier.wait(timeout=args.timeout + 5)
             request_indexes = range(worker_index, args.queries, worker_count)
@@ -229,14 +274,25 @@ def _run_reused_tcp(args: argparse.Namespace, query_name, query_type: int) -> tu
                 error = type(connection_error).__name__ if connection_error else "ConnectionError"
                 worker_samples = [(0.0, None, error) for _ in request_indexes]
             else:
-                worker_samples = [
-                    _request(args.server, args.port, query_name(index), query_type, "tcp", args.timeout, sock, edns=args.edns)
-                    for index in request_indexes
-                ]
+                for offset, index in enumerate(request_indexes):
+                    sample = _request_reused_tcp_socket(
+                        sock,
+                        query_name(index),
+                        query_type,
+                        index & 0xFFFF,
+                        edns=args.edns,
+                    )
+                    worker_samples.append(sample)
+                    if sample[2] is not None:
+                        worker_samples.extend(
+                            (0.0, None, sample[2])
+                            for _ in range(offset + 1, len(request_indexes))
+                        )
+                        break
         finally:
             if sock is not None:
                 sock.close()
-        return worker_samples, worker_warmup_failures
+        return worker_samples, warmup_failures
 
     with ThreadPoolExecutor(max_workers=worker_count) as pool:
         futures = [pool.submit(run_worker, worker_index) for worker_index in range(worker_count)]
