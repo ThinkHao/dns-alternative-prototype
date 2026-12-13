@@ -57,11 +57,30 @@ def _proxy_source_ip_text(source_address: bytes) -> str:
     return str(ipaddress.ip_address(source_address))
 
 
+class _RecursionNetworkCacheKey:
+    __slots__ = ("_networks", "_hash")
+
+    def __init__(self, networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]):
+        self._networks = networks
+        self._hash = hash(networks)
+
+    @property
+    def networks(self) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        return self._networks
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _RecursionNetworkCacheKey) and self._networks == other._networks
+
+
 @lru_cache(maxsize=4096)
 def _recursion_allowed_for_client(
-    recursion_allow_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+    recursion_allow_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | _RecursionNetworkCacheKey,
     client_ip: str,
 ) -> bool:
+    networks = recursion_allow_networks.networks if isinstance(recursion_allow_networks, _RecursionNetworkCacheKey) else recursion_allow_networks
     try:
         client = _parse_client_ip(client_ip)
     except ValueError:
@@ -70,7 +89,7 @@ def _recursion_allowed_for_client(
     return any(
         address.version == network.version and address in network
         for address in addresses
-        for network in recursion_allow_networks
+        for network in networks
     )
 
 
@@ -888,6 +907,7 @@ class DnsRuntime:
             self.recursion_allow_networks = tuple(ipaddress.ip_network(value.strip(), strict=False) for value in recursion_allow_cidrs if value.strip())
         except ValueError as exc:
             raise ValueError(f"DNS 递归允许网段无效：{exc}") from exc
+        self._recursion_network_cache_key = _RecursionNetworkCacheKey(self.recursion_allow_networks)
         if bool(dot_cert_file) != bool(dot_key_file):
             raise ValueError("启用 DNS-over-TLS 时必须同时配置证书和私钥文件。")
         self.dot_server = None
@@ -1614,7 +1634,12 @@ class DnsRuntime:
             return cache
 
     def _recursion_allowed(self, client_ip: str) -> bool:
-        return _recursion_allowed_for_client(self.recursion_allow_networks, client_ip)
+        networks = self.recursion_allow_networks
+        cache_key = getattr(self, "_recursion_network_cache_key", None)
+        if cache_key is None or cache_key.networks is not networks:
+            cache_key = _RecursionNetworkCacheKey(networks)
+            self._recursion_network_cache_key = cache_key
+        return _recursion_allowed_for_client(cache_key, client_ip)
 
     def _matching_zone(self, qname: str, config: dict | None = None) -> dict | None:
         config = config if config is not None else self._query_config()
