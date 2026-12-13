@@ -124,7 +124,174 @@ def validate_client_cidrs(values: list[str], dns_host: str) -> list[str]:
     return networks
 
 
-def start_dnsdist(binary: str, listen_host: str, listen_port: int, backend_port: int, client_cidrs: list[str]) -> tuple[subprocess.Popen[bytes], Path, Path]:
+def reserve_loopback_port(exclude: set[int] | None = None) -> int:
+    excluded = exclude or set()
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = int(probe.getsockname()[1])
+        if port not in excluded:
+            return port
+    raise BenchmarkError("无法为隔离 dnsdist metrics 选择可用端口。")
+
+
+def render_dnsdist_metrics_config(metrics_port: int) -> str:
+    if not 1024 <= metrics_port <= 65535:
+        raise BenchmarkError("dnsdist metrics 端口必须在 1024–65535 范围内。")
+    return "\n".join((
+        f'webserver("127.0.0.1:{metrics_port}")',
+        'setWebserverConfig({acl={"127.0.0.1/32"}, statsRequireAuthentication=false, dashboardRequiresAuthentication=true, apiRequiresAuthentication=true})',
+        "",
+    ))
+
+
+def parse_dnsdist_metrics(payload: str) -> dict:
+    counters: dict[str, float] = {}
+    latency_buckets: dict[str, float] = {}
+    latency_count: float | None = None
+    latency_sum: float | None = None
+    server_metrics: dict[str, dict[str, float]] = {}
+    counter_names = {
+        "dnsdist_queries": "queries",
+        "dnsdist_responses": "responses",
+        "dnsdist_downstream_timeouts": "downstream_timeouts",
+        "dnsdist_downstream_send_errors": "downstream_send_errors",
+        "dnsdist_acl_drops": "acl_drops",
+        "dnsdist_no_policy": "no_policy",
+    }
+    server_metric_names = {
+        "dnsdist_server_queries": "queries",
+        "dnsdist_server_responses": "responses",
+        "dnsdist_server_drops": "drops",
+        "dnsdist_server_latency": "latency_ms",
+        "dnsdist_server_outstanding": "outstanding",
+        "dnsdist_server_status": "up",
+    }
+    for line in payload.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([-+0-9.eEinfINF]+)", line)
+        if not match:
+            continue
+        name, raw_labels, raw_value = match.groups()
+        try:
+            value = float(raw_value)
+        except ValueError:
+            continue
+        labels = {
+            key: json.loads(f'"{escaped_value}"')
+            for key, escaped_value in re.findall(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"', raw_labels or "")
+        }
+        if name in counter_names and not labels:
+            counters[counter_names[name]] = value
+        elif name == "dnsdist_latency_bucket" and "le" in labels:
+            latency_buckets[labels["le"]] = value
+        elif name == "dnsdist_latency_count" and not labels:
+            latency_count = value
+        elif name == "dnsdist_latency_sum" and not labels:
+            latency_sum = value
+        elif name in server_metric_names and labels:
+            server = labels.get("server") or labels.get("address") or labels.get("name")
+            if server:
+                server_metrics.setdefault(server, {})[server_metric_names[name]] = value
+    if "queries" not in counters:
+        raise BenchmarkError("dnsdist metrics 未返回 dnsdist_queries。")
+    return {
+        "counters": counters,
+        "latency": {"buckets": latency_buckets, "count": latency_count, "sum_ms": latency_sum},
+        "servers": server_metrics,
+    }
+
+
+def summarize_dnsdist_metrics(before: dict, after: dict) -> dict:
+    before_counters = before.get("counters", {})
+    after_counters = after.get("counters", {})
+    counter_deltas = {
+        name: round(after_counters.get(name, 0.0) - before_counters.get(name, 0.0), 3)
+        for name in sorted(set(before_counters) | set(after_counters))
+    }
+    before_latency = before.get("latency", {})
+    after_latency = after.get("latency", {})
+    count_before = before_latency.get("count")
+    count_after = after_latency.get("count")
+    latency_count = max(0.0, (count_after or 0.0) - (count_before or 0.0))
+    sum_before = before_latency.get("sum_ms")
+    sum_after = after_latency.get("sum_ms")
+    latency_sum = None if sum_before is None or sum_after is None else max(0.0, sum_after - sum_before)
+    bucket_before = before_latency.get("buckets", {})
+    bucket_after = after_latency.get("buckets", {})
+    bucket_deltas = {
+        bound: max(0.0, bucket_after.get(bound, 0.0) - bucket_before.get(bound, 0.0))
+        for bound in set(bucket_before) | set(bucket_after)
+    }
+    p95_upper_bound_ms = None
+    if latency_count > 0:
+        target = latency_count * 0.95
+        for bound in sorted(bucket_deltas, key=lambda value: float("inf") if value == "+Inf" else float(value)):
+            if bucket_deltas[bound] >= target:
+                p95_upper_bound_ms = None if bound == "+Inf" else float(bound)
+                break
+    before_servers = before.get("servers", {})
+    after_servers = after.get("servers", {})
+    servers = {}
+    for server in sorted(set(before_servers) | set(after_servers)):
+        old = before_servers.get(server, {})
+        new = after_servers.get(server, {})
+        servers[server] = {
+            "queries": round(new.get("queries", 0.0) - old.get("queries", 0.0), 3),
+            "responses": round(new.get("responses", 0.0) - old.get("responses", 0.0), 3),
+            "drops": round(new.get("drops", 0.0) - old.get("drops", 0.0), 3),
+            "status_at_end": new.get("up"),
+            "latency_ms_at_end": new.get("latency_ms"),
+            "outstanding_at_end": new.get("outstanding"),
+        }
+    return {
+        "scope": "dnsdist front-end window; includes periodic backend health checks",
+        "counters": counter_deltas,
+        "latency": {
+            "count": int(latency_count),
+            "mean_ms": None if not latency_count or latency_sum is None else round(latency_sum / latency_count, 3),
+            "p95_upper_bound_ms": p95_upper_bound_ms,
+        },
+        "servers": servers,
+    }
+
+
+def measure_dnsdist_window(metrics_port: int, operation) -> tuple[list[dict], dict]:
+    before = fetch_dnsdist_metrics(metrics_port)
+    started = time.monotonic()
+    results = operation()
+    elapsed = time.monotonic() - started
+    after = fetch_dnsdist_metrics(metrics_port)
+    summary = summarize_dnsdist_metrics(before, after)
+    summary["window_seconds"] = round(elapsed, 3)
+    return results, summary
+
+
+def fetch_dnsdist_metrics(metrics_port: int) -> dict:
+    opener = build_opener(ProxyHandler({}))
+    request = Request(f"http://127.0.0.1:{metrics_port}/metrics", headers={"Cache-Control": "no-store"})
+    try:
+        with opener.open(request, timeout=2) as response:
+            payload = response.read().decode("utf-8")
+    except Exception as exc:
+        raise BenchmarkError(f"无法读取隔离 dnsdist metrics：{exc}") from exc
+    return parse_dnsdist_metrics(payload)
+
+
+def wait_for_dnsdist_metrics(metrics_port: int, timeout: float = 20) -> dict:
+    deadline = time.monotonic() + timeout
+    last_error = "隔离 dnsdist metrics 尚未就绪。"
+    while time.monotonic() < deadline:
+        try:
+            return fetch_dnsdist_metrics(metrics_port)
+        except Exception as exc:
+            last_error = str(exc) or exc.__class__.__name__
+            time.sleep(0.1)
+    raise BenchmarkError(f"隔离 dnsdist metrics 在 {timeout:g} 秒内未就绪：{last_error}")
+
+
+def start_dnsdist(binary: str, listen_host: str, listen_port: int, backend_port: int, client_cidrs: list[str], metrics_port: int) -> tuple[subprocess.Popen[bytes], Path, Path]:
     config_fd, config_name = tempfile.mkstemp(prefix="dns-alternative-perf-dnsdist-", suffix=".conf", dir=str(TEMP_ROOT))
     config_path = Path(config_name)
     log_fd = None
@@ -139,6 +306,7 @@ def start_dnsdist(binary: str, listen_host: str, listen_port: int, backend_port:
                 listen_port,
                 f"127.0.0.1:{backend_port}",
             ))
+            config_file.write(render_dnsdist_metrics_config(metrics_port))
         os.chmod(config_path, 0o644)
         os.close(log_fd)
         os.chmod(log_path, 0o644)
@@ -414,14 +582,19 @@ def main() -> int:
             runtime_port = backend_port if args.full_path else args.dns_port
             wait_for_api(args.api_port, runtime_host, runtime_port, version_from_image(image))
             if args.full_path:
+                metrics_port = reserve_loopback_port({args.dns_port, args.api_port, backend_port})
                 dnsdist_process, dnsdist_config, dnsdist_log = start_dnsdist(
                     dnsdist_binary,
                     dns_host,
                     args.dns_port,
                     backend_port,
                     client_cidrs,
+                    metrics_port,
                 )
                 wait_for_dnsdist(dnsdist_process, dns_host, args.dns_port, dnsdist_log)
+                wait_for_dnsdist_metrics(metrics_port)
+            else:
+                metrics_port = None
             metadata = {
                 "kind": "isolated-dns-benchmark",
                 "image": image,
@@ -433,6 +606,7 @@ def main() -> int:
                 "client_cpus": None if args.wait_for_external_client else args.client_cpus,
                 "server_cpus": args.server_cpus,
                 "dnsdist_cpu_quota": "host default" if args.full_path else None,
+                "dnsdist_metrics_listener": f"127.0.0.1:{metrics_port}" if metrics_port else None,
                 "source_database_modified": False,
                 "formal_port_53_used": False,
             }
@@ -451,20 +625,41 @@ def main() -> int:
 
             if args.wait_for_external_client:
                 print("隔离 DNS 链路已就绪；外部客户端完成后按回车清理副本。", flush=True)
+                metrics_before = fetch_dnsdist_metrics(metrics_port) if metrics_port else None
+                metrics_started = time.monotonic()
                 sys.stdin.readline()
+                if metrics_port and metrics_before is not None:
+                    metrics_after = fetch_dnsdist_metrics(metrics_port)
+                    dnsdist_window = summarize_dnsdist_metrics(metrics_before, metrics_after)
+                    dnsdist_window["window_seconds"] = round(time.monotonic() - metrics_started, 3)
+                    print(json.dumps({"workload": "external-client-window", "dnsdist_window": dnsdist_window}, ensure_ascii=False), flush=True)
             else:
                 for concurrency in args.concurrency or [8, 32]:
-                    for item in run_benchmark(
+                    operation = lambda: run_benchmark(
                         image, staged_script, dns_host, args.dns_port, args.api_port, concurrency,
                         args.queries, args.warmup, args.client_cpus, args.name, args.timeout,
-                    ):
+                    )
+                    if metrics_port:
+                        items, dnsdist_window = measure_dnsdist_window(metrics_port, operation)
+                    else:
+                        items, dnsdist_window = operation(), None
+                    for item in items:
                         print_measurement("hot", concurrency, item)
+                    if dnsdist_window is not None:
+                        print(json.dumps({"workload": "dnsdist-hot-window", "concurrency": concurrency, "protocols": ["UDP", "TCP"], "dnsdist_window": dnsdist_window}, ensure_ascii=False), flush=True)
                 if args.cold_queries:
-                    for item in run_benchmark(
+                    operation = lambda: run_benchmark(
                         image, staged_script, dns_host, args.dns_port, args.api_port, args.cold_concurrency,
                         args.cold_queries, 0, args.client_cpus, args.name, args.timeout, unique_names=True,
-                    ):
+                    )
+                    if metrics_port:
+                        items, dnsdist_window = measure_dnsdist_window(metrics_port, operation)
+                    else:
+                        items, dnsdist_window = operation(), None
+                    for item in items:
                         print_measurement("cold", args.cold_concurrency, item)
+                    if dnsdist_window is not None:
+                        print(json.dumps({"workload": "dnsdist-cold-window", "concurrency": args.cold_concurrency, "protocols": ["UDP", "TCP"], "dnsdist_window": dnsdist_window}, ensure_ascii=False), flush=True)
         finally:
             cleanup(container_name, container_created, work_dir, dnsdist_process, dnsdist_config, dnsdist_log)
         print(json.dumps({"cleanup": "isolated container and temporary database removed"}, ensure_ascii=False), flush=True)

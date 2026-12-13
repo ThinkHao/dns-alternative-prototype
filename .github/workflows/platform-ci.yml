@@ -38,6 +38,9 @@ jobs:
         if: runner.os == 'Linux'
         run: python deploy/podman/isolated_benchmark.py --help
 
+      - name: Verify isolated benchmark dnsdist metrics parser
+        run: python verify_isolated_benchmark.py
+
       - name: Verify concurrent DNS benchmark client
         run: python verify_benchmark_dns.py
 
@@ -223,3 +226,6 @@ jobs:
 
       - name: Verify production frontend configs with dnsdist
         run: python verify_dnsdist_frontend.py --dnsdist dnsdist
+
+      - name: Verify isolated benchmark metrics config with dnsdist
+        run: python verify_isolated_benchmark.py --dnsdist dnsdist
