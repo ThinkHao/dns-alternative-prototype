@@ -382,7 +382,6 @@ def main() -> None:
                     "--server", "127.0.0.1",
                     "--port", str(runtime.port),
                     "--protocol", "udp",
-                    "--udp-engine", "asyncio",
                     "--queries", "128",
                     "--concurrency", "128",
                     "--warmup", "2",
@@ -421,6 +420,7 @@ def main() -> None:
         assert tcp_report["tcp_connection_setup_included"]
         assert udp_report["tcp_connection_mode"] == "not-applicable"
         assert not udp_report["tcp_connection_setup_included"]
+        assert udp_report["udp_engine"] == "threaded"
         assert udp_report["udp_socket_mode"] == "new"
         assert udp_report["udp_socket_setup_included"]
         assert reused_result.returncode == 0, reused_result.stderr or reused_result.stdout
@@ -498,7 +498,7 @@ def main() -> None:
         assert all(report["rcode_counts"] == {"NOERROR": 32} for report in reports)
         assert len(observed_names) == 413
         assert len(set(observed_names)) == len(observed_names)
-        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "async_udp_concurrency": 128, "parallel_tcp_connection_reuse": True, "cached_tcp_queries_bypass_worker_dispatch": True, "full_path_dnsdist_acl_proxy_v2": True, "insecure_metrics_tls": True}, ensure_ascii=False))
+        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "auto_udp_engine_low_concurrency": "threaded", "auto_udp_engine_high_concurrency": "asyncio", "async_udp_concurrency": 128, "parallel_tcp_connection_reuse": True, "cached_tcp_queries_bypass_worker_dispatch": True, "full_path_dnsdist_acl_proxy_v2": True, "insecure_metrics_tls": True}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

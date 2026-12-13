@@ -497,7 +497,12 @@ def main() -> int:
     parser.add_argument("--protocol", choices=("udp", "tcp", "both"), default="both")
     parser.add_argument("--tcp-connection", choices=("new", "reuse"), default="new", help="open one connection per query or reuse one per worker")
     parser.add_argument("--udp-socket", choices=("new", "reuse"), default="new", help="open one socket per query or reuse one socket per worker")
-    parser.add_argument("--udp-engine", choices=("threaded", "asyncio"), default="threaded", help="use a high-concurrency asyncio client with one shared UDP socket")
+    parser.add_argument(
+        "--udp-engine",
+        choices=("auto", "threaded", "asyncio"),
+        default="auto",
+        help="auto selects asyncio at concurrency >= 64 and threaded below; explicit values override",
+    )
     parser.add_argument("--queries", type=_positive_int, default=1000)
     parser.add_argument("--concurrency", type=_positive_int, default=16)
     parser.add_argument("--warmup", type=int, default=12)
@@ -510,6 +515,8 @@ def main() -> int:
     parser.add_argument("--metrics-ca", type=_parse_metrics_ca, help="CA certificate file to trust only for HTTPS metrics scraping")
     parser.add_argument("--metrics-insecure", action="store_true", help="skip certificate and hostname verification only for HTTPS metrics scraping")
     args = parser.parse_args()
+    if args.udp_engine == "auto":
+        args.udp_engine = "asyncio" if args.concurrency >= 64 else "threaded"
     if args.port < 1 or args.port > 65535:
         parser.error("--port must be between 1 and 65535")
     if args.udp_engine == "asyncio" and args.concurrency > (1 << 16) - 1:
