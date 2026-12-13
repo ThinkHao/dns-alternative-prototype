@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import ipaddress
@@ -1939,6 +1940,8 @@ def _verify_static_policy_response_cache() -> None:
     runtime = object.__new__(DnsRuntime)
     runtime._query_config = lambda: config
     runtime._active_blocklists = lambda: []
+    runtime._policy_response_cache_shared = OrderedDict()
+    runtime._policy_response_cache_shared_lock = threading.Lock()
     logged_queries = []
     runtime._log = lambda *args: logged_queries.append(args)
 
@@ -1967,6 +1970,20 @@ def _verify_static_policy_response_cache() -> None:
     cache = runtime._policy_response_cache()
     assert len(cache) == 4
     assert all(template[:2] == b"\x00\x00" for template in cache.values())
+    runtime._policy_response_cache_shared.clear()
+    cache.clear()
+    query = dns.message.make_query("Api.Example.test", "A")
+    query.id = 0x2001
+    worker = threading.Thread(target=DnsRuntime._answer, args=(runtime, query.to_wire(), "127.0.0.1"))
+    worker.start()
+    worker.join()
+    fields = DnsRuntime._simple_query_fields(query.to_wire())
+    cached, _matching = runtime._answer_simple_cache_hit(
+        query.to_wire(), "127.0.0.1", time.monotonic(), fields, config=config, active_blocklists=[],
+    )
+    response = dns.message.from_wire(cached)
+    assert response.id == query.id
+    assert response.answer[0][0].address == "192.0.2.44"
     fields = DnsRuntime._simple_query_fields(dns.message.make_query(domain, "A").to_wire())
     assert DnsRuntime._static_policy_response_cache_key({**row, "schedule_json": "scheduled"}, fields) is None
     assert DnsRuntime._static_policy_response_cache_key({**row, "expires_on": "2099-01-01"}, fields) is None

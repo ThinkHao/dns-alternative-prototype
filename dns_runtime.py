@@ -982,6 +982,8 @@ class DnsRuntime:
         self._query_log_dropped = 0
         self._response_cache: OrderedDict[tuple, tuple[bytes, tuple[int, ...], float, float]] = OrderedDict()
         self._policy_response_cache_local = threading.local()
+        self._policy_response_cache_shared: OrderedDict = OrderedDict()
+        self._policy_response_cache_shared_lock = threading.Lock()
         self._authoritative_cache_lock = threading.Lock()
         self._authoritative_response_cache: dict[tuple, tuple[bytes, tuple[int, ...], float, float]] = {}
         self._inflight_queries_lock = threading.Lock()
@@ -3162,6 +3164,13 @@ class DnsRuntime:
                 client_ip, qname, qtype, config=config, active_blocklists=active_blocklists,
             )
             if matching_policies:
+                policy = matching_policies[0]
+                policy_response_cache_key = self._static_policy_response_cache_key(policy, fields)
+                cached_policy_response = self._cached_policy_response(policy_response_cache_key, query_id)
+                if cached_policy_response is not None:
+                    action = "固定 A" if policy["action_type"] == "answer" else "固定 AAAA"
+                    self._log(client_ip, qname, qtype, action, policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
+                    return cached_policy_response, matching_policies
                 return None, matching_policies
         zone = self._matching_zone(qname, config)
         if zone is not None:
@@ -3361,8 +3370,21 @@ class DnsRuntime:
         cache = self._policy_response_cache()
         template = cache.get(key)
         if template is None:
-            return None
-        cache.move_to_end(key)
+            shared_cache = getattr(self, "_policy_response_cache_shared", None)
+            shared_lock = getattr(self, "_policy_response_cache_shared_lock", None)
+            if shared_cache is None or shared_lock is None:
+                return None
+            with shared_lock:
+                template = shared_cache.get(key)
+                if template is not None:
+                    shared_cache.move_to_end(key)
+            if template is None:
+                return None
+            cache[key] = template
+            while len(cache) > DNS_POLICY_RESPONSE_CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(key)
         return struct.pack("!H", query_id) + template[2:]
 
     def _store_policy_response(self, key: tuple | None, wire: bytes) -> None:
@@ -3373,6 +3395,14 @@ class DnsRuntime:
         cache.move_to_end(key)
         while len(cache) > DNS_POLICY_RESPONSE_CACHE_MAX_ENTRIES:
             cache.popitem(last=False)
+        shared_cache = getattr(self, "_policy_response_cache_shared", None)
+        shared_lock = getattr(self, "_policy_response_cache_shared_lock", None)
+        if shared_cache is not None and shared_lock is not None:
+            with shared_lock:
+                shared_cache[key] = b"\x00\x00" + wire[2:]
+                shared_cache.move_to_end(key)
+                while len(shared_cache) > DNS_POLICY_RESPONSE_CACHE_MAX_ENTRIES:
+                    shared_cache.popitem(last=False)
 
     def _answer(self, wire: bytes, client_ip: str) -> bytes | None:
         started = time.monotonic()
