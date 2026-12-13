@@ -420,6 +420,8 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         label = f"bench-{run_id}-{'w' if warmup else 'q'}{index}"
         return f"{label}.{suffix}"
 
+    client_cpu_started = time.process_time()
+    client_wall_started = time.perf_counter()
     if protocol == "tcp" and args.tcp_connection == "reuse":
         samples, warmup_failures, duration = _run_reused_tcp(args, query_name, query_type)
     elif protocol == "udp" and args.udp_engine == "asyncio":
@@ -438,6 +440,8 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
                 range(args.queries),
             ))
         duration = time.perf_counter() - started
+    client_cpu_seconds = time.process_time() - client_cpu_started
+    client_wall_seconds = time.perf_counter() - client_wall_started
     latencies = sorted(sample[0] for sample in samples)
     rcodes = Counter(sample[1] for sample in samples if sample[1] is not None)
     errors = Counter(sample[2] for sample in samples if sample[2] is not None)
@@ -466,6 +470,12 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         "rcode_counts": dict(rcodes),
         "duration_seconds": round(duration, 3),
         "qps": round(args.queries / duration, 2) if duration else 0,
+        "client_cpu": {
+            "cpu_seconds": round(client_cpu_seconds, 3),
+            "wall_seconds": round(client_wall_seconds, 3),
+            "average_cores": round(client_cpu_seconds / client_wall_seconds, 2) if client_wall_seconds else 0,
+            "scope": "includes_warmup_and_connection_setup; excludes_metrics_scrapes",
+        },
         "p50_ms": percentile(0.50),
         "p95_ms": percentile(0.95),
         "p99_ms": percentile(0.99),

@@ -426,6 +426,8 @@ dnsdist/PowerDNS Recursor 引擎隔离验证由 `verify_dnsdist.py --recursor pd
 
 在隔离测试实例测量并发 UDP/TCP 数据面时，可运行：
 
+每条 JSON 结果都会带 `client_cpu`：客户端 CPU 时间、采样耗时和平均使用的 CPU 核数。该采样包含预热和连接建立，不包含服务端指标抓取，可用于判断压测客户端是否先成为瓶颈；`duration_seconds` 仍只统计正式查询阶段。
+
 ```sh
 python benchmark_dns.py --server 127.0.0.1 --port 53 --protocol both --queries 1000 --concurrency 16 --warmup 12 --name example.com --type A
 

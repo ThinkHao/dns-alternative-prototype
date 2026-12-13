@@ -409,6 +409,12 @@ def main() -> None:
         reports = [json.loads(line) for line in result.stdout.splitlines()]
         assert len(reports) == 2
         assert {report["protocol"] for report in reports} == {"UDP", "TCP"}
+        for report in reports:
+            client_cpu = report["client_cpu"]
+            assert client_cpu["cpu_seconds"] >= 0
+            assert client_cpu["wall_seconds"] > 0
+            assert client_cpu["average_cores"] >= 0
+            assert client_cpu["scope"] == "includes_warmup_and_connection_setup; excludes_metrics_scrapes"
         tcp_report = next(report for report in reports if report["protocol"] == "TCP")
         udp_report = next(report for report in reports if report["protocol"] == "UDP")
         assert tcp_report["tcp_connection_mode"] == "new"
