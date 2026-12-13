@@ -902,6 +902,7 @@ def _verify_tcp_shutdown_closes_idle_connections() -> None:
 
 
 def _verify_dns_stream_worker_count_configuration() -> None:
+    assert dns_runtime.UDP_WORKER_COUNT == 64
     assert server._configured_dns_stream_workers(None) == dns_runtime.TCP_WORKER_COUNT
     assert server._configured_dns_stream_workers("") == dns_runtime.TCP_WORKER_COUNT
     assert server._configured_dns_stream_workers("16") == 16
@@ -912,6 +913,17 @@ def _verify_dns_stream_worker_count_configuration() -> None:
             pass
         else:
             raise AssertionError(f"invalid DNS_ALT_STREAM_WORKERS value accepted: {invalid}")
+
+    assert server._configured_dns_udp_workers(None) == dns_runtime.UDP_WORKER_COUNT
+    assert server._configured_dns_udp_workers("") == dns_runtime.UDP_WORKER_COUNT
+    assert server._configured_dns_udp_workers("16") == 16
+    for invalid in ("0", "513", "many"):
+        try:
+            server._configured_dns_udp_workers(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid DNS_ALT_UDP_WORKERS value accepted: {invalid}")
 
     assert server._configured_dns_udp_receive_buffer(None) == dns_runtime.UDP_SOCKET_RECEIVE_BUFFER_DEFAULT_BYTES
     assert server._configured_dns_udp_receive_buffer("") == dns_runtime.UDP_SOCKET_RECEIVE_BUFFER_DEFAULT_BYTES
@@ -940,10 +952,12 @@ def _verify_dns_stream_worker_count_configuration() -> None:
             dot_key_file=str(APP_DIR / "testdata" / "dot-test-key.pem"),
             stream_worker_count=3,
             udp_socket_receive_buffer_bytes=1024 * 1024,
+            udp_worker_count=5,
         )
         runtime.start()
         assert runtime.tcp_server.stats()["workers"] == 3
         assert runtime.dot_server.stats()["workers"] == 3
+        assert runtime.udp_server.stats()["workers"] == 5
         info = runtime.info()
         assert info["udp_receive_buffer_requested_bytes"] == 1024 * 1024
         assert info["udp_receive_buffer_effective_bytes"] == runtime.udp_server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)

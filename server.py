@@ -42,6 +42,7 @@ from dns_runtime import (
     DNS_UPSTREAM_QUERY_TRANSPORTS,
     TCP_WORKER_COUNT,
     UDP_SOCKET_RECEIVE_BUFFER_DEFAULT_BYTES,
+    UDP_WORKER_COUNT,
 )
 
 
@@ -72,6 +73,19 @@ def _configured_dns_stream_workers(value: str | None) -> int:
 
 
 DNS_STREAM_WORKERS = _configured_dns_stream_workers(os.environ.get("DNS_ALT_STREAM_WORKERS"))
+
+
+def _configured_dns_udp_workers(value: str | None) -> int:
+    try:
+        workers = int(value) if value and value.strip() else UDP_WORKER_COUNT
+    except ValueError as exc:
+        raise ValueError("DNS_ALT_UDP_WORKERS 必须为 1 至 512 的整数。") from exc
+    if not 1 <= workers <= 512:
+        raise ValueError("DNS_ALT_UDP_WORKERS 必须为 1 至 512 的整数。")
+    return workers
+
+
+DNS_UDP_WORKERS = _configured_dns_udp_workers(os.environ.get("DNS_ALT_UDP_WORKERS"))
 
 
 def _configured_dns_udp_receive_buffer(value: str | None) -> int:
@@ -2598,6 +2612,7 @@ def main() -> None:
             query_log_retention_limit=QUERY_LOG_RETENTION_LIMIT,
             stream_worker_count=DNS_STREAM_WORKERS,
             udp_socket_receive_buffer_bytes=DNS_UDP_RECEIVE_BUFFER_BYTES,
+            udp_worker_count=DNS_UDP_WORKERS,
         )
         RUNTIME.start()
     except Exception:
