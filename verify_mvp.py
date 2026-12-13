@@ -1924,6 +1924,59 @@ def _verify_policy_network_prefix_index() -> None:
         assert response.answer[0][0].address == expected_address
 
 
+def _verify_static_policy_response_cache() -> None:
+    domain = "api.example.test"
+    row = {
+        "id": 1, "name": "fixed-answer", "domain": domain, "line": "fixed-answer", "schedule_json": "",
+        "expires_on": "", "action_type": "answer", "target": "192.0.2.44", "priority": 100, "ttl": 60,
+    }
+    row["_answer_rdata"] = dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.A, row["target"])
+    row["_answer_rrset"] = dns.rrset.from_rdata(
+        dns.name.from_text(domain + "."), row["ttl"], row["_answer_rdata"],
+    )
+    entries = [(row, ipaddress.ip_network("127.0.0.0/8"), False, domain)]
+    config = {"exact_policies": {domain: entries}, "suffix_policies": {}}
+    runtime = object.__new__(DnsRuntime)
+    runtime._query_config = lambda: config
+    runtime._active_blocklists = lambda: []
+    logged_queries = []
+    runtime._log = lambda *args: logged_queries.append(args)
+
+    cases = (
+        ("Api.Example.test", dns.flags.RD, False, 0x1001),
+        ("Api.Example.test", dns.flags.RD, False, 0x1002),
+        ("api.example.test", dns.flags.RD, False, 0x1003),
+        ("Api.Example.test", dns.flags.RD | dns.flags.CD, False, 0x1004),
+        ("Api.Example.test", dns.flags.RD, True, 0x1005),
+    )
+    for qname, flags, edns, query_id in cases:
+        query = dns.message.make_query(qname, "A")
+        query.id = query_id
+        query.flags = flags
+        if edns:
+            query.use_edns(payload=1400)
+        response_wire = DnsRuntime._answer(runtime, query.to_wire(), "127.0.0.1")
+        response = dns.message.from_wire(response_wire)
+        assert response.id == query_id
+        assert response.question[0].name.to_text().rstrip(".") == qname
+        assert response.answer[0][0].address == "192.0.2.44"
+        assert response.edns == (0 if edns else -1)
+        assert response.payload == (8192 if edns else 0)
+    assert len(logged_queries) == len(cases)
+
+    cache = runtime._policy_response_cache()
+    assert len(cache) == 4
+    assert all(template[:2] == b"\x00\x00" for template in cache.values())
+    fields = DnsRuntime._simple_query_fields(dns.message.make_query(domain, "A").to_wire())
+    assert DnsRuntime._static_policy_response_cache_key({**row, "schedule_json": "scheduled"}, fields) is None
+    assert DnsRuntime._static_policy_response_cache_key({**row, "expires_on": "2099-01-01"}, fields) is None
+
+    for index in range(dns_runtime.DNS_POLICY_RESPONSE_CACHE_MAX_ENTRIES + 4):
+        runtime._store_policy_response(("eviction", index), b"\x00" * 12)
+    assert len(cache) == dns_runtime.DNS_POLICY_RESPONSE_CACHE_MAX_ENTRIES
+    assert ("eviction", 0) not in cache
+
+
 def main() -> None:
     # The verifier only calls loopback services; inherited workstation proxies
     # must not intercept requests to its temporary local HTTP servers.
@@ -1935,6 +1988,7 @@ def main() -> None:
     _verify_query_log_batch_size()
     _verify_policy_matching_skips_clock_without_temporal_rules()
     _verify_policy_network_prefix_index()
+    _verify_static_policy_response_cache()
     _verify_legacy_migration()
     _verify_query_log_retention()
     _verify_query_log_queue_overflow_is_nonblocking()

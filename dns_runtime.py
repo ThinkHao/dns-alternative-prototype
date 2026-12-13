@@ -102,6 +102,7 @@ DEFAULT_RECURSION_ALLOW_CIDRS = (
 DNS_CACHE_MAX_ENTRIES = 4096
 DNS_CACHE_MAX_RESPONSE_BYTES = 4096
 POLICY_NETWORK_INDEX_THRESHOLD = 16
+DNS_POLICY_RESPONSE_CACHE_MAX_ENTRIES = 128
 DOT_UPSTREAM_CONNECTION_CACHE_SIZE = 4
 DOT_UPSTREAM_CONNECTION_IDLE_SECONDS = 30.0
 DOH_UPSTREAM_CLIENT_CACHE_SIZE = 4
@@ -980,6 +981,7 @@ class DnsRuntime:
         self._query_log_write_errors = 0
         self._query_log_dropped = 0
         self._response_cache: OrderedDict[tuple, tuple[bytes, tuple[int, ...], float, float]] = OrderedDict()
+        self._policy_response_cache_local = threading.local()
         self._authoritative_cache_lock = threading.Lock()
         self._authoritative_response_cache: dict[tuple, tuple[bytes, tuple[int, ...], float, float]] = {}
         self._inflight_queries_lock = threading.Lock()
@@ -3328,6 +3330,50 @@ class DnsRuntime:
         self._record_query_duration(transport, time.monotonic() - started)
         return cached, started
 
+    @staticmethod
+    def _static_policy_response_cache_key(policy: dict, fields: tuple | None) -> tuple | None:
+        if (
+            fields is None
+            or policy["action_type"] not in {"answer", "answer_aaaa"}
+            or policy["schedule_json"]
+            or policy["expires_on"]
+        ):
+            return None
+        return (
+            policy["id"], policy["domain"], policy["action_type"], policy["target"], policy["ttl"],
+            fields[1], fields[2], fields[4], fields[5], fields[6], fields[7], fields[8],
+        )
+
+    def _policy_response_cache(self) -> OrderedDict:
+        cache_local = getattr(self, "_policy_response_cache_local", None)
+        if cache_local is None:
+            cache_local = threading.local()
+            self._policy_response_cache_local = cache_local
+        cache = getattr(cache_local, "responses", None)
+        if cache is None:
+            cache = OrderedDict()
+            cache_local.responses = cache
+        return cache
+
+    def _cached_policy_response(self, key: tuple | None, query_id: int) -> bytes | None:
+        if key is None:
+            return None
+        cache = self._policy_response_cache()
+        template = cache.get(key)
+        if template is None:
+            return None
+        cache.move_to_end(key)
+        return struct.pack("!H", query_id) + template[2:]
+
+    def _store_policy_response(self, key: tuple | None, wire: bytes) -> None:
+        if key is None:
+            return
+        cache = self._policy_response_cache()
+        cache[key] = b"\x00\x00" + wire[2:]
+        cache.move_to_end(key)
+        while len(cache) > DNS_POLICY_RESPONSE_CACHE_MAX_ENTRIES:
+            cache.popitem(last=False)
+
     def _answer(self, wire: bytes, client_ip: str) -> bytes | None:
         started = time.monotonic()
         flight = None
@@ -3371,6 +3417,13 @@ class DnsRuntime:
                         continue
                 policy = candidate
                 break
+            policy_response_cache_key = self._static_policy_response_cache_key(policy, fields) if policy else None
+            if policy_response_cache_key is not None:
+                cached_policy_response = self._cached_policy_response(policy_response_cache_key, query.id)
+                if cached_policy_response is not None:
+                    action = "固定 A" if policy["action_type"] == "answer" else "固定 AAAA"
+                    self._log(client_ip, qname, qtype, action, policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
+                    return cached_policy_response
             if policy is None:
                 authoritative = self._authoritative_answer(query, qname, qtype, client_ip, started)
                 if authoritative is not None:
@@ -3402,7 +3455,9 @@ class DnsRuntime:
                     else:
                         response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "A", policy["target"]))
                 self._log(client_ip, qname, qtype, "固定 A", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
-                return response.to_wire()
+                response_wire = response.to_wire()
+                self._store_policy_response(policy_response_cache_key, response_wire)
+                return response_wire
             if policy and policy["action_type"] == "answer_aaaa":
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
                 rrset = policy.get("_answer_rrset")
@@ -3415,7 +3470,9 @@ class DnsRuntime:
                     else:
                         response.answer.append(dns.rrset.from_text(question.name, policy["ttl"], "IN", "AAAA", policy["target"]))
                 self._log(client_ip, qname, qtype, "固定 AAAA", policy["line"], "NOERROR", (time.monotonic() - started) * 1000)
-                return response.to_wire()
+                response_wire = response.to_wire()
+                self._store_policy_response(policy_response_cache_key, response_wire)
+                return response_wire
             if policy and policy["action_type"] == "answer_pool":
                 response = dns.message.make_response(query, recursion_available=bool(query.flags & dns.flags.RD))
                 addresses = self._ordered_policy_addresses(policy)
