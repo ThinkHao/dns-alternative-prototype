@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
-from typing import Callable
+from typing import Callable, Optional
 from urllib.request import ProxyHandler, Request, build_opener
 
 OFFICIAL_IMAGE = re.compile(
@@ -48,7 +48,7 @@ def replace_image(text: str, image: str) -> str:
     return "".join(lines)
 
 
-def version_from_image(image: str) -> str | None:
+def version_from_image(image: str) -> Optional[str]:
     if "@sha256:" in image or ":" not in image:
         return None
     tag = image.rsplit(":", 1)[1]
@@ -101,9 +101,9 @@ def apply_image_update(
     *,
     daemon_reload: Callable[[], None],
     restart_service: Callable[[], None],
-    check_ready: Callable[[str | None], None],
+    check_ready: Callable[[Optional[str]], None],
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-) -> Path | None:
+) -> Optional[Path]:
     original = unit_path.read_bytes()
     text = original.decode("utf-8")
     old_image, _ = image_line(text)
@@ -190,7 +190,7 @@ def _wait_for_ready(
     dig: str,
     timeout: float,
     interval: float,
-    expected_version: str | None,
+    expected_version: Optional[str],
 ) -> None:
     opener = build_opener(ProxyHandler({}))
 
@@ -275,7 +275,7 @@ def main() -> int:
         if not _image_exists(args.podman, current_image):
             _run([args.podman, "pull", current_image])
 
-        def ready(version: str | None) -> None:
+        def ready(version: Optional[str]) -> None:
             _wait_for_ready(
                 args.health_url,
                 args.dns_address,

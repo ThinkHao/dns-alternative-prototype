@@ -9,6 +9,21 @@ permissions:
   contents: read
 
 jobs:
+  deployment-script-compat:
+    name: Rocky Linux host Python 3.9 compatibility
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.9
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.9"
+
+      - name: Check Podman upgrade helper syntax
+        run: python deploy/podman/upgrade_image.py --help
+
   platform-tests:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
