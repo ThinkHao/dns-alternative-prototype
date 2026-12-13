@@ -35,6 +35,7 @@ jobs:
         run: python benchmark_dns.py --help
 
       - name: Check isolated host benchmark command
+        if: runner.os == 'Linux'
         run: python deploy/podman/isolated_benchmark.py --help
 
       - name: Verify concurrent DNS benchmark client
