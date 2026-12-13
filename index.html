@@ -212,6 +212,7 @@
             <div class="section-body" style="padding:10px 16px">
               <div class="preview-line"><span>监听地址</span><strong id="overviewListener">—</strong></div>
               <div class="preview-line"><span>服务状态</span><strong id="overviewListenerStatus">等待 API</strong></div>
+              <div class="preview-line"><span title="显示操作系统实际应用的 UDP 接收缓冲区，以及 DNS 服务请求的大小。">UDP 接收缓冲区（实际 / 请求）</span><strong id="overviewUdpReceiveBuffer">—</strong></div>
               <div class="preview-line"><span>本次启动已处理查询</span><strong id="overviewQueryCount">—</strong></div>
               <div class="preview-line"><span title="当前等待写入的日志条数 / 本次启动以来因队列已满而跳过的日志条数。丢弃日志用于保护 DNS 响应不被 SQLite 写入阻塞。">查询日志待写 / 丢弃</span><strong id="overviewLogQueue">—</strong></div>
               <div class="preview-line"><span>当前上游缓存条目</span><strong id="overviewCacheEntries">—</strong></div>
@@ -723,6 +724,33 @@
         : apiStatus.detail;
       renderServiceStatusBadge(apiStatus);
     }
+    function formatBufferSize(bytes) {
+      const value = Number(bytes);
+      if (!Number.isFinite(value) || value <= 0) return '—';
+      if (value >= 1024 * 1024) {
+        const mebibytes = value / (1024 * 1024);
+        return `${Number.isInteger(mebibytes) ? mebibytes : mebibytes.toFixed(1)} MiB`;
+      }
+      if (value >= 1024) return `${Math.round(value / 1024)} KiB`;
+      return `${value} B`;
+    }
+    function updateUdpReceiveBuffer(runtime, apiConnected, authNeedsLogin) {
+      const element = document.getElementById('overviewUdpReceiveBuffer');
+      if (!apiConnected) {
+        element.textContent = authNeedsLogin ? '登录后显示' : '—';
+        element.classList.remove('warn');
+        element.title = '';
+        return;
+      }
+      const requested = Number(runtime.udp_receive_buffer_requested_bytes || 0);
+      const effective = Number(runtime.udp_receive_buffer_effective_bytes || 0);
+      element.textContent = `${formatBufferSize(effective)} / ${formatBufferSize(requested)}`;
+      const limited = Boolean(runtime.udp_receive_buffer_warning) || (requested > 0 && effective < requested);
+      element.classList.toggle('warn', limited);
+      element.title = limited
+        ? `系统实际应用 ${effective.toLocaleString('zh-CN')} 字节，服务请求 ${requested.toLocaleString('zh-CN')} 字节。Linux 可检查 net.core.rmem_max；调整后需重启 DNS 服务。`
+        : `系统实际应用 ${effective.toLocaleString('zh-CN')} 字节，服务请求 ${requested.toLocaleString('zh-CN')} 字节。`;
+    }
     function render() {
       renderConnectionIndicators();
       const runtime = state.dns_runtime || {};
@@ -747,6 +775,7 @@
       document.getElementById('overviewDefaultUpstream').textContent = window.apiConnected ? (defaultUpstream ? `默认：${defaultUpstream.name}` : '未设置默认上游') : connectOrLogin;
       document.getElementById('overviewListener').textContent = runtime.endpoint || (authNeedsLogin ? '登录后显示' : '—');
       document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? apiUnavailable : running ? '运行中' : '已停止';
+      updateUdpReceiveBuffer(runtime, window.apiConnected, authNeedsLogin);
       document.getElementById('overviewCacheEntries').textContent = window.apiConnected ? Number(runtime.cache_entries || 0).toLocaleString('zh-CN') : '—';
       const logQueueDepth = Number(runtime.query_log_queue_depth || 0);
       const logDropped = Number(runtime.query_log_dropped || 0);
@@ -1173,6 +1202,7 @@
         document.getElementById('overviewDnsEndpoint').textContent = runtime.endpoint || (authNeedsLogin ? '登录后显示' : '—');
         document.getElementById('overviewListener').textContent = runtime.endpoint || (authNeedsLogin ? '登录后显示' : '—');
         document.getElementById('overviewListenerStatus').textContent = !window.apiConnected ? apiUnavailable : running ? '运行中' : '已停止';
+        updateUdpReceiveBuffer(runtime, window.apiConnected, authNeedsLogin);
         document.getElementById('overviewCacheEntries').textContent = window.apiConnected ? Number(runtime.cache_entries || 0).toLocaleString('zh-CN') : '—';
         const logQueueDepth = Number(runtime.query_log_queue_depth || 0);
         const logDropped = Number(runtime.query_log_dropped || 0);
