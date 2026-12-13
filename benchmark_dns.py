@@ -501,7 +501,7 @@ def main() -> int:
         "--udp-engine",
         choices=("auto", "threaded", "asyncio"),
         default="auto",
-        help="auto selects asyncio at concurrency >= 64 and threaded below; explicit values override",
+        help="auto selects asyncio for all concurrency levels; explicit values override",
     )
     parser.add_argument("--queries", type=_positive_int, default=1000)
     parser.add_argument("--concurrency", type=_positive_int, default=16)
@@ -516,7 +516,7 @@ def main() -> int:
     parser.add_argument("--metrics-insecure", action="store_true", help="skip certificate and hostname verification only for HTTPS metrics scraping")
     args = parser.parse_args()
     if args.udp_engine == "auto":
-        args.udp_engine = "asyncio" if args.concurrency >= 64 else "threaded"
+        args.udp_engine = "asyncio"
     if args.port < 1 or args.port > 65535:
         parser.error("--port must be between 1 and 65535")
     if args.udp_engine == "asyncio" and args.concurrency > (1 << 16) - 1:
