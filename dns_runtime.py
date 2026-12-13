@@ -1951,6 +1951,10 @@ class DnsRuntime:
             self._server_offsets[group["name"]] = offset + 1
             server_offset = offset % len(servers)
             ordered = servers[server_offset:] + servers[:server_offset]
+            rotation_order = {
+                self._upstream_server_key(group, server): index
+                for index, server in enumerate(ordered)
+            }
             available = []
             cooling_down = []
             for server in servers:
@@ -1963,39 +1967,30 @@ class DnsRuntime:
                     if failure and failure[1] > 0:
                         self._upstream_server_failures[key] = (failure[0], 0.0)
 
-            def latency_order(server: dict) -> tuple[int, float]:
+            def latency_order(server: dict) -> tuple[int, float, int]:
                 key = self._upstream_server_key(group, server)
+                rotation = rotation_order[key]
                 failure = self._upstream_server_failures.get(key)
                 if failure and failure[0] > 0 and failure[1] <= now:
                     # Recovery probes must not delay a recently successful endpoint.
-                    return (6, 0.0)
+                    return (6, 0.0, rotation)
                 stats = self._upstream_server_stats.get(key)
                 if not stats:
-                    return (2 if has_fresh_successful_endpoint else 0, 0.0)
+                    return (0, 0.0, rotation)
                 latency = stats.get("recent_latency_ms")
                 observed_at = stats.get("last_latency_at")
                 if latency is None or observed_at is None:
-                    return (2 if has_fresh_successful_endpoint else 0, 0.0)
+                    return (0, 0.0, rotation)
                 stale = now - observed_at >= UPSTREAM_LATENCY_STALE_SECONDS
                 servfail = stats.get("last_rcode") == dns.rcode.to_text(dns.rcode.SERVFAIL)
                 if stale:
                     # Retain historical latency so a known-slow endpoint does not
                     # jump ahead of a recently successful one after samples expire.
-                    return (5 if servfail else 4, float(latency))
+                    return (5 if servfail else 4, float(latency), rotation)
                 if servfail:
-                    return (3, float(latency))
-                return (1, float(latency))
+                    return (3, float(latency), rotation)
+                return (1, float(latency), rotation)
 
-            has_fresh_successful_endpoint = any(
-                (stats := self._upstream_server_stats.get(self._upstream_server_key(group, server)))
-                and stats.get("recent_latency_ms") is not None
-                and stats.get("last_latency_at") is not None
-                and now - stats["last_latency_at"] < UPSTREAM_LATENCY_STALE_SECONDS
-                and stats.get("last_rcode") != dns.rcode.to_text(dns.rcode.SERVFAIL)
-                and not stats.get("last_error")
-                and not self._upstream_server_failures.get(self._upstream_server_key(group, server))
-                for server in available
-            )
             available.sort(key=latency_order)
             if available:
                 return available + cooling_down
