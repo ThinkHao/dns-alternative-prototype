@@ -2119,9 +2119,11 @@ def main() -> None:
         with mock_udp.request_count_lock:
             coalescing_requests_before = mock_udp.request_count
         mock_udp.response_delay_seconds = 0.1
+        coalescing_barrier = threading.Barrier(16)
 
         def query_coalesced_miss(item: tuple[str, int]) -> tuple[int, str]:
             transport, index = item
+            coalescing_barrier.wait(timeout=3)
             query = dns.message.make_query("coalesced-miss.example.test", "A")
             query.id = 1000 + index
             answer = (
@@ -2150,8 +2152,10 @@ def main() -> None:
         with mock_udp.request_count_lock:
             uncached_coalescing_requests_before = mock_udp.request_count
         mock_udp.response_delay_seconds = 0.1
+        negative_coalescing_barrier = threading.Barrier(16)
 
         def query_coalesced_negative(index: int) -> tuple[int, int]:
+            negative_coalescing_barrier.wait(timeout=3)
             query = dns.message.make_query("missing-without-soa.example.test", "A")
             query.id = 2000 + index
             answer = (
