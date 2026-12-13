@@ -1431,7 +1431,7 @@ def _verify_management_auth(base: str) -> None:
         with server.SESSION_LOCK:
             server.SESSIONS.clear()
         cookie_jar = http.cookiejar.CookieJar()
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookie_jar))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(cookie_jar))
         status, session, _ = _auth_api(opener, base, "/api/session")
         assert status == 200 and session == {"auth_required": True, "authenticated": False}
         assert _auth_api(opener, base, "/api/state")[0] == 401
@@ -1459,7 +1459,7 @@ def _verify_management_auth(base: str) -> None:
         server.ALLOWED_HOSTS.add("dns.example.test")
         server.COOKIE_SECURE = True
         remote_cookie_jar = http.cookiejar.CookieJar()
-        remote_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(remote_cookie_jar))
+        remote_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(remote_cookie_jar))
         host = f"dns.example.test:{server.PORT}"
         remote_headers = {"Host": host}
         for path in ("/server.py", "/testdata/dot-test-key.pem", "/deploy/cluster/config-export.json"):
@@ -1851,6 +1851,9 @@ def _verify_policy_matching_skips_clock_without_temporal_rules() -> None:
 
 
 def main() -> None:
+    # The verifier only calls loopback services; inherited workstation proxies
+    # must not intercept requests to its temporary local HTTP servers.
+    urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
     _verify_runtime_log_timestamp_second_cache()
     _verify_recursion_decision_cache()
     _verify_empty_authoritative_zone_fast_path()
