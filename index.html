@@ -291,7 +291,7 @@
         <input id="pId" type="hidden">
         <div class="form-grid">
           <div class="field full"><label for="pName">策略名称</label><input id="pName" name="name" required maxlength="48" placeholder="例如：教学平台移动出口"></div>
-          <div class="field"><label for="pDomain">域名后缀</label><input id="pDomain" name="domain" required placeholder="learn.example.edu.cn"></div>
+          <div class="field"><label for="pDomain">匹配域名</label><input id="pDomain" name="domain" required placeholder="example.com 或 *.example.com"><span class="section-meta">填写 example.com 只匹配该域名；填写 *.example.com 匹配其子域，不包含 example.com 本身。</span></div>
           <div class="field"><label for="pNetwork">客户端网段（IPv4 / IPv6）</label><input id="pNetwork" name="network" required placeholder="10.20.0.0/16 或 fd00::/64"></div>
           <div class="field"><label for="pLine">出口线路标签</label><select id="pLine" name="line"><option>教育网</option><option>中国电信</option><option>中国联通</option><option>中国移动</option><option>备用线路</option><option>内网</option></select><span class="section-meta" id="pLineHelp">仅用于策略说明；真实出口由上游组源 IP 和主机路由表决定。</span></div>
           <div class="field"><label for="pAction">解析动作</label><select id="pAction" name="action_type"><option value="answer">返回固定 A 记录</option><option value="answer_aaaa">返回固定 AAAA 记录</option><option value="answer_pool">A/AAAA 多地址轮询</option><option value="forward">转发到上游组</option><option value="block_nxdomain">拦截并返回 NXDOMAIN</option><option value="block_refused">拦截并返回 REFUSED</option></select></div>

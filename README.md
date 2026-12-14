@@ -1,6 +1,6 @@
 # 域衡 DNS 替代品
 
-当前正式版为 [v1.0.133](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.133)。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
+当前正式版为 [v1.0.134](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.134)。这是一个可独立部署的 DNS 转发、策略与权威区域服务，包含本机管理控制台、SQLite 配置库、UDP/TCP/可选 DoT DNS 运行时、标准端口 53 直绑、配置备份恢复、可观测性和容器发布工件。
 
 ## 功能范围
 
@@ -53,7 +53,7 @@ cp .env.example .env
 编辑 `.env`，至少设置发布版本。要作为局域网 DNS 使用时，再设置 DNS 监听地址和宿主机端口：
 
 ```dotenv
-DNS_ALT_VERSION=v1.0.133
+DNS_ALT_VERSION=v1.0.134
 DNS_ALT_STREAM_WORKERS=128
 DNS_ALT_UDP_WORKERS=64
 DNS_ALT_UDP_RCVBUF=4194304
@@ -98,7 +98,7 @@ docker compose --env-file .env -f compose.release.yml up -d
 GitHub Release 提供 Linux `amd64` 和 `arm64` 镜像包及各自的 SHA256 文件。选择与目标主机 CPU 架构匹配的包，在可联网的机器下载后，通过可信通道传到部署主机；以 `amd64` 为例：
 
 ```sh
-VERSION=v1.0.133
+VERSION=v1.0.134
 ASSET="dns-alternative-${VERSION}-linux-amd64.tar.gz"
 curl -fLO "https://github.com/ThinkHao/dns-alternative-prototype/releases/download/${VERSION}/${ASSET}"
 curl -fLO "https://github.com/ThinkHao/dns-alternative-prototype/releases/download/${VERSION}/${ASSET}.sha256"
@@ -150,7 +150,7 @@ SQLite 位于持久卷 `dns-data`。`docker compose down` 不会删除数据；�
 升级时先在控制台导出配置备份，再指定新版本并拉取：
 
 ```sh
-# 修改 .env 中 DNS_ALT_VERSION，例如改为 v1.0.133
+# 修改 .env 中 DNS_ALT_VERSION，例如改为 v1.0.134
 docker compose --env-file .env -f compose.release.yml pull
 docker compose --env-file .env -f compose.release.yml up -d
 ```
@@ -187,7 +187,7 @@ dig @127.0.0.1 -p 15300 example.com
 
 ```sh
 sudo python3 deploy/podman/upgrade_image.py \
-  --image ghcr.io/thinkhao/dns-alternative-prototype:v1.0.133 \
+  --image ghcr.io/thinkhao/dns-alternative-prototype:v1.0.134 \
   --dns-address 192.0.2.53 \
   --probe-name example.com
 ```
@@ -196,8 +196,8 @@ sudo python3 deploy/podman/upgrade_image.py \
 
 ```sh
 sudo python3 deploy/podman/upgrade_image.py \
-  --image ghcr.io/thinkhao/dns-alternative-prototype:v1.0.133 \
-  --offline-archive ./dns-alternative-v1.0.133-linux-amd64.tar.gz \
+  --image ghcr.io/thinkhao/dns-alternative-prototype:v1.0.134 \
+  --offline-archive ./dns-alternative-v1.0.134-linux-amd64.tar.gz \
   --dns-address 192.0.2.53 \
   --probe-name example.com
 ```
@@ -545,7 +545,7 @@ python benchmark_dns.py --server "$SERVER_IP" --port 15354 --protocol both \
 
 脚本逐协议输出 JSON，包括成功数、RCODE、QPS、P50/P95/P99 和最大延迟。`--metrics-url` 可在同一结果中附加 DNS 查询、handler、worker 调度、上游等待直方图增量、上游结果计数、缓存计数及队列水位；采集请求直接访问该 URL，不使用系统代理设置。worker 调度指标只统计进入 worker 池的查询；UDP、DNS/TCP 与 DoT 的直接缓存命中会被排除。HTTPS 默认使用系统证书信任校验；遇到自签证书时，`--metrics-ca` 可仅为本次采集追加指定 CA，系统信任库不变，主机名仍须与证书匹配。仅在临时测试且接受中间人风险时，`--metrics-insecure` 可只对指标请求跳过证书和主机名校验，不能与 `--metrics-ca` 同时使用。服务端指标窗口包含预热请求，也可能包含同时发生的其他客户端流量；均值由 Prometheus 直方图 sum/count 增量计算；P95 是桶上界，不是精确分位数，worker 调度计数在复用 TCP 时也不等于 DNS 查询数。`--edns` 会附加一个无选项的 EDNS0 OPT 记录和 1232 字节 payload，用于测量常见 EDNS 客户端路径。TCP 的 `--tcp-connection new` 会将每次建连时间计入查询延迟；`reuse` 会由每个 worker 并行建立并复用一条连接，准备阶段的建连与预热不计入查询耗时，避免串行预建连接造成空闲等待。UDP 的 `--udp-socket new` 每次查询创建 socket，`reuse` 则由每个 worker 复用一个 UDP socket。对照 `new` 与 `reuse` 可估计客户端连接或 socket 创建的影响，服务端仍按真实链路处理请求。上游耗时按传输类型聚合，不带域名、客户端或上游地址标签。`--unique-names` 为每个请求生成不同的随机子域名，减少缓存命中，用于近似观察上游未命中路径。示例中的 `example.com` 应替换为你控制的测试域名；请求会进入真实 DNS 链路并写入查询日志，确认测试范围后再限制请求量，只在测试实例运行。
 
-当前正式版为 [v1.0.133](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.133)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.133` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像；GitHub Release 同时附带两种架构的压缩离线镜像及 SHA256 校验文件，工作流会在上传前回载镜像并核对架构。`compose.offline.yml` 可让已导入的镜像在无网络时直接启动。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 候选离线镜像包及 SHA256 文件，供预发布验证。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
+当前正式版为 [v1.0.134](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.134)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.134` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像；GitHub Release 同时附带两种架构的压缩离线镜像及 SHA256 校验文件，工作流会在上传前回载镜像并核对架构。`compose.offline.yml` 可让已导入的镜像在无网络时直接启动。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 候选离线镜像包及 SHA256 文件，供预发布验证。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
 
 ## 性能与易用性改进记录
 
@@ -554,6 +554,7 @@ python benchmark_dns.py --server "$SERVER_IP" --port 15354 --protocol both \
 - DNS 热路径建立精确域名、后缀和客户端网段索引，复用固定答复模板与策略匹配结果，缓存未命中时避免重复匹配；安全的缓存命中可直接答复，减少工作线程调度。详情见 [v1.0.126](RELEASE_NOTES_1.0.126.md)、[v1.0.128](RELEASE_NOTES_1.0.128.md)、[v1.0.131](RELEASE_NOTES_1.0.131.md)；上游 DoT/DoH 连接复用、后台批量写查询日志和可调有界 worker 也已纳入运行时。
 - 控制台登出流程处理会话过期、请求超时和迟到的旧状态响应，避免退出后重新弹登录框或恢复已清除的状态，见 [v1.0.92](RELEASE_NOTES_1.0.92.md)。
 - 查询日志、审计记录、页面时钟和会话时间统一按北京时间显示，修复日志比实际时间慢 8 小时的问题，见 [v1.0.121](RELEASE_NOTES_1.0.121.md)。管理总览在 API 不可用时明确显示连接状态，不把样例数据冒充实时运行数据。
+- 解析策略表单明确区分精确域名与 `*.` 子域匹配，并注明通配规则不覆盖根域，减少策略范围配置错误。
 
 ### 商业同档性能与 50,000 条规则验证（2026-12-14）
 
