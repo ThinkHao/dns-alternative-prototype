@@ -135,6 +135,10 @@ def _histogram_delta(before: dict, after: dict, name: str, transport: str) -> di
 
 def _server_metrics_delta(before: dict, after: dict, protocol: str) -> dict:
     transport = protocol.lower()
+    cache_hits = _counter_delta(before, after, "dns_alternative_cache_hits_total")
+    cache_misses = _counter_delta(before, after, "dns_alternative_cache_misses_total")
+    cache_coalesced = _counter_delta(before, after, "dns_alternative_cache_coalesced_queries_total")
+    cache_requests = cache_hits + cache_misses + cache_coalesced
     return {
         "measurement_scope": "includes_warmup; concurrent clients may affect deltas",
         "histograms": {
@@ -147,9 +151,10 @@ def _server_metrics_delta(before: dict, after: dict, protocol: str) -> dict:
             },
         },
         "counter_deltas": {
-            "cache_hits": _counter_delta(before, after, "dns_alternative_cache_hits_total"),
-            "cache_misses": _counter_delta(before, after, "dns_alternative_cache_misses_total"),
-            "cache_coalesced_queries": _counter_delta(before, after, "dns_alternative_cache_coalesced_queries_total"),
+            "cache_hits": cache_hits,
+            "cache_misses": cache_misses,
+            "cache_coalesced_queries": cache_coalesced,
+            "cache_hit_ratio_percent": None if not cache_requests else round(cache_hits * 100 / cache_requests, 2),
             "query_log_write_errors": _counter_delta(before, after, "dns_alternative_query_log_write_errors_total"),
             "upstream_results": {
                 upstream_transport: {
@@ -181,6 +186,25 @@ def _positive_int(value: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError("must be a positive integer")
     return number
+
+
+def _unique_ratio_percent(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer from 1 to 99") from exc
+    if not 1 <= number <= 99:
+        raise argparse.ArgumentTypeError("must be an integer from 1 to 99")
+    return number
+
+
+def _target_unique_query_count(query_count: int, ratio_percent: int) -> int:
+    return (query_count * ratio_percent + 50) // 100
+
+
+def _is_unique_ratio_query(index: int, query_count: int, ratio_percent: int) -> bool:
+    unique_count = _target_unique_query_count(query_count, ratio_percent)
+    return ((index + 1) * unique_count // query_count) > (index * unique_count // query_count)
 
 
 def _request(server: str, port: int, name: str, rdtype: int, protocol: str, timeout: float, sock: socket.socket | None = None, *, edns: bool = False) -> tuple[float, str | None, str | None]:
@@ -470,7 +494,12 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
     run_id = secrets.token_hex(4)
 
     def query_name(index: int, *, warmup: bool = False) -> str:
-        if not args.unique_names:
+        unique = args.unique_names or (
+            not warmup
+            and args.unique_ratio_percent
+            and _is_unique_ratio_query(index, args.queries, args.unique_ratio_percent)
+        )
+        if not unique:
             return args.name
         suffix = args.name.rstrip(".")
         label = f"bench-{run_id}-{'w' if warmup else 'q'}{index}"
@@ -520,6 +549,8 @@ def _run_protocol(args: argparse.Namespace, protocol: str) -> dict:
         "queries": args.queries,
         "concurrency": args.concurrency,
         "unique_names": args.unique_names,
+        "unique_ratio_percent": 100 if args.unique_names else args.unique_ratio_percent or 0,
+        "unique_query_count": args.queries if args.unique_names else _target_unique_query_count(args.queries, args.unique_ratio_percent or 0),
         "warmup_failures": warmup_failures,
         "success": sum(sample[2] is None for sample in samples),
         "errors": dict(errors),
@@ -564,6 +595,7 @@ def main() -> int:
     parser.add_argument("--warmup", type=int, default=12)
     parser.add_argument("--name", default="example.com", help="DNS name to query")
     parser.add_argument("--unique-names", action="store_true", help="use a unique subdomain for every query to reduce cache hits")
+    parser.add_argument("--unique-ratio-percent", type=_unique_ratio_percent, help="use unique names for this percentage of measurement queries; warmup uses the base name")
     parser.add_argument("--edns", action="store_true", help="include an empty EDNS0 OPT record with a 1232-byte payload")
     parser.add_argument("--type", default="A", help="DNS record type")
     parser.add_argument("--timeout", type=float, default=3.0)
@@ -571,6 +603,8 @@ def main() -> int:
     parser.add_argument("--metrics-ca", type=_parse_metrics_ca, help="CA certificate file to trust only for HTTPS metrics scraping")
     parser.add_argument("--metrics-insecure", action="store_true", help="skip certificate and hostname verification only for HTTPS metrics scraping")
     args = parser.parse_args()
+    if args.unique_names and args.unique_ratio_percent:
+        parser.error("--unique-names and --unique-ratio-percent cannot be used together")
     if args.udp_engine == "auto":
         args.udp_engine = "asyncio"
     if args.port < 1 or args.port > 65535:

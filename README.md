@@ -474,7 +474,21 @@ sudo python3 deploy/podman/isolated_benchmark.py \
   --udp-workers 8 --stream-workers 8
 ```
 
-默认只测热查询；可用 `--cold-queries 1000 --cold-concurrency 8` 增加冷查询样本，这会向配置的上游发送唯一测试域名。不要对承载真实客户端的正式 53 端口运行压力测试：查询日志有留存上限，压测可能轮换掉较早日志。
+默认只测热查询；可用 `--cold-queries 1000 --cold-concurrency 8` 增加冷查询样本，这会向配置的上游发送唯一测试域名。若要把 DNS runtime 与公网递归网络分开测量，可启用本地受控 mock 上游。工具只改写临时 SQLite 副本中的上游组，使用本机回环 UDP 响应器；正式数据库和正式服务不变。普通基础名称返回 30 秒 TTL，`bench-*` 唯一名称返回 0 TTL，便于测出稳定热缓存和冷查询结果。
+
+以下命令让同一次运行先测固定名称热缓存，再测 15% 唯一名称 / 85% 预热名称的混合负载；使用 10 ms mock 上游延迟，唯一名称不会访问公网 DNS：
+
+```sh
+sudo python3 deploy/podman/isolated_benchmark.py \
+  --mock-upstream-delay-ms 10 --mixed-unique-percent 15 \
+  --queries 20000 --warmup 128 \
+  --concurrency 8 --concurrency 32 \
+  --server-cpus 2 --client-cpus 1
+```
+
+`benchmark_dns.py` 采集服务器 `/metrics` 时，会在 `server_metrics.counter_deltas.cache_hit_ratio_percent` 报告实测缓存命中率；计算包含预热及并发请求，结果还会受测试期间其他客户端影响。
+
+要单独测 0% 缓存命中率的冷查询，可运行 `--mock-upstream-delay-ms 10 --cold-queries 2000 --cold-concurrency 32`，并省略 `--mixed-unique-percent`。对照不同 DNS 版本时保持服务器与客户端 CPU 配额、内存、worker 数、协议、并发、查询总量、mock 延迟和运行时版本一致；至少重复三轮并比较中位数。若客户端 CPU 配额使用比例接近 1.0，或服务器资源配置不同，该轮结果不能用于直接归因产品差异。不要对承载真实客户端的正式 53 端口运行压力测试：查询日志有留存上限，压测可能轮换掉较早日志。
 
 如需测完整入口链路，可在服务器启动隔离的 dnsdist + PROXY v2 + DNS runtime 副本。客户端网段必须使用服务器实际看到的来源地址；前端 ACL 和后端递归白名单都会使用这些网段：
 

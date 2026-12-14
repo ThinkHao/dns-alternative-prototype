@@ -446,6 +446,28 @@ def main() -> None:
                 text=True,
                 timeout=20,
             )
+            async_udp_port_end = len(observed_udp_ports)
+            mixed_ratio_name_start = len(observed_names)
+            mixed_ratio_udp_port_start = len(observed_udp_ports)
+            mixed_ratio_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("benchmark_dns.py")),
+                    "--server", "127.0.0.1",
+                    "--port", str(runtime.port),
+                    "--protocol", "both",
+                    "--queries", "100",
+                    "--concurrency", "4",
+                    "--warmup", "2",
+                    "--name", "mixed-bench.example.test",
+                    "--unique-ratio-percent", "15",
+                    "--type", "A",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            mixed_ratio_observed_names = observed_names[mixed_ratio_name_start:]
         finally:
             metrics_server.shutdown()
             metrics_server.server_close()
@@ -500,6 +522,7 @@ def main() -> None:
         assert server_metrics["histograms"]["worker_dispatch"]["count"] == 4
         assert server_metrics["counter_deltas"]["cache_hits"] == 33
         assert server_metrics["counter_deltas"]["cache_coalesced_queries"] == 4
+        assert server_metrics["counter_deltas"]["cache_hit_ratio_percent"] == 89.19
         assert server_metrics["counter_deltas"]["upstream_results"] == {
             "udp": {"attempts": 4, "responses": 3, "transport_errors": 0, "servfails": 1},
             "tls": {"attempts": 3, "responses": 3, "transport_errors": 0, "servfails": 0},
@@ -542,15 +565,26 @@ def main() -> None:
         assert async_udp_report["edns"] and async_udp_report["success"] == 128 and not async_udp_report["errors"]
         assert async_udp_report["warmup_failures"] == 0
         assert async_udp_report["rcode_counts"] == {"NOERROR": 128}
-        assert len(observed_udp_ports) == 34 + 130
+        assert mixed_ratio_udp_port_start == 34 + 130
         assert len(set(observed_udp_ports[:34])) == 4
-        assert len(set(observed_udp_ports[async_udp_port_start:])) == 1
+        assert len(set(observed_udp_ports[async_udp_port_start:async_udp_port_end])) == 1
         assert all(report["unique_names"] for report in reports)
         assert all(report["success"] == 32 and not report["errors"] for report in reports)
         assert all(report["rcode_counts"] == {"NOERROR": 32} for report in reports)
-        assert len(observed_names) == 413
-        assert len(set(observed_names)) == len(observed_names)
-        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "auto_udp_engine_low_concurrency": "asyncio", "auto_udp_engine_high_concurrency": "asyncio", "async_udp_concurrency": 128, "parallel_tcp_connection_reuse": True, "cached_tcp_queries_bypass_worker_dispatch": True, "full_path_dnsdist_acl_proxy_v2": True, "insecure_metrics_tls": True}, ensure_ascii=False))
+        assert mixed_ratio_name_start == 413
+        assert len(set(observed_names[:mixed_ratio_name_start])) == mixed_ratio_name_start
+        assert mixed_ratio_result.returncode == 0, mixed_ratio_result.stderr or mixed_ratio_result.stdout
+        mixed_ratio_reports = [json.loads(line) for line in mixed_ratio_result.stdout.splitlines()]
+        assert len(mixed_ratio_reports) == 2
+        assert all(report["unique_ratio_percent"] == 15 for report in mixed_ratio_reports)
+        assert all(report["unique_query_count"] == 15 and report["success"] == 100 for report in mixed_ratio_reports)
+        mixed_unique_names = [
+            name for name in mixed_ratio_observed_names
+            if name.startswith("bench-") and name.endswith(".mixed-bench.example.test.")
+        ]
+        assert len(mixed_unique_names) == 30 and len(set(mixed_unique_names)) == 30
+        assert all(name == "mixed-bench.example.test." or name.endswith(".mixed-bench.example.test.") for name in mixed_ratio_observed_names)
+        print(json.dumps({"result": "PASS", "udp_tcp_benchmark_cli": True, "mixed_cache_ratio_exact": True, "auto_udp_engine_low_concurrency": "asyncio", "auto_udp_engine_high_concurrency": "asyncio", "async_udp_concurrency": 128, "parallel_tcp_connection_reuse": True, "cached_tcp_queries_bypass_worker_dispatch": True, "full_path_dnsdist_acl_proxy_v2": True, "insecure_metrics_tls": True}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

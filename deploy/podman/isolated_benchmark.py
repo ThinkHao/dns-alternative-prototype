@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -13,9 +15,11 @@ import shutil
 import signal
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Optional
 from urllib.request import ProxyHandler, Request, build_opener
@@ -34,6 +38,101 @@ CONTAINER_UID = 10001
 
 class BenchmarkError(RuntimeError):
     pass
+
+
+class MockDnsUpstream:
+    """Local UDP responder used only by isolated performance runs."""
+
+    def __init__(self, delay_ms: float):
+        self.delay_seconds = delay_ms / 1000
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.address, self.port = self.socket.getsockname()
+        self.socket.settimeout(0.2)
+        self._stopping = threading.Event()
+        self._counts_lock = threading.Lock()
+        self._requests = 0
+        self._responses = 0
+        self._workers = ThreadPoolExecutor(max_workers=128, thread_name_prefix="dns-alt-mock-upstream")
+        self._thread = threading.Thread(target=self._serve, name="dns-alt-mock-upstream", daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def response_wire(query: bytes) -> bytes | None:
+        if len(query) < 17:
+            return None
+        query_id, query_flags, question_count = struct.unpack_from("!HHH", query)
+        if question_count != 1:
+            return None
+        offset = 12
+        labels = []
+        while offset < len(query):
+            label_length = query[offset]
+            offset += 1
+            if label_length == 0:
+                break
+            if label_length & 0xC0 or label_length > 63 or offset + label_length > len(query):
+                return None
+            labels.append(query[offset:offset + label_length])
+            offset += label_length
+        if offset + 4 > len(query):
+            return None
+        question_end = offset + 4
+        query_type, query_class = struct.unpack_from("!HH", query, offset)
+        if query_class != 1:
+            return None
+
+        answer = b""
+        if query_type == 1:
+            address = b"\xc0\x00\x02\x35"
+            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 0 if labels and labels[0].lower().startswith(b"bench-") else 30, len(address)) + address
+        elif query_type == 28:
+            address = bytes.fromhex("20010db8000000000000000000000001")
+            answer = b"\xc0\x0c" + struct.pack("!HHIH", 28, 1, 0 if labels and labels[0].lower().startswith(b"bench-") else 30, len(address)) + address
+
+        response_flags = 0x8080 | (query_flags & 0x0100)
+        header = struct.pack("!HHHHHH", query_id, response_flags, 1, int(bool(answer)), 0, 0)
+        return header + query[12:question_end] + answer
+
+    def _respond(self, query: bytes, client: tuple[str, int]) -> None:
+        try:
+            if self.delay_seconds:
+                time.sleep(self.delay_seconds)
+            response = self.response_wire(query)
+            if response is not None:
+                self.socket.sendto(response, client)
+                with self._counts_lock:
+                    self._responses += 1
+        except OSError:
+            pass
+
+    def _serve(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                query, client = self.socket.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with self._counts_lock:
+                self._requests += 1
+            if self.delay_seconds:
+                try:
+                    self._workers.submit(self._respond, query, client)
+                except RuntimeError:
+                    break
+            else:
+                self._respond(query, client)
+
+    def stats(self) -> dict[str, int]:
+        with self._counts_lock:
+            return {"requests": self._requests, "responses": self._responses}
+
+    def close(self) -> None:
+        self._stopping.set()
+        self.socket.close()
+        self._thread.join(timeout=2)
+        self._workers.shutdown(wait=True, cancel_futures=True)
 
 
 def run(command: list[str], *, check: bool = True, timeout: int = 120) -> subprocess.CompletedProcess[str]:
@@ -68,6 +167,23 @@ def worker_count(value: str) -> int:
     number = positive_int(value)
     if number > 512:
         raise argparse.ArgumentTypeError("worker 数必须为 1 至 512。")
+    return number
+
+
+def mixed_unique_percent(value: str) -> int:
+    number = positive_int(value)
+    if number > 99:
+        raise argparse.ArgumentTypeError("唯一名称比例必须为 1 至 99。")
+    return number
+
+
+def mock_upstream_delay_ms(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("mock 上游延迟必须为 0 至 1000 毫秒。") from exc
+    if not math.isfinite(number) or not 0 <= number <= 1000:
+        raise argparse.ArgumentTypeError("mock 上游延迟必须为 0 至 1000 毫秒。")
     return number
 
 
@@ -402,6 +518,35 @@ def backup_database(source_path: Path, target_path: Path) -> None:
     os.chown(target_path, CONTAINER_UID, CONTAINER_UID)
 
 
+def rewrite_snapshot_upstreams(database_path: Path, mock_port: int) -> int:
+    """Point only the isolated SQLite snapshot at the local synthetic upstream."""
+    if not 1024 <= mock_port <= 65535:
+        raise BenchmarkError("mock 上游端口必须在 1024–65535 范围内。")
+    database = sqlite3.connect(str(database_path), timeout=30)
+    try:
+        columns = {row[1] for row in database.execute("PRAGMA table_info(upstream_groups)")}
+        required = {
+            "name", "servers_json", "transport", "tls_server_name", "source_address",
+            "egress_line", "trust_dnssec_ad", "selection_mode",
+        }
+        if not required.issubset(columns):
+            raise BenchmarkError("隔离数据库的上游组结构不完整，拒绝改写。")
+        cursor = database.execute(
+            "UPDATE upstream_groups SET servers_json=?, transport='udp', tls_server_name='', "
+            "source_address='', egress_line='', trust_dnssec_ad=0, selection_mode='priority'",
+            (json.dumps([{"address": "127.0.0.1", "port": mock_port}], separators=(",", ":")),),
+        )
+        if cursor.rowcount < 1:
+            raise BenchmarkError("隔离数据库中没有上游组，无法配置受控 mock 上游。")
+        integrity = database.execute("PRAGMA quick_check").fetchone()
+        if not integrity or integrity[0] != "ok":
+            raise BenchmarkError("改写后的隔离数据库完整性检查失败。")
+        database.commit()
+        return cursor.rowcount
+    finally:
+        database.close()
+
+
 def wait_for_api(port: int, dns_host: str, dns_port: int, expected_version: Optional[str], timeout: float = 30) -> dict:
     opener = build_opener(ProxyHandler({}))
     url = f"http://127.0.0.1:{port}/api/health"
@@ -445,6 +590,7 @@ def run_benchmark(
     timeout: float,
     *,
     unique_names: bool = False,
+    unique_ratio_percent: Optional[int] = None,
 ) -> list[dict]:
     client_name = f"dns-alt-bench-client-{os.getpid()}-{os.urandom(3).hex()}"
     command = [
@@ -459,6 +605,8 @@ def run_benchmark(
     ]
     if unique_names:
         command.append("--unique-names")
+    if unique_ratio_percent is not None:
+        command.extend(("--unique-ratio-percent", str(unique_ratio_percent)))
     run_timeout = max(120, min(3600, int(queries / max(1, concurrency) * timeout + 60)))
     try:
         result = run(command, timeout=run_timeout)
@@ -526,11 +674,17 @@ def main() -> int:
     parser.add_argument("--timeout", type=positive_float, default=3.0)
     parser.add_argument("--cold-queries", type=int, default=0, help="可选的唯一名称冷查询数；0 表示不访问上游")
     parser.add_argument("--cold-concurrency", type=positive_int, default=8)
+    parser.add_argument("--mock-upstream-delay-ms", type=mock_upstream_delay_ms, help="仅改写隔离数据库的本地 UDP mock 上游响应延迟；设置后不访问真实上游")
+    parser.add_argument("--mixed-unique-percent", type=mixed_unique_percent, help="在 mock 上游下使用该比例的唯一名称，其余请求复用预热名称")
     parser.add_argument("--wait-for-external-client", action="store_true", help="启动隔离 DNS 副本后等待外部客户端；回车后清理")
     args = parser.parse_args()
 
     if args.warmup < 0 or args.cold_queries < 0:
         parser.error("--warmup 和 --cold-queries 不能为负数。")
+    if args.mixed_unique_percent is not None and args.mock_upstream_delay_ms is None:
+        parser.error("--mixed-unique-percent 需要同时指定 --mock-upstream-delay-ms。")
+    if args.mixed_unique_percent is not None and args.cold_queries:
+        parser.error("--mixed-unique-percent 与 --cold-queries 请分开运行，以便区分负载结果。")
     if args.client_cidr and not args.full_path:
         parser.error("--client-cidr 只能与 --full-path 一起使用。")
     try:
@@ -555,9 +709,15 @@ def main() -> int:
         dnsdist_process = None
         dnsdist_config = None
         dnsdist_log = None
+        mock_upstream = None
         try:
             snapshot_path = work_dir / "benchmark.sqlite3"
             backup_database(args.source_db, snapshot_path)
+            if args.mock_upstream_delay_ms is not None:
+                mock_upstream = MockDnsUpstream(args.mock_upstream_delay_ms)
+                mock_group_count = rewrite_snapshot_upstreams(snapshot_path, mock_upstream.port)
+            else:
+                mock_group_count = 0
             staged_script = work_dir / "benchmark_dns.py"
             shutil.copyfile(benchmark_script, staged_script)
             os.chmod(staged_script, 0o644)
@@ -619,6 +779,12 @@ def main() -> int:
                 "stream_workers": runtime_info.get("tcp_workers"),
                 "dnsdist_cpu_quota": "host default" if args.full_path else None,
                 "dnsdist_metrics_listener": f"127.0.0.1:{metrics_port}" if metrics_port else None,
+                "mock_upstream": None if mock_upstream is None else {
+                    "address": f"{mock_upstream.address}:{mock_upstream.port}",
+                    "delay_ms": args.mock_upstream_delay_ms,
+                    "database_groups_rewritten": mock_group_count,
+                },
+                "mixed_unique_percent": args.mixed_unique_percent,
                 "source_database_modified": False,
                 "formal_port_53_used": False,
             }
@@ -646,7 +812,8 @@ def main() -> int:
                     dnsdist_window["window_seconds"] = round(time.monotonic() - metrics_started, 3)
                     print(json.dumps({"workload": "external-client-window", "dnsdist_window": dnsdist_window}, ensure_ascii=False), flush=True)
             else:
-                for concurrency in args.concurrency or [8, 32]:
+                concurrency_values = args.concurrency or [8, 32]
+                for concurrency in concurrency_values:
                     operation = lambda: run_benchmark(
                         image, staged_script, dns_host, args.dns_port, args.api_port, concurrency,
                         args.queries, args.warmup, args.client_cpus, args.name, args.timeout,
@@ -659,6 +826,21 @@ def main() -> int:
                         print_measurement("hot", concurrency, item)
                     if dnsdist_window is not None:
                         print(json.dumps({"workload": "dnsdist-hot-window", "concurrency": concurrency, "protocols": ["UDP", "TCP"], "dnsdist_window": dnsdist_window}, ensure_ascii=False), flush=True)
+                if args.mixed_unique_percent is not None:
+                    for concurrency in concurrency_values:
+                        operation = lambda: run_benchmark(
+                            image, staged_script, dns_host, args.dns_port, args.api_port, concurrency,
+                            args.queries, args.warmup, args.client_cpus, args.name, args.timeout,
+                            unique_ratio_percent=args.mixed_unique_percent,
+                        )
+                        if metrics_port:
+                            items, dnsdist_window = measure_dnsdist_window(metrics_port, operation)
+                        else:
+                            items, dnsdist_window = operation(), None
+                        for item in items:
+                            print_measurement("mixed", concurrency, item)
+                        if dnsdist_window is not None:
+                            print(json.dumps({"workload": "dnsdist-mixed-window", "concurrency": concurrency, "protocols": ["UDP", "TCP"], "dnsdist_window": dnsdist_window}, ensure_ascii=False), flush=True)
                 if args.cold_queries:
                     operation = lambda: run_benchmark(
                         image, staged_script, dns_host, args.dns_port, args.api_port, args.cold_concurrency,
@@ -673,7 +855,13 @@ def main() -> int:
                     if dnsdist_window is not None:
                         print(json.dumps({"workload": "dnsdist-cold-window", "concurrency": args.cold_concurrency, "protocols": ["UDP", "TCP"], "dnsdist_window": dnsdist_window}, ensure_ascii=False), flush=True)
         finally:
-            cleanup(container_name, container_created, work_dir, dnsdist_process, dnsdist_config, dnsdist_log)
+            try:
+                cleanup(container_name, container_created, work_dir, dnsdist_process, dnsdist_config, dnsdist_log)
+            finally:
+                if mock_upstream is not None:
+                    mock_stats = mock_upstream.stats()
+                    mock_upstream.close()
+                    print(json.dumps({"mock_upstream_stats": mock_stats}, ensure_ascii=False), flush=True)
         print(json.dumps({"cleanup": "isolated container and temporary database removed"}, ensure_ascii=False), flush=True)
     except (BenchmarkError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(f"隔离 DNS 基准失败：{exc}", file=sys.stderr)

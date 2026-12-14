@@ -4,6 +4,11 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+import json
+import shutil
+import sqlite3
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -17,7 +22,9 @@ from isolated_benchmark import (  # noqa: E402
     parse_dnsdist_metrics,
     render_dnsdist_metrics_config,
     reserve_loopback_port,
+    rewrite_snapshot_upstreams,
     summarize_dnsdist_metrics,
+    MockDnsUpstream,
     BenchmarkError,
 )
 
@@ -55,6 +62,62 @@ dnsdist_server_status{server="isolated",address="127.0.0.1:15355"} 1
 """.strip()
 
 
+def dns_query(name: str, record_type: int = 1) -> bytes:
+    labels = b"".join(bytes([len(label)]) + label.encode("ascii") for label in name.rstrip(".").split(".")) + b"\0"
+    return struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + labels + struct.pack("!HH", record_type, 1)
+
+
+def verify_mock_upstream() -> None:
+    cached = MockDnsUpstream.response_wire(dns_query("example.test"))
+    unique = MockDnsUpstream.response_wire(dns_query("bench-1.example.test"))
+    ipv6 = MockDnsUpstream.response_wire(dns_query("bench-2.example.test", 28))
+    assert cached and unique and ipv6
+
+    def answer_ttl(response: bytes) -> int:
+        offset = 12
+        while response[offset]:
+            offset += response[offset] + 1
+        question_end = offset + 1 + 4
+        return struct.unpack_from("!I", response, question_end + 6)[0]
+
+    assert answer_ttl(cached) == 30
+    assert answer_ttl(unique) == 0
+    assert answer_ttl(ipv6) == 0
+    assert struct.unpack_from("!H", ipv6, 6)[0] == 1
+
+
+def verify_snapshot_rewrite() -> None:
+    with tempfile.TemporaryDirectory(prefix="dns-alt-isolated-upstream-") as directory:
+        source = Path(directory) / "source.sqlite3"
+        snapshot = Path(directory) / "snapshot.sqlite3"
+        with closing(sqlite3.connect(source)) as database:
+            database.execute(
+                "CREATE TABLE upstream_groups (name TEXT PRIMARY KEY, servers_json TEXT NOT NULL, "
+                "transport TEXT NOT NULL, tls_server_name TEXT NOT NULL, source_address TEXT NOT NULL, "
+                "egress_line TEXT NOT NULL, trust_dnssec_ad INTEGER NOT NULL, selection_mode TEXT NOT NULL, "
+                "is_default INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            database.execute(
+                "INSERT INTO upstream_groups VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("default", '[{"address":"192.0.2.1","port":53}]', "tls", "dns.example", "192.0.2.10", "line", 1, "latency", 1, "now", "now"),
+            )
+            database.commit()
+        shutil.copyfile(source, snapshot)
+
+        assert rewrite_snapshot_upstreams(snapshot, 15353) == 1
+        with closing(sqlite3.connect(snapshot)) as database:
+            row = database.execute(
+                "SELECT servers_json,transport,tls_server_name,source_address,egress_line,trust_dnssec_ad,selection_mode "
+                "FROM upstream_groups WHERE name='default'"
+            ).fetchone()
+            assert json.loads(row[0]) == [{"address": "127.0.0.1", "port": 15353}]
+            assert row[1:] == ("udp", "", "", "", 0, "priority")
+            assert database.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        with closing(sqlite3.connect(source)) as database:
+            original = database.execute("SELECT servers_json,transport,source_address FROM upstream_groups").fetchone()
+            assert original == ('[{"address":"192.0.2.1","port":53}]', "tls", "192.0.2.10")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dnsdist", help="optionally syntax-check the generated isolated config")
@@ -81,6 +144,9 @@ def main() -> int:
     else:
         raise AssertionError("privileged metrics port was accepted")
 
+    verify_mock_upstream()
+    verify_snapshot_rewrite()
+
     if args.dnsdist:
         listen_port = reserve_loopback_port()
         backend_port = reserve_loopback_port({listen_port})
@@ -103,7 +169,7 @@ def main() -> int:
             if result.returncode:
                 raise AssertionError(result.stderr or result.stdout or "dnsdist config check failed")
 
-    print("isolated benchmark dnsdist metrics: PASS")
+    print("isolated benchmark metrics and mock upstream: PASS")
     return 0
 
 
