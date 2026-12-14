@@ -746,10 +746,10 @@
       const requested = Number(runtime.udp_receive_buffer_requested_bytes || 0);
       const effective = Number(runtime.udp_receive_buffer_effective_bytes || 0);
       const limited = Boolean(runtime.udp_receive_buffer_warning) || (requested > 0 && effective < requested);
-      element.textContent = `${formatBufferSize(effective)} / ${formatBufferSize(requested)}${limited ? ' · 系统限制' : ''}`;
+      element.textContent = `${formatBufferSize(effective)} / ${formatBufferSize(requested)}${limited ? ' · 低于请求' : ''}`;
       element.classList.toggle('warn', limited);
       element.title = limited
-        ? `系统实际应用 ${effective.toLocaleString('zh-CN')} 字节，服务请求 ${requested.toLocaleString('zh-CN')} 字节。操作系统或容器可能限制缓冲区；Linux 可检查 net.core.rmem_max，其他平台请检查对应的 socket 接收缓冲区上限。调整后需重启 DNS 服务。`
+        ? `系统实际应用 ${effective.toLocaleString('zh-CN')} 字节，服务请求 ${requested.toLocaleString('zh-CN')} 字节。低于请求值表示突发接收余量可能较小，不代表已发生丢包。Linux 可在压测前后比较 nstat -az UdpRcvbufErrors；只有计数增长时再检查 net.core.rmem_max。调整后需重启 DNS 服务。`
         : `系统实际应用 ${effective.toLocaleString('zh-CN')} 字节，服务请求 ${requested.toLocaleString('zh-CN')} 字节。`;
     }
     function render() {
