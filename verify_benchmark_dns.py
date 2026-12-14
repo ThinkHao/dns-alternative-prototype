@@ -68,7 +68,13 @@ def verify_isolated_dnsdist_path_config() -> None:
         raise AssertionError("The full-path benchmark must reject public client CIDRs.")
 
 
-def metrics_payload(tcp_query_count: int, cache_hits: int, upstream_results: dict | None = None, coalesced_queries: int = 0) -> str:
+def metrics_payload(
+    tcp_query_count: int,
+    cache_hits: int,
+    upstream_results: dict | None = None,
+    coalesced_queries: int = 0,
+    query_log_dropped: int = 0,
+) -> str:
     lines = []
     histogram_specs = (
         ("dns_alternative_dns_query_duration_seconds", ("udp", "tcp", "dot"), "tcp", tcp_query_count, "0.005"),
@@ -91,6 +97,7 @@ def metrics_payload(tcp_query_count: int, cache_hits: int, upstream_results: dic
         "dns_alternative_cache_misses_total 5",
         f"dns_alternative_cache_coalesced_queries_total {coalesced_queries}",
         "dns_alternative_query_log_write_errors_total 0",
+        f"dns_alternative_query_log_dropped_total {query_log_dropped}",
         "dns_alternative_query_log_queue_depth 0",
         "dns_alternative_dns_udp_socket_receive_buffer_requested_bytes 4194304",
         "dns_alternative_dns_udp_socket_receive_buffer_effective_bytes 524288",
@@ -200,7 +207,7 @@ def main() -> None:
                 "udp": {"attempts": 14, "responses": 11, "transport_errors": 2, "servfails": 2},
                 "tls": {"attempts": 8, "responses": 8, "transport_errors": 0, "servfails": 0},
                 "doh": {"attempts": 2, "responses": 1, "transport_errors": 1, "servfails": 0},
-            }, coalesced_queries=6),
+            }, coalesced_queries=6, query_log_dropped=7),
         ]
         metrics_server.request_count = 0
         metrics_thread = threading.Thread(target=metrics_server.serve_forever, daemon=True)
@@ -523,6 +530,7 @@ def main() -> None:
         assert server_metrics["counter_deltas"]["cache_hits"] == 33
         assert server_metrics["counter_deltas"]["cache_coalesced_queries"] == 4
         assert server_metrics["counter_deltas"]["cache_hit_ratio_percent"] == 89.19
+        assert server_metrics["counter_deltas"]["query_log_dropped"] == 7
         assert server_metrics["counter_deltas"]["upstream_results"] == {
             "udp": {"attempts": 4, "responses": 3, "transport_errors": 0, "servfails": 1},
             "tls": {"attempts": 3, "responses": 3, "transport_errors": 0, "servfails": 0},
