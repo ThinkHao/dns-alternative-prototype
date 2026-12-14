@@ -153,6 +153,16 @@ def positive_int(value: str) -> int:
     return number
 
 
+def nonnegative_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("必须是非负整数。") from exc
+    if number < 0:
+        raise argparse.ArgumentTypeError("必须是非负整数。")
+    return number
+
+
 def positive_float(value: str) -> float:
     try:
         number = float(value)
@@ -547,6 +557,65 @@ def rewrite_snapshot_upstreams(database_path: Path, mock_port: int) -> int:
         database.close()
 
 
+def replace_snapshot_blocklists_with_synthetic(database_path: Path, domain_count: int) -> int:
+    """Replace only the isolated snapshot's threat lists with bounded synthetic data."""
+    if not 0 <= domain_count <= 50_000:
+        raise BenchmarkError("合成威胁域名数必须在 0–50000 范围内。")
+    database = sqlite3.connect(str(database_path), timeout=30)
+    try:
+        columns = {row[1] for row in database.execute("PRAGMA table_info(domain_blocklists)")}
+        required = {
+            "id", "name", "match_mode", "client_networks_json", "priority",
+            "domains_json", "status", "created_at", "updated_at",
+        }
+        if not required.issubset(columns):
+            raise BenchmarkError("隔离数据库的威胁域名库结构不完整，拒绝写入。")
+
+        database.execute("DELETE FROM domain_blocklists")
+        stamp = "2000-01-01T00:00:00+00:00"
+        for source_index, start in enumerate(range(0, domain_count, 20_000)):
+            end = min(start + 20_000, domain_count)
+            domains = [f"rule-{index:05d}.capacity.invalid" for index in range(start, end)]
+            database.execute(
+                "INSERT INTO domain_blocklists(name,match_mode,client_networks_json,priority,domains_json,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    f"capacity-benchmark-{source_index + 1}", "suffix", '["0.0.0.0/0","::/0"]',
+                    500, json.dumps(domains, separators=(",", ":")), "启用", stamp, stamp,
+                ),
+            )
+        integrity = database.execute("PRAGMA quick_check").fetchone()
+        if not integrity or integrity[0] != "ok":
+            raise BenchmarkError("写入合成威胁域名后，隔离数据库完整性检查失败。")
+        database.commit()
+        return domain_count
+    finally:
+        database.close()
+
+
+def prime_dns_query(host: str, port: int, name: str) -> float:
+    """Send one isolated UDP query and return its wall time in milliseconds."""
+    labels = name.rstrip(".").split(".")
+    if not labels or any(not label or len(label.encode("ascii")) > 63 for label in labels):
+        raise BenchmarkError("初始化 DNS 查询名称无效。")
+    query_id = int.from_bytes(os.urandom(2), "big")
+    question = b"".join(bytes((len(label),)) + label.encode("ascii") for label in labels) + b"\0\0\1\0\1"
+    packet = struct.pack("!HHHHHH", query_id, 0x0100, 1, 0, 0, 0) + question
+    started = time.perf_counter()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(5)
+        client.sendto(packet, (host, port))
+        response, _address = client.recvfrom(65535)
+    if len(response) < 12 or struct.unpack_from("!H", response)[0] != query_id:
+        raise BenchmarkError("隔离 DNS 初始化查询未收到有效响应。")
+    return round((time.perf_counter() - started) * 1000, 3)
+
+
+def container_memory_usage(container: str) -> Optional[str]:
+    result = run(["podman", "stats", "--no-stream", "--format", "{{.MemUsage}}", container], check=False, timeout=30)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
 def wait_for_api(port: int, dns_host: str, dns_port: int, expected_version: Optional[str], timeout: float = 30) -> dict:
     opener = build_opener(ProxyHandler({}))
     url = f"http://127.0.0.1:{port}/api/health"
@@ -676,6 +745,7 @@ def main() -> int:
     parser.add_argument("--cold-concurrency", type=positive_int, default=8)
     parser.add_argument("--mock-upstream-delay-ms", type=mock_upstream_delay_ms, help="仅改写隔离数据库的本地 UDP mock 上游响应延迟；设置后不访问真实上游")
     parser.add_argument("--mixed-unique-percent", type=mixed_unique_percent, help="在 mock 上游下使用该比例的唯一名称，其余请求复用预热名称")
+    parser.add_argument("--synthetic-blocklist-domains", type=nonnegative_int, help="仅在隔离 SQLite 副本中替换威胁域名库；0–50000 条，每源最多 20000 条")
     parser.add_argument("--wait-for-external-client", action="store_true", help="启动隔离 DNS 副本后等待外部客户端；回车后清理")
     args = parser.parse_args()
 
@@ -685,6 +755,8 @@ def main() -> int:
         parser.error("--mixed-unique-percent 需要同时指定 --mock-upstream-delay-ms。")
     if args.mixed_unique_percent is not None and args.cold_queries:
         parser.error("--mixed-unique-percent 与 --cold-queries 请分开运行，以便区分负载结果。")
+    if args.synthetic_blocklist_domains is not None and args.mock_upstream_delay_ms is None:
+        parser.error("--synthetic-blocklist-domains 需要同时指定 --mock-upstream-delay-ms，以隔离真实上游影响。")
     if args.client_cidr and not args.full_path:
         parser.error("--client-cidr 只能与 --full-path 一起使用。")
     try:
@@ -713,6 +785,11 @@ def main() -> int:
         try:
             snapshot_path = work_dir / "benchmark.sqlite3"
             backup_database(args.source_db, snapshot_path)
+            synthetic_blocklist_count = None
+            if args.synthetic_blocklist_domains is not None:
+                synthetic_blocklist_count = replace_snapshot_blocklists_with_synthetic(
+                    snapshot_path, args.synthetic_blocklist_domains,
+                )
             if args.mock_upstream_delay_ms is not None:
                 mock_upstream = MockDnsUpstream(args.mock_upstream_delay_ms)
                 mock_group_count = rewrite_snapshot_upstreams(snapshot_path, mock_upstream.port)
@@ -747,6 +824,7 @@ def main() -> int:
             if run(["podman", "container", "exists", container_name], check=False).returncode == 0:
                 raise BenchmarkError("隔离容器名称冲突，请重试。")
             container_created = True
+            runtime_start = time.monotonic()
             run(podman_run)
             runtime_host = "127.0.0.1" if args.full_path else dns_host
             runtime_port = backend_port if args.full_path else args.dns_port
@@ -765,6 +843,9 @@ def main() -> int:
                 wait_for_dnsdist_metrics(metrics_port)
             else:
                 metrics_port = None
+            runtime_ready_seconds = round(time.monotonic() - runtime_start, 3)
+            first_query_name = "rule-00000.capacity.invalid" if synthetic_blocklist_count else "example.com"
+            first_query_ms = None if args.full_path else prime_dns_query(dns_host, args.dns_port, first_query_name)
             metadata = {
                 "kind": "isolated-dns-benchmark",
                 "image": image,
@@ -777,6 +858,10 @@ def main() -> int:
                 "server_cpus": args.server_cpus,
                 "udp_workers": runtime_info.get("udp_workers"),
                 "stream_workers": runtime_info.get("tcp_workers"),
+                "runtime_ready_seconds": runtime_ready_seconds,
+                "first_query_name": None if args.full_path else first_query_name,
+                "first_query_ms": first_query_ms,
+                "container_memory_usage_before_benchmark": container_memory_usage(container_name),
                 "dnsdist_cpu_quota": "host default" if args.full_path else None,
                 "dnsdist_metrics_listener": f"127.0.0.1:{metrics_port}" if metrics_port else None,
                 "mock_upstream": None if mock_upstream is None else {
@@ -785,6 +870,8 @@ def main() -> int:
                     "database_groups_rewritten": mock_group_count,
                 },
                 "mixed_unique_percent": args.mixed_unique_percent,
+                "synthetic_blocklist_domains": synthetic_blocklist_count,
+                "unique_names": args.synthetic_blocklist_domains is not None,
                 "source_database_modified": False,
                 "formal_port_53_used": False,
             }
@@ -817,6 +904,7 @@ def main() -> int:
                     operation = lambda: run_benchmark(
                         image, staged_script, dns_host, args.dns_port, args.api_port, concurrency,
                         args.queries, args.warmup, args.client_cpus, args.name, args.timeout,
+                        unique_names=args.synthetic_blocklist_domains is not None,
                     )
                     if metrics_port:
                         items, dnsdist_window = measure_dnsdist_window(metrics_port, operation)

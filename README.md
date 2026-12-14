@@ -490,6 +490,17 @@ sudo python3 deploy/podman/isolated_benchmark.py \
 
 要单独测 0% 缓存命中率的冷查询，可运行 `--mock-upstream-delay-ms 10 --cold-queries 2000 --cold-concurrency 32`，并省略 `--mixed-unique-percent`。对照不同 DNS 版本时保持服务器与客户端 CPU 配额、内存、worker 数、协议、并发、查询总量、mock 延迟和运行时版本一致；至少重复三轮并比较中位数。若客户端 CPU 配额使用比例接近 1.0，或服务器资源配置不同，该轮结果不能用于直接归因产品差异。不要对承载真实客户端的正式 53 端口运行压力测试：查询日志有留存上限，压测可能轮换掉较早日志。
 
+可用 `--synthetic-blocklist-domains 0|50000` 在隔离 SQLite 副本里清空或替换威胁域名库，最多 50,000 条、每来源不超过 20,000 条；该选项必须同时使用 `--mock-upstream-delay-ms`，避免唯一名称误发往真实递归上游。启用后测量请求均使用唯一名称，并在启动时记录首个查询耗时和容器内存。默认 `--name example.com` 用于测规则未命中路径；要测后缀命中，可将名称设为 `rule-49999.capacity.invalid`。例如：
+
+```sh
+sudo python3 deploy/podman/isolated_benchmark.py \
+  --synthetic-blocklist-domains 50000 --mock-upstream-delay-ms 0 \
+  --queries 20000 --warmup 128 --concurrency 32 \
+  --server-cpus 2.5 --client-cpus 1.5
+```
+
+同一参数下分别运行 `--synthetic-blocklist-domains 0`、`50000` 未命中和 `50000 --name rule-49999.capacity.invalid` 命中场景；每种至少重复三轮并比较中位吞吐、P95、首查耗时和内存占用。
+
 如需测完整入口链路，可在服务器启动隔离的 dnsdist + PROXY v2 + DNS runtime 副本。客户端网段必须使用服务器实际看到的来源地址；前端 ACL 和后端递归白名单都会使用这些网段：
 
 ```sh
@@ -535,6 +546,30 @@ python benchmark_dns.py --server "$SERVER_IP" --port 15354 --protocol both \
 脚本逐协议输出 JSON，包括成功数、RCODE、QPS、P50/P95/P99 和最大延迟。`--metrics-url` 可在同一结果中附加 DNS 查询、handler、worker 调度、上游等待直方图增量、上游结果计数、缓存计数及队列水位；采集请求直接访问该 URL，不使用系统代理设置。worker 调度指标只统计进入 worker 池的查询；UDP、DNS/TCP 与 DoT 的直接缓存命中会被排除。HTTPS 默认使用系统证书信任校验；遇到自签证书时，`--metrics-ca` 可仅为本次采集追加指定 CA，系统信任库不变，主机名仍须与证书匹配。仅在临时测试且接受中间人风险时，`--metrics-insecure` 可只对指标请求跳过证书和主机名校验，不能与 `--metrics-ca` 同时使用。服务端指标窗口包含预热请求，也可能包含同时发生的其他客户端流量；均值由 Prometheus 直方图 sum/count 增量计算；P95 是桶上界，不是精确分位数，worker 调度计数在复用 TCP 时也不等于 DNS 查询数。`--edns` 会附加一个无选项的 EDNS0 OPT 记录和 1232 字节 payload，用于测量常见 EDNS 客户端路径。TCP 的 `--tcp-connection new` 会将每次建连时间计入查询延迟；`reuse` 会由每个 worker 并行建立并复用一条连接，准备阶段的建连与预热不计入查询耗时，避免串行预建连接造成空闲等待。UDP 的 `--udp-socket new` 每次查询创建 socket，`reuse` 则由每个 worker 复用一个 UDP socket。对照 `new` 与 `reuse` 可估计客户端连接或 socket 创建的影响，服务端仍按真实链路处理请求。上游耗时按传输类型聚合，不带域名、客户端或上游地址标签。`--unique-names` 为每个请求生成不同的随机子域名，减少缓存命中，用于近似观察上游未命中路径。示例中的 `example.com` 应替换为你控制的测试域名；请求会进入真实 DNS 链路并写入查询日志，确认测试范围后再限制请求量，只在测试实例运行。
 
 当前正式版为 [v1.0.133](https://github.com/ThinkHao/dns-alternative-prototype/releases/tag/v1.0.133)，GHCR 镜像 `ghcr.io/thinkhao/dns-alternative-prototype:v1.0.133` 由发布工作流构建并推送 `linux/amd64`、`linux/arm64` 镜像；GitHub Release 同时附带两种架构的压缩离线镜像及 SHA256 校验文件，工作流会在上传前回载镜像并核对架构。`compose.offline.yml` 可让已导入的镜像在无网络时直接启动。发布前候选可推送 `candidate-*` 标签或从 GitHub Actions 手动运行 `Build DNS Alternative candidate`：通过运行时、dnsdist 和 UDP/TCP 53 检查后，生成带提交与运行编号的 amd64/arm64 GHCR 镜像，并回拉 amd64 工件再次验证；候选不会覆盖 `latest` 或创建正式 Release。Actions 摘要会记录镜像地址和 digest，部署时应固定使用该 digest；同时保留 14 天 amd64 候选离线镜像包及 SHA256 文件，供预发布验证。arm64 已通过多架构镜像构建验证，尚无 arm64 设备的实机运行验证。GHCR 的公开容器包允许匿名拉取；若在包设置中改为私有，部署主机需先登录 GHCR。[GitHub Packages 权限与公开镜像说明](https://docs.github.com/en/packages/learn-github-packages/about-permissions)
+
+## 性能与易用性改进记录
+
+### 已完成的改进
+
+- DNS 热路径建立精确域名、后缀和客户端网段索引，复用固定答复模板与策略匹配结果，缓存未命中时避免重复匹配；安全的缓存命中可直接答复，减少工作线程调度。详情见 [v1.0.126](RELEASE_NOTES_1.0.126.md)、[v1.0.128](RELEASE_NOTES_1.0.128.md)、[v1.0.131](RELEASE_NOTES_1.0.131.md)；上游 DoT/DoH 连接复用、后台批量写查询日志和可调有界 worker 也已纳入运行时。
+- 控制台登出流程处理会话过期、请求超时和迟到的旧状态响应，避免退出后重新弹登录框或恢复已清除的状态，见 [v1.0.92](RELEASE_NOTES_1.0.92.md)。
+- 查询日志、审计记录、页面时钟和会话时间统一按北京时间显示，修复日志比实际时间慢 8 小时的问题，见 [v1.0.121](RELEASE_NOTES_1.0.121.md)。管理总览在 API 不可用时明确显示连接状态，不把样例数据冒充实时运行数据。
+
+### 商业同档性能与 50,000 条规则验证（2026-12-14）
+
+Infoblox BloxOne Small Branch 公开参考为 4 核、8 GB，0% 缓存命中约 160 QPS、85% 命中约 681 QPS、100% 命中约 1,600 QPS。测试机为 4 vCPU、7.5 GiB 的 QEMU 虚拟机，核心数和内存接近，CPU 型号、频率和虚拟化环境不同；因此这里只作相近资源档对照，不视为同款硬件验收。此前完整 dnsdist + PROXY v2 + DNS runtime 的 0% 命中中位数为 UDP 197.85、TCP 174.09 QPS，85% 命中为 UDP 794.91、TCP 684.79 QPS；100% 热缓存测试约 1.9K QPS。按现有可比数据，主要性能路径已达到或接近该商业参考档，后续不再主动扩展性能调优，除非真实部署数据暴露新的瓶颈。
+
+本轮在 v1.0.133 的隔离 Python DNS runtime 上以 4 CPU、独立 Windows 客户端、并发 32、每协议每轮 5,000 个唯一名称、3 轮中位数测试。上游改为本机零延迟 mock；正式 53 端口和数据库未参与。50,000 条规则按每来源最多 20,000 条分为三个启用来源：
+
+| 场景 | UDP 中位 QPS / P95 | TCP 中位 QPS / P95 | 结果 |
+| --- | ---: | ---: | --- |
+| 0 条规则，唯一名称未命中 | 197.91 / 194.09 ms | 190.77 / 217.26 ms | 零客户端错误，缓存命中率 0% |
+| 50,000 条规则，唯一名称未命中 | 196.20 / 197.44 ms | 181.71 / 228.45 ms | 零客户端错误，日志丢弃/写入错误均为 0 |
+| 50,000 条规则，后缀命中并拦截 | 499.60 / 72.53 ms | 440.12 / 85.94 ms | 全部返回 NXDOMAIN，未访问上游 |
+
+50,000 条规则的未命中吞吐相对空规则下降约 0.9%（UDP）和 4.8%（TCP），处于本轮样本波动范围；命中行是本地拦截路径，与上游转发场景不同，不直接拿来和厂商 QPS 排名。规则首次加载后的容器内存约 49.33 MB，空规则约 42.85 MB；首次加载并命中的查询约 52 ms。测试后隔离容器、数据库、临时端口规则和 SSH 隧道已清理，正式 UDP/TCP 53 查询再次通过。
+
+性能测试的详细条件、指标解释和商业数据来源见 [DNS 数据面与性能验证记录](ENGINE-POC.md)。后续迭代优先改善控制台高频流程和部署体验，并把用户实际遇到的易用性问题继续记录在本文。
 
 ## 产品参考
 

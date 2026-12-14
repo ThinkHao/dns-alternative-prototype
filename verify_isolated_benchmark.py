@@ -23,6 +23,7 @@ from isolated_benchmark import (  # noqa: E402
     render_dnsdist_metrics_config,
     reserve_loopback_port,
     rewrite_snapshot_upstreams,
+    replace_snapshot_blocklists_with_synthetic,
     summarize_dnsdist_metrics,
     MockDnsUpstream,
     BenchmarkError,
@@ -118,6 +119,40 @@ def verify_snapshot_rewrite() -> None:
             assert original == ('[{"address":"192.0.2.1","port":53}]', "tls", "192.0.2.10")
 
 
+def verify_synthetic_blocklists() -> None:
+    with tempfile.TemporaryDirectory(prefix="dns-alt-isolated-blocklists-") as directory:
+        snapshot = Path(directory) / "snapshot.sqlite3"
+        with closing(sqlite3.connect(snapshot)) as database:
+            database.execute(
+                "CREATE TABLE domain_blocklists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, "
+                "match_mode TEXT NOT NULL, client_networks_json TEXT NOT NULL, priority INTEGER NOT NULL, "
+                "domains_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            database.execute(
+                "INSERT INTO domain_blocklists(name,match_mode,client_networks_json,priority,domains_json,status,created_at,updated_at) "
+                "VALUES('existing','suffix','[]',1,'[]','启用','now','now')"
+            )
+            database.commit()
+
+        assert replace_snapshot_blocklists_with_synthetic(snapshot, 50_000) == 50_000
+        with closing(sqlite3.connect(snapshot)) as database:
+            rows = database.execute("SELECT name,match_mode,client_networks_json,domains_json,status FROM domain_blocklists ORDER BY id").fetchall()
+            assert len(rows) == 3
+            domains = [json.loads(row[3]) for row in rows]
+            assert [len(value) for value in domains] == [20_000, 20_000, 10_000]
+            assert sum(map(len, domains)) == 50_000
+            assert rows[0][1] == "suffix"
+            assert json.loads(rows[0][2]) == ["0.0.0.0/0", "::/0"]
+            assert rows[0][4] == "启用"
+            assert domains[0][0] == "rule-00000.capacity.invalid"
+            assert domains[-1][-1] == "rule-49999.capacity.invalid"
+            assert database.execute("PRAGMA quick_check").fetchone() == ("ok",)
+
+        assert replace_snapshot_blocklists_with_synthetic(snapshot, 0) == 0
+        with closing(sqlite3.connect(snapshot)) as database:
+            assert database.execute("SELECT COUNT(*) FROM domain_blocklists").fetchone() == (0,)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dnsdist", help="optionally syntax-check the generated isolated config")
@@ -146,6 +181,7 @@ def main() -> int:
 
     verify_mock_upstream()
     verify_snapshot_rewrite()
+    verify_synthetic_blocklists()
 
     if args.dnsdist:
         listen_port = reserve_loopback_port()
